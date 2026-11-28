@@ -44,6 +44,8 @@ from app.schemas import (
 )
 
 router = APIRouter(prefix="/cascades", tags=["cascades"])
+_REMOVE_PREFLIGHT_TIMEOUT = 20
+_REMOVE_COMMAND_TIMEOUT = 120
 
 
 @router.post("/routes/preview", response_model=RoutePreviewOut)
@@ -797,15 +799,31 @@ async def check(cascade_id: int, _: CurrentUser, session: SessionDep) -> Cascade
                    cascade_id=cascade_id)
 
 
+@asynccontextmanager
+async def _teardown_deadline(conn, seconds: int):
+    # AsyncSSH's run(timeout=...) starts its clock after opening the exec
+    # channel. Bound that opening too, and discard a stalled SSH connection.
+    try:
+        async with asyncio.timeout(seconds):
+            yield
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        conn.abort()
+        if isinstance(exc, TimeoutError) and not str(exc):
+            raise TimeoutError("Истекло время ожидания команды SSH") from exc
+        raise
+
+
 async def _dismantle(server: Server, script: str, cascade_id: int, side: str) -> str:
     """Пусто - разобрано, иначе текст ошибки."""
     try:
-        async with _locked(server) as conn:
-            r = await conn.run(script, check=False, timeout=120)
+        async with _locked(server) as conn, _teardown_deadline(conn, _REMOVE_COMMAND_TIMEOUT):
+            r = await conn.run(script, check=False)
     except Exception as exc:  # noqa: BLE001
         error = _ssh_error(exc)
         if error.status_code == status.HTTP_409_CONFLICT:
             raise error from exc
+        if isinstance(exc, TimeoutError):
+            await debug_context.arecord(operation="cascade", code="timeout", server_id=server.id, stage="remove")
         return f"«{server.name}»: {error.detail}"
     if "CASCADE_EXTERNAL_UNDERLAY" in (r.stdout or ""):
         raise conflict("cascade_external_underlay",
@@ -820,12 +838,14 @@ async def _dismantle(server: Server, script: str, cascade_id: int, side: str) ->
 
 async def _check_remove_node(server: Server, cascade_id: int, owner: str, side: str) -> str:
     try:
-        async with _locked(server) as conn:
+        async with _locked(server) as conn, _teardown_deadline(conn, _REMOVE_PREFLIGHT_TIMEOUT):
             await _operation_available(conn, cascade_id, owner, side)
     except (HTTPException, asyncssh.Error, OSError, TimeoutError) as exc:
         error = _ssh_error(exc)
         if error.status_code == status.HTTP_409_CONFLICT:
             raise
+        if isinstance(exc, TimeoutError):
+            await debug_context.arecord(operation="cascade", code="timeout", server_id=server.id, stage="verify")
         return f"«{server.name}»: {error.detail}"
     return ""
 

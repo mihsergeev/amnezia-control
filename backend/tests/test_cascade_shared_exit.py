@@ -13,6 +13,7 @@ import sys
 from types import SimpleNamespace
 from contextlib import asynccontextmanager
 
+import asyncssh
 import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
@@ -173,6 +174,91 @@ async def test_remote_installer_busy_survives_empty_task_registry_and_force_dele
     assert "side=exit" in caplog.text and "private-ssh-output" not in caplog.text
     async with session_factory() as session:
         assert (await session.get(Cascade,cid)).status=='error'
+
+
+@pytest.mark.parametrize(("fault", "expected_http", "expected_steps"), [
+    ("", 204, ["entry_check", "exit_check", "entry_remove", "exit_remove"]),
+    ("exit_check", 502, ["entry_check", "exit_check"]),
+    ("entry_remove", 502, ["entry_check", "exit_check", "entry_remove"]),
+    ("refused_channel", 502, ["entry_check", "exit_check"]),
+    ("cancelled", None, ["entry_check", "exit_check", "entry_remove"]),
+])
+async def test_delete_bounds_ssh_channel_opening_and_preserves_failed_scope(
+    client, auth_headers, session_factory, monkeypatch, fault, expected_http, expected_steps,
+):
+    entry, _, exit_, _ = await setup_nodes(session_factory)
+    async with session_factory() as session:
+        row = Cascade(entry_server_id=entry, exit_server_id=exit_, transport="gre",
+                      status="ready", params=json.dumps(params()))
+        session.add(row)
+        await session.commit()
+        cid = row.id
+
+    steps, aborted = [], []
+    channel_opening = asyncio.Event()
+    deadline = 2 if fault == "cancelled" else 0.05
+
+    class Conn:
+        run = asyncssh.SSHClientConnection.run
+
+        def __init__(self, server_id):
+            self.server_id = server_id
+
+        async def create_process(self, command):
+            side = "entry" if self.server_id == entry else "exit"
+            stage = "remove" if "AC_CASCADE_OPERATION_PAYLOAD" in command else "check"
+            operation = f"{side}_{stage}"
+            steps.append(operation)
+            if operation == "exit_check" and fault == "refused_channel":
+                raise asyncssh.ChannelOpenError(1, "fixture denied the channel")
+            if operation == fault or fault == "cancelled" and operation == "entry_remove":
+                channel_opening.set()
+                await asyncio.Future()
+            marker = "CASCADE_OPERATION_FREE" if stage == "check" else "CASCADE_REMOVED=yes"
+
+            async def wait(check, timeout):
+                return SimpleNamespace(exit_status=0, stdout=marker)
+
+            return SimpleNamespace(wait=wait)
+
+        def abort(self):
+            aborted.append(self.server_id)
+
+    @asynccontextmanager
+    async def locked(server):
+        yield Conn(server.id)
+
+    async def refresh(*args):
+        return None
+
+    monkeypatch.setattr(api, "_locked", locked)
+    monkeypatch.setattr(api, "_REMOVE_PREFLIGHT_TIMEOUT", deadline)
+    monkeypatch.setattr(api, "_REMOVE_COMMAND_TIMEOUT", deadline)
+    monkeypatch.setattr(server_ops, "run_check", refresh)
+    path = f"/api/cascades/{cid}"
+    if fault == "cancelled":
+        pending = asyncio.create_task(client.delete(path, headers=auth_headers))
+        try:
+            await asyncio.wait_for(channel_opening.wait(), 1)
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    else:
+        response = await asyncio.wait_for(client.delete(path, headers=auth_headers), 1)
+        assert response.status_code == expected_http
+        if fault == "refused_channel":
+            assert "fixture denied the channel" in response.json()["detail"]
+        elif fault:
+            assert "Истекло время ожидания команды SSH" in response.json()["detail"]
+
+    assert steps == expected_steps
+    expected_abort = {"exit_check": [exit_], "entry_remove": [entry], "cancelled": [entry]}
+    assert aborted == expected_abort.get(fault, [])
+    for server_id in (entry, exit_):
+        assert not nodelock._locks[("cascade", server_id)].lock.locked()
+    async with session_factory() as session:
+        assert (await session.get(Cascade, cid) is None) is (expected_http == 204)
 
 
 def test_operation_wrapper_is_valid_shell_and_keeps_config_out_of_python_argv():
