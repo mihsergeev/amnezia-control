@@ -4,6 +4,10 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.94] - 2026-11-28
+
+- Validate the IPv4 address returned by each cascade egress check before marking the gateway ready. An invalid or incomplete response now triggers the fallback check. If both checks fail, installation rolls back and the log records the status of each attempt.
+
 ## [0.84.93] - 2026-11-28
 
 - Allow an IPv4 cascade entry behind NAT to specify the source address seen by its exit. Use the same address in transport checks, peer configuration, and firewall rules. The wizard also lets administrators override the routing country when the detected country is wrong.

@@ -120,7 +120,22 @@ timeout() {
 }
 curl() {
   case "$*" in
-    *--socks5*) [ "$FAULT" != egress ] && echo 198.51.100.20;;
+    *--socks5*api.ipify.org)
+      case "$FAULT" in
+        egress) return 28;;
+        egress-invalid) printf 'UNTRUSTED_RESPONSE\n';;
+        egress-fallback) printf '198.51.100.20\000\n';;
+        egress-partial) printf '198.51.100.20\n'; echo UNTRUSTED_CURL_ERROR >&2; return 18;;
+        *) printf '198.51.100.20\n';;
+      esac
+      ;;
+    *--socks5*ipv4.icanhazip.com)
+      case "$FAULT" in
+        egress) return 7;;
+        egress-invalid) printf '2001:db8::3\n';;
+        *) printf '198.51.100.21\r\n';;
+      esac
+      ;;
     *) echo 192.0.2.10;;
   esac
 }
@@ -129,6 +144,7 @@ curl() {
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required")
 @pytest.mark.parametrize("fault", ["pull", "invalid-config", "create", "start", "egress", "promote", "tproxy-rules", "heal",
+                                    "egress-invalid", "egress-fallback", "egress-partial",
                                     "interrupted", "first-tproxy", "first-tproxy-rules", "first-heal",
                                     "first-interrupted", "none", "mirror"])
 def test_gateway_reinstall_keeps_previous_container_config_and_rules(tmp_path, monkeypatch, fault):
@@ -195,9 +211,17 @@ def test_gateway_reinstall_keeps_previous_container_config_and_rules(tmp_path, m
         assert calls.index("tproxy-preflight") < calls.index("systemctl disable --now acontrol-cascade-tproxy.service")
         assert calls.index("systemctl disable --now acontrol-cascade-tproxy.service") < calls.index("tproxy-down")
     output = result.stdout.decode(errors="replace")
-    assert not (base / "gateway-transaction").exists(), (output, result.stderr.decode(errors="replace"), calls)
-    if fault in ("none", "mirror"):
+    stderr = result.stderr.decode(errors="replace")
+    assert not (base / "gateway-transaction").exists(), (output, stderr, calls)
+    if fault in ("none", "mirror", "egress-fallback", "egress-partial"):
         assert result.returncode == 0 and "DEPLOY_DONE" in output
+        used_fallback = fault in ("egress-fallback", "egress-partial")
+        kv = cascade.parse_kv(output)
+        assert cascade.check_result(kv)["egress"] == ("198.51.100.21" if used_fallback else "198.51.100.20")
+        primary = {"egress-fallback": "invalid_ipv4 rc=2", "egress-partial": "curl_error rc=18"}
+        assert f"CASCADE_EGRESS_PROBE endpoint=primary status={primary.get(fault, 'ok rc=0')}" in stderr
+        assert ("CASCADE_EGRESS_PROBE endpoint=fallback status=ok rc=0" in stderr) == used_fallback
+        assert "UNTRUSTED_CURL_ERROR" not in output + stderr
         assert (state / "next.name").read_text().strip() == cascade.GATEWAY
         assert not (state / "old.name").exists()
         assert config.read_bytes() != b"original config"
@@ -224,7 +248,15 @@ def test_gateway_reinstall_keeps_previous_container_config_and_rules(tmp_path, m
             assert "docker stop" not in calls
         if fault == "pull":
             assert "DEPLOY_ERROR: Ошибка DNS при загрузке образа Docker" in output
-            assert "lookup registry" not in output + result.stderr.decode(errors="replace")
+            assert "lookup registry" not in output + stderr
+        if fault in ("egress", "egress-invalid"):
+            primary, fallback = ("curl_error rc=28", "curl_error rc=7") if fault == "egress" else (
+                "invalid_ipv4 rc=2", "invalid_ipv4 rc=2",
+            )
+            assert f"CASCADE_EGRESS_PROBE endpoint=primary status={primary}" in stderr
+            assert f"CASCADE_EGRESS_PROBE endpoint=fallback status={fallback}" in stderr
+            assert "UNTRUSTED_RESPONSE" not in output + stderr and "2001:db8::3" not in output + stderr
+            assert "через выход интернет не открывается" in output
         if fault == "interrupted":
             assert calls.index(f"docker start {OLD}") < calls.index("docker create")
 

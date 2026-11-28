@@ -960,14 +960,41 @@ def entry_gateway_config(transport: str, exit_ip: str, params: dict, bootstrap: 
 _LOCAL_IP_URL = {"ru": "https://ip.nic.ru"}
 _DIRECT_IP_CHECK = 'echo "CASCADE_DIRECT=$(curl -4 -fsS -m 10 --noproxy \'*\' https://api.ipify.org 2>/dev/null)"'
 _IP_FROM_HTML = "grep -oE '([0-9]{1,3}[.]){3}[0-9]{1,3}' | head -1"
-_GATEWAY_CURL = f"curl -4 -fsS --noproxy '' --socks5-hostname 127.0.0.1:{SOCKS_PORT}"
+_GATEWAY_CURL_OPTIONS = f"-4 -fsS --noproxy '' --socks5-hostname 127.0.0.1:{SOCKS_PORT}"
+_GATEWAY_CURL = f"curl {_GATEWAY_CURL_OPTIONS}"
+_EGRESS_IPV4_PY = """import ipaddress
+import sys
+
+body = sys.stdin.buffer.read(65)
+try:
+    if len(body) > 64:
+        raise ValueError
+    print(ipaddress.IPv4Address(body.decode('ascii').strip()))
+except ValueError:
+    sys.exit(2)
+"""
 
 
 def _gateway_egress() -> str:
-    return (
-        f"EG=$({_GATEWAY_CURL} -m 20 https://api.ipify.org 2>/dev/null "
-        f"|| {_GATEWAY_CURL} -m 20 https://ipv4.icanhazip.com 2>/dev/null)"
-    )
+    # A failed transfer may still contain a valid-looking address. Require both stages to succeed.
+    return "\n".join([
+        "gateway_egress_probe() {",
+        '  local endpoint="$1" url="$2" status rc',
+        "  local -a codes",
+        f'  curl -q {_GATEWAY_CURL_OPTIONS} --max-filesize 64 -m 20 "$url" 2>/dev/null | '
+        f"python3 -c {shlex.quote(_EGRESS_IPV4_PY)} 2>/dev/null",
+        '  codes=("${PIPESTATUS[@]}")',
+        '  rc=${codes[0]}',
+        '  if [ "$rc" -ne 0 ]; then status=curl_error; else',
+        '    rc=${codes[1]}',
+        '    case "$rc" in 0) status=ok;; 2) status=invalid_ipv4;; *) status=validator_error;; esac',
+        '  fi',
+        '  printf "CASCADE_EGRESS_PROBE endpoint=%s status=%s rc=%s\\n" "$endpoint" "$status" "$rc" >&2',
+        '  [ "$rc" -eq 0 ]',
+        '}',
+        f'EG=$(gateway_egress_probe primary https://{cascade_routes.HEALTH_HOST}) ||',
+        f'EG=$(gateway_egress_probe fallback https://{cascade_routes.HEALTH_FALLBACK_HOST}) || EG=""',
+    ])
 
 
 def _gateway_install_checks(country: str) -> list[str]:
