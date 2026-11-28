@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "11"
+SCRIPTS_REV = "12"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -552,6 +552,11 @@ deadline=$(($(monotonic_seconds) + 360))
 fetch() {
   asset=$1
   for via in $VIA; do
+    remaining=$((deadline - $(monotonic_seconds)))
+    if [ "$remaining" -le 0 ]; then
+      echo "geo download budget exhausted ($asset)" >&2
+      return 1
+    fi
     cap=150
     connect=8
     speed=65536
@@ -566,15 +571,17 @@ fetch() {
         speed_time=8
         retries=0
         ;;
-      IPv4) set -- --noproxy '*' -4 ;;
+      IPv4)
+        set -- --noproxy '*' -4
+        # A large asset can keep transferring past 150s on a slow link.
+        # Leave part of the shared budget for a direct IPv6 fallback.
+        reserve=$((remaining / 4))
+        [ "$reserve" -le 30 ] || reserve=30
+        cap=$((remaining - reserve))
+        ;;
       IPv6) set -- --noproxy '*' -6 ;;
     esac
-    case "$asset" in *.sha256sum) cap=12 ;; esac
-    remaining=$((deadline - $(monotonic_seconds)))
-    if [ "$remaining" -le 0 ]; then
-      echo "geo download budget exhausted ($asset)" >&2
-      return 1
-    fi
+    case "$asset" in *.sha256sum) [ "$cap" -le 12 ] || cap=12 ;; esac
     [ "$remaining" -ge "$cap" ] || cap=$remaining
     echo "geo downloading $asset via $via"
     # curl resets --max-time on a retry. Bound the whole invocation as well.

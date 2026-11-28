@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import cascade, cascade_probe
+from app import cascade, cascade_awg, cascade_probe
 from app.api import cascades as api
-from app.models import Server
+from app.models import Cascade, Server
 
 
 def worker_namespace():
@@ -557,26 +557,26 @@ async def test_cancellation_waits_for_cleanup_of_both_partially_started_workers(
     assert set(closed) == {exit_, entry}
 
 
-async def add_servers(session_factory):
+async def add_servers(session_factory, entry_host="203.0.113.10"):
     async with session_factory() as session:
-        rows = [Server(name="entry", host="203.0.113.10", last_check_ok=True),
+        rows = [Server(name="entry", host=entry_host, last_check_ok=True),
                 Server(name="exit", host="203.0.113.20", country="ZZ", last_check_ok=True)]
         session.add_all(rows)
         await session.commit()
         return [row.id for row in rows]
 
 
-def mock_pair(monkeypatch, same_host=False):
+def mock_pair(monkeypatch, same_host=False, entry_source="203.0.113.10"):
     @asynccontextmanager
     async def locked(*args): yield object(), object()
-    async def addresses(*args): return "192.0.2.10", "203.0.113.20"
+    async def source(*args): return entry_source
     async def ipv4(host): return "203.0.113.20" if same_host else host
     async def addrs(host): return {"203.0.113.20" if same_host else host}
     async def route(*args): return "192.168.1.10"
     async def geo(*args): raise OSError("unavailable")
     async def available(*args): return None
     monkeypatch.setattr(api, "_locked_pair", locked)
-    monkeypatch.setattr(api, "_addresses", addresses)
+    monkeypatch.setattr(api.cascade, "entry_source_ip", source)
     monkeypatch.setattr(api, "_entry_creation_available", available)
     monkeypatch.setattr(api, "_ipv4", ipv4)
     monkeypatch.setattr(api.server_ops, "_host_addrs", addrs)
@@ -609,7 +609,7 @@ async def test_transport_api_preserves_measurement_on_geo_error_and_binds_endpoi
     client, auth_headers, session_factory, monkeypatch, prepare,
 ):
     entry, exit_ = await add_servers(session_factory)
-    mock_pair(monkeypatch)
+    mock_pair(monkeypatch, entry_source="192.168.1.10")
     # Documentation networks model public/private endpoints without real IPs.
     monkeypatch.setattr(api.cascade, "_is_public", lambda value: value.startswith("203.0.113."))
     captured = []
@@ -625,10 +625,100 @@ async def test_transport_api_preserves_measurement_on_geo_error_and_binds_endpoi
     assert result["ok"] is True and result["exit_country"] == "ZZ"
     assert result["entry_ip"] == "203.0.113.10"
     assert captured[0][0][2:7] == ("203.0.113.10", "203.0.113.20", "awg", 43123, 43124)
-    assert captured[0][1]["entry_source_ip"] == "203.0.113.10"
     assert captured[0][1]["prepare_missing_image"] == bool(prepare)
     assert api._last_probe[(entry, exit_)]["awg"]["measurement"] == "awg"
     assert "tcp" not in api._last_probe[(entry, exit_)]
+
+
+@pytest.mark.parametrize("manual_source", [False, True])
+async def test_awg_probe_and_install_use_nat_source_instead_of_private_ssh_host(
+    client, auth_headers, session_factory, monkeypatch, manual_source,
+):
+    entry_host, entry_source, exit_host = "192.168.1.10", "1.1.1.1", "203.0.113.20"
+    entry, exit_ = await add_servers(session_factory, entry_host)
+    mock_pair(monkeypatch, entry_source="203.0.113.40" if manual_source else entry_source)
+    monkeypatch.setattr(api.cascade, "_is_public", lambda value: value == entry_source or value.startswith("203.0.113."))
+    monkeypatch.setattr(api, "_last_probe", {})
+
+    async def run(exit_conn, entry_conn, entry_ip, exit_ip, transport, entry_port, exit_port, **kwargs):
+        assert (entry_ip, exit_ip) == (entry_source, exit_host)
+        assert (transport, entry_port, exit_port) == ("awg", 43123, 43124)
+        return measured(transport)
+
+    async def preflight(*args):
+        pass
+
+    async def port(conn, requested, reserved=None):
+        return requested
+
+    async def occupied(conn):
+        return []
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    monkeypatch.setattr(api, "_awg_preflight", preflight)
+    monkeypatch.setattr(api, "_awg_port", port)
+    monkeypatch.setattr(api, "_operation_available", preflight)
+    monkeypatch.setattr(api.cascade_exit, "occupied_networks", occupied)
+    monkeypatch.setattr(api.cascadejob, "spawn", lambda *args: None)
+
+    body = {"entry_id": entry, "exit_id": exit_, "transport": "awg", "entry_port": 43123, "exit_port": 43124}
+    if manual_source:
+        body["entry_ipv4_source"] = entry_source
+    response = await client.post("/api/cascades/probe-transport", json=body, headers=auth_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["entry_nat"] is True
+
+    response = await client.post("/api/cascades", json=body, headers=auth_headers)
+    assert response.status_code == 202, response.text
+    cascade_id = response.json()["id"]
+    response = await client.post(f"/api/cascades/{cascade_id}/install", headers=auth_headers)
+    assert response.status_code == 202, response.text
+    async with session_factory() as session:
+        row = await session.get(Cascade, cascade_id)
+        params, probe = json.loads(row.params), json.loads(row.probe)
+    assert params["entry_ip"] == probe["awg"]["entry_ip"] == entry_source
+
+    files = {}
+
+    def put(path, contents, mode="600"):
+        files[path.rsplit("/", 1)[-1]] = contents
+        return ""
+
+    monkeypatch.setattr(cascade_awg, "_put", put)
+    cascade.build_exit_script("awg", params["entry_ip"], cascade_id, params)
+    assert f"Endpoint = {entry_source}:43123\n" in files["link.conf"]
+    assert f"PEER={entry_source}\n" in files["node.env.next"]
+
+
+@pytest.mark.parametrize("path", ["/api/cascades/probe-transport", "/api/cascades"])
+async def test_nat_source_unknown_rejects_ipv4_public_exit_before_remote_transport(
+    client, auth_headers, session_factory, monkeypatch, path,
+):
+    entry_host = "192.168.1.10"
+    entry, exit_ = await add_servers(session_factory, entry_host)
+    mock_pair(monkeypatch, entry_source=entry_host)
+    monkeypatch.setattr(api.cascade, "_is_public", lambda value: value.startswith("203.0.113."))
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Must stop before preparing an AWG transport")
+
+    monkeypatch.setattr(cascade_probe, "run", unexpected)
+    monkeypatch.setattr(api, "_awg_preflight", unexpected)
+    response = await client.post(path, headers=auth_headers,
+        json={"entry_id": entry, "exit_id": exit_, "transport": "awg"})
+    assert response.status_code == 409, response.text
+    assert "Укажите публичный IPv4 источника входа" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("options", [
+    {"entry_ipv4_source": "192.168.1.10"},
+    {"entry_ipv4_source": "224.0.0.1"},
+    {"entry_ipv4_source": "1.1.1.1", "address_family": "ipv6"},
+])
+async def test_manual_ipv4_source_requires_public_unicast_in_ipv4_mode(client, auth_headers, options):
+    response = await client.post("/api/cascades/probe-transport", headers=auth_headers,
+        json={"entry_id": 1, "exit_id": 2, "transport": "awg", **options})
+    assert response.status_code == 422, response.text
 
 
 async def test_transport_api_rejects_two_records_resolving_to_same_host(

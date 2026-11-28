@@ -941,10 +941,23 @@ class CascadePair(BaseModel):
     address_family: Literal["ipv4", "ipv6"] = "ipv4"
     entry_endpoint: Annotated[str, Field(max_length=45), AfterValidator(normalize_cascade_endpoint)] = ""
     exit_endpoint: Annotated[str, Field(max_length=45), AfterValidator(normalize_cascade_endpoint)] = ""
+    entry_ipv4_source: str = Field(default="", max_length=15)
+
+    @field_validator("entry_ipv4_source")
+    @classmethod
+    def validate_ipv4_source(cls, value: str) -> str:
+        if not value:
+            return ""
+        address = IPv4Address(value)
+        if not address.is_global or address.is_multicast:
+            raise ValueError("Enter a public unicast IPv4 source address")
+        return str(address)
 
     @model_validator(mode="after")
     def endpoint_family(self):
         from app.cascade_endpoints import family
+        if self.entry_ipv4_source and self.address_family != "ipv4":
+            raise ValueError("An explicit IPv4 source requires IPv4 mode")
         for value in (self.entry_endpoint, self.exit_endpoint):
             if value and (self.address_family != "ipv6" or family(value) != 6):
                 raise ValueError("Explicit interserver endpoints require IPv6 mode and IPv6 addresses")

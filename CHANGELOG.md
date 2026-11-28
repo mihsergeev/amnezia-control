@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.93] - 2026-11-28
+
+- Allow an IPv4 cascade entry behind NAT to specify the source address seen by its exit. Use the same address in transport checks, peer configuration, and firewall rules.
+- Give slow direct IPv4 GEO downloads more of the shared time budget while retaining the short timeout for a stalled proxy and the integrity checks for both databases.
+- Mark a cascade ready after node locks are released. Increase the removal timeout in the bundled reverse proxy and check the result if the browser loses the response.
+
 ## [0.84.92] - 2026-11-28
 
 - Simplify the sign-in screen, fix the remembered-sign-in checkbox, and present two-factor verification as a separate step.

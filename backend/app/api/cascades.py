@@ -143,6 +143,9 @@ def _out(c: Cascade, entry: Server | None = None) -> CascadeOut:
     params = json.loads(c.params or "{}")
     result = json.loads(c.result or "{}")
     prog = cascadejob.progress(c.id)
+    # The installer persists its result before refreshing the node cards. Its
+    # task still owns the pair then, so routes and teardown cannot start yet.
+    visible_status = "installing" if c.status == "ready" and cascadejob.running(c.id) else c.status
     # на какой стороне упала установка - и после рестарта панели, когда хода в памяти нет
     phase = prog.get("phase", "") or (result.get("failed_phase", "") if c.status == "error" else "")
     encryption = cascade.encryption_result({
@@ -165,7 +168,7 @@ def _out(c: Cascade, entry: Server | None = None) -> CascadeOut:
         entry_server_id=c.entry_server_id,
         exit_server_id=c.exit_server_id,
         transport=c.transport,
-        status=c.status,
+        status=visible_status,
         error=c.error,
         phase=phase,
         log=prog.get("log", ""),
@@ -264,18 +267,36 @@ def _inner_reservation(rows: list[Cascade], occupied: Sequence[IPv4Network] = ()
     raise conflict("cascade_no_inner_subnet", "Для каскада нет свободной внутренней подсети на входе и выходе")
 
 
-async def _addresses(entry_conn, entry: Server, exit_: Server) -> tuple[str, str]:
+async def _addresses(entry_conn, entry: Server, exit_: Server, entry_ipv4_source: str = "") -> tuple[str, str]:
     exit_ip = await _ipv4(exit_.host)
-    entry_ip = await cascade.entry_source_ip(entry_conn, exit_ip) if exit_ip else ""
-    entry_ip = entry_ip or await _ipv4(entry.host)
-    if not entry_ip or not exit_ip:
+    if not exit_ip:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Не удалось определить IPv4 серверов")
+    public_exit = cascade._is_public(exit_ip)
+    if entry_ipv4_source:
+        source = await cascade._route_src(entry_conn, exit_ip)
+        if not public_exit or not cascade.behind_nat(source, entry_ipv4_source):
+            raise conflict("cascade_ipv4_source_not_nat",
+                           "Ручной IPv4 источника доступен для входа за NAT с публичным IPv4 выхода")
+        return entry_ipv4_source, exit_ip
+
+    # For NAT, the HTTPS echo only suggests a source; the transport probe verifies the candidate.
+    entry_ip = await cascade.entry_source_ip(entry_conn, exit_ip)
+    if not entry_ip or (public_exit and not cascade._is_public(entry_ip)):
+        entry_ip = await _ipv4(entry.host)
+    if public_exit and not cascade._is_public(entry_ip):
+        raise conflict("cascade_ipv4_source_unknown",
+                       "Укажите публичный IPv4 источника входа, который видит выход")
+    if not entry_ip:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Не удалось определить IPv4 серверов")
     return entry_ip, exit_ip
 
 
 async def _pair_addresses(ec, xc, entry: Server, exit_: Server, body: CascadePair) -> tuple[str, str]:
     if body.address_family == "ipv4":
-        return await _addresses(ec, entry, exit_)
+        entry_ip, exit_ip = await _addresses(ec, entry, exit_, body.entry_ipv4_source)
+        if entry_ip == exit_ip:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Вход и выход указывают на один сервер")
+        return entry_ip, exit_ip
     exit_ip = body.exit_endpoint or await cascade_endpoints.discover_ipv6(xc)
     entry_ip = body.entry_endpoint or await cascade_endpoints.discover_ipv6(ec)
     if not exit_ip or not entry_ip:
@@ -344,15 +365,7 @@ async def probe_transport(
         async with nodelock.hold("cascade", first, wait=0.1), nodelock.hold("cascade", second, wait=0.1):
             async with _locked_pair(entry, exit_, report) as (ec, xc):
                 await _ensure_free(session, entry, exit_)
-                entry_source, exit_ip = await _pair_addresses(ec, xc, entry, exit_, body)
-                entry_ip = (await _ipv4(entry.host) or entry_source) if body.address_family == "ipv4" else entry_source
-                if cascade._is_public(entry_ip) and not cascade._is_public(entry_source):
-                    entry_source = entry_ip
-                entry_addresses = await server_ops._host_addrs(entry.host)
-                exit_addresses = await server_ops._host_addrs(exit_.host)
-                if entry_ip == exit_ip or entry_addresses & exit_addresses:
-                    raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                        "Вход и выход указывают на один сервер")
+                entry_ip, exit_ip = await _pair_addresses(ec, xc, entry, exit_, body)
                 nat = {
                     "entry_nat": cascade.behind_nat(await cascade._route_src(ec, exit_ip), entry_ip),
                     "exit_nat": cascade.behind_nat(await cascade._route_src(xc, entry_ip), exit_ip),
@@ -361,7 +374,7 @@ async def probe_transport(
                 report("exit", "queued", "pending")
                 task = asyncio.create_task(cascade_probe.run(
                     xc, ec, entry_ip, exit_ip, body.transport, body.entry_port, body.exit_port,
-                    entry_source_ip=entry_source, prepare_missing_image=body.prepare_missing_image,
+                    prepare_missing_image=body.prepare_missing_image,
                     reserved_exit_ports=_reserved_ports(await _siblings(session, exit_.id), body.transport),
                     on_progress=report if run_id else None,
                 ))
@@ -520,6 +533,8 @@ async def create(
 def _create_request_data(body: CascadeCreate) -> dict:
     # Requests stored by earlier versions have no routes key.
     excluded = {"routes"} if not body.routes else set()
+    if not body.entry_ipv4_source:
+        excluded.add("entry_ipv4_source")
     if body.address_family == "ipv4":
         excluded |= {"address_family", "entry_endpoint", "exit_endpoint"}
     return body.model_dump(mode="json", exclude=excluded)
@@ -561,10 +576,6 @@ async def _create_cascade(body: CascadeCreate, request: Request, user: CurrentUs
                 params |= cascade.new_vless_params()
                 params["port"] = await _vless_port(xc, _reserved_ports(siblings, "vless"))
             elif body.transport == "awg":
-                # The endpoint/firewall peer is the server's reachable address,
-                # not a cloud VM's private source address behind provider NAT.
-                if body.address_family == "ipv4":
-                    params["entry_ip"] = await _ipv4(entry.host) or entry_ip
                 await _awg_preflight(ec)
                 params |= cascade_awg.new_params()
                 params["entry_port"] = await _awg_port(ec, body.entry_port)
@@ -957,10 +968,21 @@ async def recover_entry(entry_id: int, body: EntryRecoveryRequest,
 
 
 @router.delete("/{cascade_id}", status_code=status.HTTP_204_NO_CONTENT)
-@_pair_operation
 async def delete(
-    cascade_id: int, user: CurrentUser, session: SessionDep, force: bool = False
+    cascade_id: int, user: CurrentUser, session: SessionDep, request: Request,
+    force: bool = False,
 ) -> None:
+    node_ids = await _delete(cascade_id, user, session, force)
+    # The pair is free now. Keep the normal card reload after 204 current,
+    # using separate sessions and the server check's observation CAS.
+    await asyncio.gather(*(
+        _refresh_after_delete(request.app.state.session_factory, server_id)
+        for server_id in node_ids
+    ))
+
+
+@_pair_operation
+async def _delete(cascade_id: int, user: CurrentUser, session: SessionDep, force: bool) -> list[int]:
     c = await _get_or_404(cascade_id, session)
     _check_local_install(c.id)
     params = json.loads(c.params or "{}")
@@ -1011,13 +1033,15 @@ async def delete(
         session, user.username, "cascade_delete", name,
         "без разборки на сервере" if errors else "",
     )
-    # туннеля больше нет: перечитываем ноды, чтобы бейдж GRE и маршрут не висели
-    # до следующей проверки
-    if not errors:
-        for server in (entry, exit_):
-            if server is None:
-                continue
-            try:
+    return [] if errors else [server.id for server in (entry, exit_) if server is not None]
+
+
+async def _refresh_after_delete(factory, server_id: int) -> None:
+    try:
+        async with asyncio.timeout(120), factory() as session:
+            server = await session.get(Server, server_id)
+            if server is not None:
                 await server_ops.run_check(session, server, get_settings())
-            except Exception:  # noqa: BLE001 — каскад уже разобран
-                pass
+    except Exception as exc:  # noqa: BLE001 — teardown already completed
+        await debug_context.arecord(operation="cascade", level="warning", server_id=server_id,
+                                    exc=exc, stage="verify")

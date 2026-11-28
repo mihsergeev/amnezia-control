@@ -179,6 +179,10 @@ export function CascadeWizard({
   const [addressFamily, setAddressFamily] = useState<'ipv4' | 'ipv6'>((resume ?? replacement)?.address_family ?? 'ipv4')
   const [entryEndpoint, setEntryEndpoint] = useState(replacement?.address_family === 'ipv6' ? replacement.entry_ip : '')
   const [exitEndpoint, setExitEndpoint] = useState('')
+  const [entryIpv4Source, setEntryIpv4Source] = useState('')
+  const addressOptions = addressFamily === 'ipv6'
+    ? { address_family: addressFamily, entry_endpoint: entryEndpoint.trim(), exit_endpoint: exitEndpoint.trim() }
+    : entryIpv4Source.trim() ? { entry_ipv4_source: entryIpv4Source.trim() } : {}
   const [cascade, setCascade] = useState<Cascade | null>(resume ?? null)
   const createRequests = useRef(new Map<string, CascadeCreateRequest>())
   const [extra, setExtra] = useState<Server[]>([])
@@ -380,8 +384,7 @@ export function CascadeWizard({
       await runTransportProbes(async (kind, signal) => {
         try {
           return await probeCascadeTransport(eId, xId, kind,
-            { entry_port: ports.entry_port ?? null, exit_port: ports.exit_port ?? null }, signal, kind === prepareTransport, runId,
-            addressFamily === 'ipv6' ? { address_family: addressFamily, entry_endpoint: entryEndpoint.trim(), exit_endpoint: exitEndpoint.trim() } : {})
+            { entry_port: ports.entry_port ?? null, exit_port: ports.exit_port ?? null }, signal, kind === prepareTransport, runId, addressOptions)
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             controller.abort()
@@ -471,7 +474,7 @@ export function CascadeWizard({
       entry_id: entryId,
       exit_id: exitId,
       transport,
-      ...(addressFamily === 'ipv6' ? { address_family: addressFamily, entry_endpoint: entryEndpoint.trim(), exit_endpoint: exitEndpoint.trim() } : {}),
+      ...addressOptions,
       ...(transport === 'awg' ? requestedPorts : {}),
       ...(entryCountry ? { entry_country: entryCountry } : {}),
       ...(replacement?.routes?.length ? { routes: replacement.routes } : {}),
@@ -561,12 +564,16 @@ export function CascadeWizard({
     if (id !== entryId) {
       setEntryCountry('')
       setEntryEndpoint('')
+      setEntryIpv4Source('')
     }
     setEntryId(id)
   }
 
   function pickExit(id: number) {
-    if (id !== exitId) setExitEndpoint('')
+    if (id !== exitId) {
+      setExitEndpoint('')
+      setEntryIpv4Source('')
+    }
     setExitId(id)
   }
 
@@ -927,6 +934,13 @@ export function CascadeWizard({
               <label>{t('IPv6 выхода')}<input className="mono" maxLength={45} value={exitEndpoint} disabled={busy || recoveryBusy || recoveryConfirm}
                 placeholder={t('Автоматически')} onChange={event => changeAddress(() => setExitEndpoint(event.target.value))} /></label>
             </div>}
+            {addressFamily === 'ipv4' && <details className="cas-port-options">
+              <summary>{t('Вход за NAT')}</summary>
+              <label>{t('Публичный IPv4 источника входа')}<input className="mono" maxLength={15} value={entryIpv4Source}
+                disabled={busy || recoveryBusy || recoveryConfirm} placeholder={t('Автоматически')}
+                onChange={event => changeAddress(() => setEntryIpv4Source(event.target.value))} /></label>
+              <p className="muted small">{t('Укажите адрес, с которого выход видит пакеты выбранного транспорта. Он может отличаться от адреса обычного веб-трафика.')}</p>
+            </details>}
             <div className="cas-opts cas-opts-compact">
               {PROBE_TRANSPORTS.map(k => <label key={k} className={`cas-transport-option${transport === k ? ' on' : ''}`}>
                 <input type="radio" name="cas-transport" checked={transport === k} disabled={busy || recoveryBusy || recoveryConfirm}

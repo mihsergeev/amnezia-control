@@ -1279,7 +1279,7 @@ export function ServersPage({ onUnauthorized }: Props) {
       else setUnbuild({
         c: unbuild.c,
         error: err instanceof Error ? err.message : t('Ошибка'),
-        canForget: err instanceof ApiError && err.status === 502,
+        canForget: err instanceof ApiError && err.status === 502 && err.hasJsonBody,
       })
     } finally {
       setUnbuilding(false)

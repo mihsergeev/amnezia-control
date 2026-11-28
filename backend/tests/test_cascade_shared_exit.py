@@ -272,7 +272,7 @@ def remote_mocks(monkeypatch):
         async with nodelock.hold("cascade", server.id):
             await asyncio.sleep(0.005)
             yield SimpleNamespace(host=server.host)
-    async def addresses(conn, entry, exit_):return entry.host, exit_.host
+    async def addresses(conn, entry, exit_, entry_ipv4_source=""):return entry.host, exit_.host
     async def available(*args):return None
     async def no_owner(*args, **kwargs):return None
     async def occupied(conn):return []
@@ -365,7 +365,7 @@ async def test_concurrent_aliases_of_the_same_physical_exit_conflict(
     barrier = asyncio.Barrier(2)
     spawns = []
 
-    async def addresses(conn, entry, exit_):
+    async def addresses(conn, entry, exit_, entry_ipv4_source=""):
         await asyncio.wait_for(barrier.wait(), timeout=5)
         return entry.host, exit_.host
 
@@ -389,8 +389,9 @@ async def test_create_request_replay_returns_existing_job(
     entry, exit_, other, _ = await setup_nodes(session_factory)
     remote_mocks(monkeypatch)
     spawns = []
+    active = True
     monkeypatch.setattr(cascadejob, "spawn", lambda _app, cid: spawns.append(cid))
-    monkeypatch.setattr(cascadejob, "running", lambda cid: cid in spawns)
+    monkeypatch.setattr(cascadejob, "running", lambda cid: active and cid in spawns)
     payload = {"entry_id": entry, "exit_id": exit_, "transport": "gre", "entry_country": "DE",
                "request_id": "da93395d-a562-46b5-8f4a-515cf9bdffbe"}
     first, retry = await asyncio.gather(*(
@@ -402,6 +403,9 @@ async def test_create_request_replay_returns_existing_job(
     async with session_factory() as session:
         (await session.get(Cascade, cid)).status = "ready"
         await session.commit()
+    finishing = await client.post("/api/cascades", headers=auth_headers, json=payload)
+    assert finishing.status_code == 202 and finishing.json()["status"] == "installing"
+    active = False
     replay = await client.post("/api/cascades", headers=auth_headers, json=payload)
     assert replay.status_code == 202 and replay.json()["status"] == "ready"
     conflict = await client.post("/api/cascades", headers=auth_headers, json=payload | {"exit_id": other})

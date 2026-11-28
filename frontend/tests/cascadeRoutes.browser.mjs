@@ -63,6 +63,56 @@ async function agree(page, action) { page.once('dialog', (dialog) => dialog.acce
 async function waitAttribute(page, name, value) { await page.waitForFunction(({ name, value }) => document.querySelector('output')?.getAttribute(name) === value, { name, value }) }
 try {
   {
+    const page = await browser.newPage()
+    const body = await server.transformIndexHtml('/cascade-delete-test', '<!doctype html><html><head></head><body></body></html>')
+    await page.route('**/cascade-delete-test', (route) => route.fulfill({ contentType: 'text/html', body }))
+    await page.goto(`${server.resolvedUrls.local[0]}cascade-delete-test`)
+    const present = { status: 200, json: { id: 91 } }
+    const missing = { status: 404, json: { detail: 'Каскад не найден' } }
+    const gatewayTimeout = { status: 504, contentType: 'text/html', body: '<html>Gateway timeout</html>' }
+    async function deletion(deleteReply, getReply) {
+      const path = '**/api/cascades/91'
+      const methods = []
+      const handle = async (route) => {
+        const method = route.request().method()
+        methods.push(method)
+        if (method === 'DELETE' && deleteReply === null) return route.abort('failed')
+        return route.fulfill(method === 'DELETE' ? deleteReply : getReply)
+      }
+      await page.route(path, handle)
+      try {
+        const result = await page.evaluate(async () => {
+          const { deleteCascade } = await import('/src/api.ts')
+          try {
+            await deleteCascade(91)
+            return { ok: true }
+          } catch (error) {
+            return { status: error.status, message: error.message }
+          }
+        })
+        return { result, methods }
+      } finally {
+        await page.unroute(path, handle)
+      }
+    }
+    for (const reply of [null, gatewayTimeout]) {
+      assert.deepEqual(await deletion(reply, missing), { result: { ok: true }, methods: ['DELETE', 'GET'] })
+    }
+    for (const reply of [present, { status: 404, json: { error: 'Not found' } }]) {
+      const { result, methods } = await deletion(gatewayTimeout, reply)
+      assert.equal(result.status, 504)
+      assert.deepEqual(methods, ['DELETE', 'GET'])
+    }
+    for (const status of [409, 502, 504]) {
+      const message = `Cascade error ${status}`
+      assert.deepEqual(await deletion({ status, json: { detail: message } }, missing), {
+        result: { status, message }, methods: ['DELETE'],
+      })
+    }
+    checks.push('cascade delete confirms absence after a lost response and never repeats the deletion')
+    await page.close()
+  }
+  {
     const { page, calls, control } = await fixture()
     assert.equal(await rowList(page).count(), 16)
     assert.equal(await save(page).isDisabled(), true)

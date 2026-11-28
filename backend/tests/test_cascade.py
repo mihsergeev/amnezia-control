@@ -1068,7 +1068,7 @@ class _Conn:
         return type("R", (), {"stdout": out})()
 
 
-@pytest.mark.parametrize("rev, upgraded", [("0", True), ("1", True), (cascade.SCRIPTS_REV, False), ("", False)])
+@pytest.mark.parametrize("rev, upgraded", [("0", True), ("1", True), ("11", True), (cascade.SCRIPTS_REV, False), ("", False)])
 async def test_check_upgrades_old_entry_scripts(rev, upgraded) -> None:
     first = "CASCADE_GW=yes\n" + (f"CASCADE_REV={rev}\n" if rev else "")
     conn = _Conn([first, f"CASCADE_GW=yes\nCASCADE_REV={cascade.SCRIPTS_REV}\n"])
@@ -1176,6 +1176,12 @@ def test_geo_download_skips_failed_socks_and_uses_explicit_ipv6_fallback(tmp_pat
         assert " -4 " in ipv4 and " -6 " in ipv6
         assert ipv4.split()[-1] == ipv6.split()[-1]
         assert "--retry 1 --retry-max-time 18" in ipv4
+        limit4, limit6 = (int(line.split("--max-time ", 1)[1].split()[0]) for line in (ipv4, ipv6))
+        if ipv4.endswith(".sha256sum"):
+            assert limit4 == limit6 == 12
+        else:
+            assert 300 < limit4 <= 330
+            assert limit6 == 150
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required")

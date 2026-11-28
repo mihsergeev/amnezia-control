@@ -43,11 +43,13 @@ export function logoUrl(version: string, theme: LogoTheme) {
 export class ApiError extends Error {
   status: number
   code?: string
+  hasJsonBody: boolean
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, hasJsonBody = true) {
     super(message)
     this.status = status
     this.code = code
+    this.hasJsonBody = hasJsonBody
   }
 }
 
@@ -179,7 +181,7 @@ async function responseData<T>(res: Response): Promise<T> {
   const body = await res.json().catch(() => null)
   if (!res.ok) {
     const code = body?.detail?.code
-    throw new ApiError(errorDetail(body, res.status), res.status, typeof code === 'string' ? code : undefined)
+    throw new ApiError(errorDetail(body, res.status), res.status, typeof code === 'string' ? code : undefined, body !== null)
   }
   return body as T
 }
@@ -1495,7 +1497,12 @@ export function getCascadeProbeProgress(runId: string, signal?: AbortSignal): Pr
   return api(`/api/cascades/probe-transport/${encodeURIComponent(runId)}/progress`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
 }
 
-export type CascadeAddressOptions = { address_family?: 'ipv4' | 'ipv6'; entry_endpoint?: string; exit_endpoint?: string }
+export type CascadeAddressOptions = {
+  address_family?: 'ipv4' | 'ipv6'
+  entry_endpoint?: string
+  exit_endpoint?: string
+  entry_ipv4_source?: string
+}
 
 export type CascadeCreateRequest = CascadeAddressOptions & {
   entry_id: number
@@ -1611,6 +1618,21 @@ export function checkCascade(id: number): Promise<CascadeCheck> {
   return api<CascadeCheck>(`/api/cascades/${id}/check`, { method: 'POST' })
 }
 
-export function deleteCascade(id: number, force = false): Promise<void> {
-  return api<void>(`/api/cascades/${id}${force ? '?force=true' : ''}`, { method: 'DELETE' })
+export async function deleteCascade(id: number, force = false): Promise<void> {
+  const path = `/api/cascades/${id}`
+  try {
+    await api<void>(`${path}${force ? '?force=true' : ''}`, { method: 'DELETE' })
+  } catch (error) {
+    const replyLost = error instanceof TypeError ||
+      error instanceof ApiError && !error.hasJsonBody && [502, 503, 504].includes(error.status)
+    if (!replyLost) throw error
+    // The server can finish after a broken connection. Confirm absence with a
+    // read; never repeat the destructive request or suppress a server error.
+    try {
+      await api<Cascade>(path, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
+    } catch (checkError) {
+      if (checkError instanceof ApiError && checkError.status === 404 && checkError.message === 'Каскад не найден') return
+    }
+    throw error
+  }
 }
