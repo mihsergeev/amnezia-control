@@ -10,6 +10,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 - Give slow direct IPv4 GEO downloads more of the shared time budget while retaining the short timeout for a stalled proxy and the integrity checks for both databases.
 - Mark a cascade ready after node locks are released. Increase the removal timeout in the bundled reverse proxy and check the result if the browser loses the response.
 - Bound SSH channel opening and remote command time during cascade removal. Preserve the cascade record when normal teardown cannot be confirmed.
+- Let the bundled proxy wait for the server when issuing an AmneziaWG 2 or 3 client profile. Forward the result without retrying the request.
 
 ## [0.84.92] - 2026-11-28
 
