@@ -22,6 +22,7 @@ import {
   type Server,
 } from './api'
 import { copyText } from './clipboard'
+import { parseIpv4 } from './cascadeRouteDraft'
 import { countryFlag, formatBytes } from './format'
 import {
   cascadeEntryCountry, cascadeEntryOwnershipError, cascadeLocalExpected, cascadeLocalRoute, cascadeMeasurement, cascadePort, cascadeRequestId,
@@ -180,9 +181,11 @@ export function CascadeWizard({
   const [entryEndpoint, setEntryEndpoint] = useState(replacement?.address_family === 'ipv6' ? replacement.entry_ip : '')
   const [exitEndpoint, setExitEndpoint] = useState('')
   const [entryIpv4Source, setEntryIpv4Source] = useState('')
+  const ipv4Source = entryIpv4Source.trim()
+  const hasManualIpv4 = addressFamily === 'ipv4' && parseIpv4(ipv4Source) !== null
   const addressOptions = addressFamily === 'ipv6'
     ? { address_family: addressFamily, entry_endpoint: entryEndpoint.trim(), exit_endpoint: exitEndpoint.trim() }
-    : entryIpv4Source.trim() ? { entry_ipv4_source: entryIpv4Source.trim() } : {}
+    : ipv4Source ? { entry_ipv4_source: ipv4Source } : {}
   const [cascade, setCascade] = useState<Cascade | null>(resume ?? null)
   const createRequests = useRef(new Map<string, CascadeCreateRequest>())
   const [extra, setExtra] = useState<Server[]>([])
@@ -955,7 +958,7 @@ export function CascadeWizard({
                 <button className="ghost" disabled={busy || recoveryConfirm} onClick={() => void runProbe(entryId, exitId, transport)}>{t('Подготовить и проверить')}</button>}
             </div>
             <p className="muted small">{transport === 'gre' ? t('Туннель без шифрования межсерверного участка. Выбирайте только при осознанной необходимости открытого GRE.') : t('Работаем с межсерверным каналом. Клиентские ключи не меняются.')}</p>
-            {(!entry?.country || entryCountry) && countryInput()}
+            {(!entry?.country || entryCountry || hasManualIpv4) && countryInput()}
             {transport === 'awg' && <details className="cas-port-options">
               <summary>{t('UDP-порты межсерверного канала')}</summary>
               <p className="muted small">{t('Пустые поля — автоматический выбор. Проверенные UDP-порты сохраняются при установке.')}</p>

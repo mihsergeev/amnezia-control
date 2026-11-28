@@ -6,7 +6,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 
 ## [0.84.93] - 2026-11-28
 
-- Allow an IPv4 cascade entry behind NAT to specify the source address seen by its exit. Use the same address in transport checks, peer configuration, and firewall rules.
+- Allow an IPv4 cascade entry behind NAT to specify the source address seen by its exit. Use the same address in transport checks, peer configuration, and firewall rules. The wizard also lets administrators override the routing country when the detected country is wrong.
 - Give slow direct IPv4 GEO downloads more of the shared time budget while retaining the short timeout for a stalled proxy and the integrity checks for both databases.
 - Mark a cascade ready after node locks are released. Increase the removal timeout in the bundled reverse proxy and check the result if the browser loses the response.
 - Bound SSH channel opening and remote command time during cascade removal. Preserve the cascade record when normal teardown cannot be confirmed.

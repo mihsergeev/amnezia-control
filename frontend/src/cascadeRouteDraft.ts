@@ -1,7 +1,7 @@
 import type { CascadeRoute, CascadeRouteDestinationResult } from './api'
 
 export const MAX_CASCADE_ROUTES = 100
-function ipv4(value: string): number | null {
+export function parseIpv4(value: string): number | null {
   const parts = value.split('.')
   if (parts.length !== 4 || !parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)) return null
   return parts.reduce((result, part) => result * 256 + Number(part), 0)
@@ -9,7 +9,7 @@ function ipv4(value: string): number | null {
 
 function ipRange(destination: string): [number, number] | null {
   const [host, bits] = destination.split('/')
-  const ip = ipv4(host)
+  const ip = parseIpv4(host)
   return ip === null ? null : [ip, ip + 2 ** (32 - (bits === undefined ? 32 : Number(bits))) - 1]
 }
 
