@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app import cascadejob, nodelock, sshops
 from app.api import cascades as cascades_api
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_ssh, network
 
 
 async def _servers(session_factory, n=2) -> list[int]:
@@ -47,38 +48,45 @@ async def test_double_click_creates_one_cascade(
     client: httpx.AsyncClient, auth_headers, session_factory, monkeypatch
 ) -> None:
     a, b = await _servers(session_factory)
+    checked = 0
+    both_checked = asyncio.Event()
+    spawned = []
+    real_pair = cascades_api._pair
 
-    @asynccontextmanager
-    async def fake_locked(server):
-        # настоящая блокировка ноды; пауза внутри дает второму запросу дойти до нее
-        async with nodelock.hold("cascade", server.id):
-            await asyncio.sleep(0.05)
-            yield object()
+    async def pair_after_both_checks(body, session):
+        nonlocal checked
+        pair = await real_pair(body, session)
+        # Both requests pass the initial role check before either can install.
+        checked += 1
+        if checked == 2:
+            both_checked.set()
+        await asyncio.wait_for(both_checked.wait(), 5)
+        return pair
 
     async def addresses(conn, entry, exit_, entry_ipv4_source=""):
-        return "203.0.113.20", "203.0.113.21"
-
-    async def available(*args):
-        return None
+        assert all(nodelock._locks[("cascade", node)].owner is asyncio.current_task() for node in (a, b))
+        return entry.host, exit_.host
 
     async def occupied(_conn):
         return []
 
-    monkeypatch.setattr(cascades_api, "_locked", fake_locked)
+    reads = mock_ssh(monkeypatch, {a: network("203.0.113.20"), b: network("203.0.113.21")})
+    monkeypatch.setattr(cascades_api, "_pair", pair_after_both_checks)
     monkeypatch.setattr(cascades_api, "_addresses", addresses)
-    monkeypatch.setattr(cascades_api, "_entry_creation_available", available)
     monkeypatch.setattr(cascades_api.cascade_exit, "occupied_networks", occupied)
-    monkeypatch.setattr(cascadejob, "spawn", lambda app, cid: None)
+    monkeypatch.setattr(cascadejob, "spawn", lambda app, cid: spawned.append(cid))
 
     body = {"entry_id": a, "exit_id": b, "transport": "gre"}
     r1, r2 = await asyncio.gather(
         client.post("/api/cascades", json=body, headers=auth_headers),
         client.post("/api/cascades", json=body, headers=auth_headers),
     )
-    assert sorted([r1.status_code, r2.status_code]) == [202, 409]
+    assert sorted([r1.status_code, r2.status_code]) == [202, 409], (r1.text, r2.text)
+    assert sorted(reads) == [a, b]
     async with session_factory() as session:
         rows = (await session.execute(select(Cascade))).scalars().all()
     assert len(rows) == 1
+    assert spawned == [rows[0].id]
 
 
 async def test_cascade_is_ready_only_after_installation_releases_the_pair(
