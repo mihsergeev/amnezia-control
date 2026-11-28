@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   ApiError,
+  checkCascadeAddressFamily,
   createCascade,
   getCascade,
   getCascadeProbeProgress,
@@ -13,6 +14,8 @@ import {
   recoverCascadeEntry,
   reinstallCascade,
   type Cascade,
+  type CascadeAddressCheck,
+  type CascadeAddressOptions,
   type CascadeCreateRequest,
   type CascadeEntryRecovery,
   type CascadeImageTransport,
@@ -27,7 +30,7 @@ import { countryFlag, formatBytes } from './format'
 import {
   cascadeEntryCountry, cascadeEntryOwnershipError, cascadeLocalExpected, cascadeLocalRoute, cascadeMeasurement, cascadePort, cascadeRequestId,
   cascadeTransportLabel, DEFAULT_CASCADE_TRANSPORT, formatProbeMetric,
-  idleProbeRows, matchingProbeProgress, newerProbeProgress, progressElapsed, probeRowTone, PROBE_TRANSPORTS, runTransportProbes, testedAwgPorts,
+  idleProbeRows, matchingProbeProgress, newerProbeProgress, progressElapsed, probeRowTone, PROBE_TRANSPORTS, runTransportProbes,
   type TransportProbeRow, type TransportProbeRows,
 } from './cascadeUi'
 import { CascadeSecurity } from './CascadeSecurity'
@@ -64,6 +67,70 @@ const STEPS: { key: Step; label: string }[] = [
 ]
 
 const EMPTY_SERVER_FORM = { name: '', host: '', port: 22, user: 'root', password: '' }
+
+type AddressFamily = 'ipv4' | 'ipv6'
+type AddressCheck = { key: string; result: CascadeAddressCheck | null }
+type ActiveProbe = { controller: AbortController; transport: CascadeTransport; timer?: number }
+const familyLabels = { ipv4: 'IPv4', ipv6: 'IPv6' } as const
+
+function FamilyCheckStatus({ result, pending, retryDisabled, entryName, exitName, family, onRetry }: {
+  result?: CascadeAddressCheck | null
+  pending: boolean
+  retryDisabled: boolean
+  entryName: string
+  exitName: string
+  family: AddressFamily
+  onRetry: () => void
+}) {
+  const { t } = useI18n()
+  const status = pending ? 'pending' : result?.status ?? 'unknown'
+  if (status === 'available') return <div data-family-status={status} hidden />
+  const blocked = status === 'incompatible' || status === 'selected_unavailable'
+  const families = status === 'incompatible' ? (['ipv4', 'ipv6'] as const) : [family]
+  const missing = (side: 'entry' | 'exit') => families.filter(kind => result?.[side]?.[kind] === 'absent')
+    .map(kind => familyLabels[kind]).join(', ')
+  const entryMissing = missing('entry')
+  const exitMissing = missing('exit')
+  const sshFailures = result?.ssh_failed_sides ?? []
+  function unknownMessage() {
+    switch (result?.reason) {
+      case 'nat_possible':
+        return t('У одного из серверов обнаружен непубличный IPv4. Проверьте связь выбранным транспортом.')
+      case 'manual_endpoint':
+        return t('Связь по ручным адресам проверяется выбранным транспортом.')
+      case 'ssh_unavailable':
+        if (sshFailures.length === 1) {
+          return sshFailures[0] === 'entry'
+            ? t('Не удалось получить адреса входа «{server}». Проверьте SSH-доступ к этому серверу.', { server: entryName })
+            : t('Не удалось получить адреса выхода «{server}». Проверьте SSH-доступ к этому серверу.', { server: exitName })
+        }
+        return t('Не удалось получить адреса по SSH. Проверьте SSH-доступ к серверам.')
+      default:
+        return t('Не удалось подтвердить семейства адресов. Повторите проверку адресов или проверьте выбранный транспорт.')
+    }
+  }
+  return <div className="cas-probe-summary cas-family-check small" data-family-status={status}>
+    <div role="status" className={blocked ? undefined : 'muted'}>
+      {status === 'pending' && t('Проверяем адреса входа и выхода…')}
+      {status === 'unknown' && unknownMessage()}
+      {blocked && <>
+        <strong className="err-text">{status === 'incompatible'
+          ? t('У входа и выхода нет общего семейства IP-адресов.')
+          : t('Выбранное семейство {family} недоступно для канала.', { family: familyLabels[family] })}</strong>
+        {entryMissing && <div>{t('На входе «{server}» отсутствует {family}.', { server: entryName, family: entryMissing })}</div>}
+        {exitMissing && <div>{t('На выходе «{server}» отсутствует {family}.', { server: exitName, family: exitMissing })}</div>}
+        <div>{result?.suggested_family
+          ? t('Для этой пары выберите {family}.', { family: familyLabels[result.suggested_family] })
+          : t('Добавьте одинаковое семейство адресов на оба сервера или выберите другой вход или выход.')}</div>
+      </>}
+    </div>
+    {!pending && <button className="ghost" disabled={retryDisabled} onClick={onRetry}>{t('Повторить проверку адресов')}</button>}
+  </div>
+}
+
+function addressCheckRejected(err: unknown): boolean {
+  return err instanceof ApiError && (err.code === 'cascade_no_common_address_family' || err.code === 'cascade_selected_address_family_unavailable')
+}
 
 function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
   const { t, lang } = useI18n()
@@ -160,34 +227,50 @@ export function CascadeWizard({
   const [script, setScript] = useState<{ server: Server; text: string } | null>(null)
   const [copied, setCopied] = useState(false)
   const [probeRows, setProbeRows] = useState<TransportProbeRows>(idleProbeRows)
-  const activeProbe = useRef<{ controller: AbortController; preparing: boolean } | null>(null)
+  const activeProbe = useRef<ActiveProbe | null>(null)
+  const [probeRunning, setProbeRunning] = useState(false)
+  const [awgProof, setAwgProof] = useState<{ key: string; receipt: string; expiresAt: number } | null>(null)
   const [probeProgress, setProbeProgress] = useState<CascadeProbeProgress | null>(null)
   const [clockNow, setClockNow] = useState(() => Date.now())
-  const probeTimer = useRef<number | undefined>(undefined)
-  const preparing = probeRows.awg.state === 'preparing' || probeRows.vless.state === 'preparing'
   const [entryRecovery, setEntryRecovery] = useState<EntryRecovery | null>(null)
   const [createNeedsRecovery, setCreateNeedsRecovery] = useState(false)
   const recoveryBusy = entryRecovery?.state === 'checking' || entryRecovery?.state === 'removing'
   const recoveryConfirm = entryRecovery?.state === 'confirm'
   const onboardingBusy = busy && (step === 'entry' || step === 'exit')
   function close() {
-    if (!activeProbe.current?.preparing && !recoveryBusy && !onboardingBusy) onClose()
+    if (!recoveryBusy && !onboardingBusy) {
+      stopProbe()
+      onClose()
+    }
   }
   const dismiss = useModalDismiss(close)
   const [transport, setTransport] = useState<CascadeTransport>(replacement?.transport ?? DEFAULT_CASCADE_TRANSPORT)
   const [entryPort, setEntryPort] = useState('')
   const [exitPort, setExitPort] = useState('')
-  const [addressFamily, setAddressFamily] = useState<'ipv4' | 'ipv6'>((resume ?? replacement)?.address_family ?? 'ipv4')
+  const [addressFamily, setAddressFamily] = useState<AddressFamily>((resume ?? replacement)?.address_family ?? 'ipv4')
   const [entryEndpoint, setEntryEndpoint] = useState(replacement?.address_family === 'ipv6' ? replacement.entry_ip : '')
   const [exitEndpoint, setExitEndpoint] = useState('')
   const [entryIpv4Source, setEntryIpv4Source] = useState('')
   const ipv4Source = entryIpv4Source.trim()
   const hasManualIpv4 = addressFamily === 'ipv4' && parseIpv4(ipv4Source) !== null
-  const addressOptions = addressFamily === 'ipv6'
-    ? { address_family: addressFamily, entry_endpoint: entryEndpoint.trim(), exit_endpoint: exitEndpoint.trim() }
-    : ipv4Source ? { entry_ipv4_source: ipv4Source } : {}
+  const selectedEntryEndpoint = addressFamily === 'ipv6' ? entryEndpoint.trim() : ''
+  const selectedExitEndpoint = addressFamily === 'ipv6' ? exitEndpoint.trim() : ''
+  const selectedIpv4Source = addressFamily === 'ipv4' ? ipv4Source : ''
+  const addressOptions = useMemo<CascadeAddressOptions>(() => addressFamily === 'ipv6'
+    ? { address_family: addressFamily, entry_endpoint: selectedEntryEndpoint, exit_endpoint: selectedExitEndpoint }
+    : { address_family: addressFamily, ...(selectedIpv4Source ? { entry_ipv4_source: selectedIpv4Source } : {}) },
+  [addressFamily, selectedEntryEndpoint, selectedExitEndpoint, selectedIpv4Source])
+  const addressKey = JSON.stringify([entryId, exitId, addressOptions])
+  const [addressCheck, setAddressCheck] = useState<AddressCheck | null>(null)
+  const [addressAttempt, setAddressAttempt] = useState(0)
+  const addressResult = addressCheck?.key === addressKey ? addressCheck.result : undefined
+  const addressesPending = addressResult === undefined
+  const addressesBlocked = addressResult?.status === 'incompatible' || addressResult?.status === 'selected_unavailable'
+  const ports = { entry_port: cascadePort(entryPort), exit_port: cascadePort(exitPort) }
+  const awgKey = JSON.stringify([addressKey, ports])
+  const awgReady = awgProof?.key === awgKey && awgProof.expiresAt > performance.now()
   const [cascade, setCascade] = useState<Cascade | null>(resume ?? null)
-  const createRequests = useRef(new Map<string, CascadeCreateRequest>())
+  const createRequests = useRef(new Map<string, string>())
   const [extra, setExtra] = useState<Server[]>([])
   const timer = useRef<number | undefined>(undefined)
   const [pollTick, setPollTick] = useState(0)
@@ -332,38 +415,79 @@ export function CascadeWizard({
   useEffect(() => {
     return () => {
       activeProbe.current?.controller.abort()
+      window.clearTimeout(activeProbe.current?.timer)
       activeProbe.current = null
-      window.clearTimeout(probeTimer.current)
     }
   }, [])
 
   useEffect(() => {
-    setProbeRows(idleProbeRows())
-    setProbeProgress(null)
-  }, [entryId, exitId])
+    if (step !== 'link' || entryId === null || exitId === null) return
+    const controller = new AbortController()
+    const check = window.setTimeout(async () => {
+      try {
+        const result = await checkCascadeAddressFamily(entryId, exitId, addressOptions, controller.signal)
+        if (controller.signal.aborted) return
+        setAddressCheck({ key: addressKey, result })
+        if (result.status === 'incompatible' || result.status === 'selected_unavailable') {
+          setAwgProof(null)
+          setProbeRows(idleProbeRows())
+          setProbeProgress(null)
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) onUnauthorized()
+        setAddressCheck({ key: addressKey, result: null })
+      }
+    }, 200)
+    return () => { controller.abort(); window.clearTimeout(check) }
+  }, [step, entryId, exitId, addressAttempt, addressKey, addressOptions, onUnauthorized])
 
   useEffect(() => {
-    if (!busy && cascade?.status !== 'installing') return
+    if (!awgProof) return
+    const expiry = window.setTimeout(() => setAwgProof(null), Math.max(0, awgProof.expiresAt - performance.now()))
+    return () => window.clearTimeout(expiry)
+  }, [awgProof])
+
+  useEffect(() => {
+    if (!probeRunning && !busy && cascade?.status !== 'installing') return
     const interval = window.setInterval(() => setClockNow(Date.now()), 1000)
     return () => window.clearInterval(interval)
-  }, [busy, cascade?.status])
+  }, [busy, probeRunning, cascade?.status])
+
+  function retryAddressCheck() {
+    setAddressCheck(null)
+    setAddressAttempt(attempt => attempt + 1)
+  }
+
+  function stopProbe() {
+    const run = activeProbe.current
+    if (!run) return
+    run.controller.abort()
+    window.clearTimeout(run.timer)
+    activeProbe.current = null
+    setProbeRunning(false)
+    setProbeProgress(null)
+    setProbeRows(current => ['running', 'preparing'].includes(current[run.transport].state)
+      ? { ...current, [run.transport]: idleProbeRows()[run.transport] } : current)
+  }
 
   async function runProbe(eId = entryId, xId = exitId, prepareTransport?: CascadeImageTransport) {
-    if (eId == null || xId == null || activeProbe.current) return
+    if (eId == null || xId == null || busy || addressesPending || addressesBlocked || activeProbe.current) return
     const selectedTransport = prepareTransport ?? transport
-    const ports = { entry_port: cascadePort(entryPort), exit_port: cascadePort(exitPort) }
     if (selectedTransport === 'awg' && (ports.entry_port === undefined || ports.exit_port === undefined)) {
       setError(t('UDP-порт должен быть целым числом от 1 до 65535 или пустым для автовыбора.'))
       return
     }
     const controller = new AbortController()
-    const run = { controller, preparing: prepareTransport !== undefined }
+    const run: ActiveProbe = { controller, transport: selectedTransport }
     activeProbe.current = run
     const runId = cascadeRequestId()
+    const startedAt = performance.now()
     const pending: CascadeSideProgress = { status: 'pending', stage: 'queued', started_at: null, updated_at: null }
     setProbeProgress({ run_id: runId, entry_server_id: eId, exit_server_id: xId, transport: selectedTransport,
       status: 'running', started_at: '', updated_at: '', sides: { entry: { ...pending }, exit: { ...pending } } })
-    setBusy(true)
+    setProbeRunning(true)
+    if (selectedTransport === 'awg') setAwgProof(null)
     setError(null)
     let finished = false
     const poll = async () => {
@@ -379,7 +503,7 @@ export function CascadeWizard({
           onUnauthorized()
         }
       } finally {
-        if (!finished && activeProbe.current === run && !controller.signal.aborted) probeTimer.current = window.setTimeout(poll, 1000)
+        if (!finished && activeProbe.current === run && !controller.signal.aborted) run.timer = window.setTimeout(poll, 1000)
       }
     }
     void poll()
@@ -393,11 +517,19 @@ export function CascadeWizard({
             controller.abort()
             onUnauthorized()
           }
+          if (!controller.signal.aborted && addressCheckRejected(err)) retryAddressCheck()
           throw err
         }
       }, (kind, row) => {
         if (activeProbe.current !== run || controller.signal.aborted) return
         setProbeRows(current => ({ ...current, [kind]: row }))
+        const result = row.result
+        if (kind === 'awg' && result?.run_id === runId && result.status === 'ok' && result.ok === true && result.probe_receipt) {
+          const lifetime = Date.parse(result.probe_receipt_expires_at ?? '') - Date.parse(result.checked_at)
+          // Base expiry on the server's TTL and a monotonic clock, including the request round trip.
+          const expiresAt = startedAt + lifetime
+          if (expiresAt > performance.now()) setAwgProof({ key: awgKey, receipt: result.probe_receipt, expiresAt })
+        }
       }, controller.signal, err => err instanceof Error ? err.message : t('Ответ проверки не соответствует транспорту.'), prepareTransport, selectedTransport)
       // Fetch the final stage once before stopping the progress loop.
       try {
@@ -407,19 +539,21 @@ export function CascadeWizard({
       } catch { /* The POST result remains authoritative if progress expired. */ }
     } finally {
       finished = true
-      window.clearTimeout(probeTimer.current)
+      window.clearTimeout(run.timer)
       if (!controller.signal.aborted && activeProbe.current === run) setProbeProgress(current => current?.run_id === runId && current.status === 'running'
         ? { ...current, status: 'error', sides: Object.fromEntries(Object.entries(current.sides).map(([side, value]) => [side,
           value.status === 'running' || value.status === 'pending' ? { ...value, status: 'pending', stage: '' } : value])) as CascadeProbeProgress['sides'] } : current)
       if (activeProbe.current === run) {
         activeProbe.current = null
-        if (!controller.signal.aborted) setBusy(false)
+        if (!controller.signal.aborted) setProbeRunning(false)
       }
     }
   }
 
   function changeProbePort(set: (value: string) => void, value: string) {
     set(value)
+    if (activeProbe.current?.transport === 'awg') stopProbe()
+    setAwgProof(null)
     setProbeProgress(current => current?.transport === 'awg' ? null : current)
     // A missing image is independent of the UDP ports.
     setProbeRows(current => current.awg.result?.reason === 'local_image_missing' ? current : { ...current, awg: {
@@ -429,6 +563,9 @@ export function CascadeWizard({
 
   function changeAddress(change: () => void) {
     change()
+    stopProbe()
+    setAwgProof(null)
+    retryAddressCheck()
     setProbeRows(idleProbeRows())
     setProbeProgress(null)
     setError(null)
@@ -466,12 +603,8 @@ export function CascadeWizard({
   }
 
   async function build() {
-    if (entryId == null || exitId == null || invalidCountry) return
-    const ports = { entry_port: cascadePort(entryPort), exit_port: cascadePort(exitPort) }
-    if (transport === 'awg' && (ports.entry_port === undefined || ports.exit_port === undefined)) {
-      setError(t('UDP-порт должен быть целым числом от 1 до 65535 или пустым для автовыбора.'))
-      return
-    }
+    if (entryId == null || exitId == null || busy || activeProbe.current || invalidCountry || addressesPending || addressesBlocked) return
+    if (transport === 'awg' && (!awgReady || !awgProof || awgProof.expiresAt <= performance.now())) return
     const requestedPorts = { entry_port: ports.entry_port ?? null, exit_port: ports.exit_port ?? null }
     const form: Omit<CascadeCreateRequest, 'request_id'> = {
       entry_id: entryId,
@@ -486,14 +619,14 @@ export function CascadeWizard({
     setBusy(true)
     setError(null)
     try {
-      // After an ambiguous response, a fresh probe must not change the sent ports.
-      const request = createRequests.current.get(signature) ?? {
+      // An ambiguous response can be retried with the same request ID and a renewed receipt.
+      const requestId = createRequests.current.get(signature) ?? cascadeRequestId()
+      createRequests.current.set(signature, requestId)
+      const c = await createCascade({
         ...form,
-        ...(transport === 'awg' ? testedAwgPorts(requestedPorts, probeRows.awg.result) : {}),
-        request_id: cascadeRequestId(),
-      }
-      createRequests.current.set(signature, request)
-      const c = await createCascade(request)
+        ...(transport === 'awg' && awgProof ? { probe_receipt: awgProof.receipt } : {}),
+        request_id: requestId,
+      })
       setCreateNeedsRecovery(false)
       setEntryRecovery(null)
       setCascade(c)
@@ -509,6 +642,12 @@ export function CascadeWizard({
         onChanged()
       } else {
         createRequests.current.delete(signature)
+        if (err instanceof ApiError && (err.code === 'cascade_awg_probe_failed' || err.code === 'cascade_awg_probe_stale')) {
+          setAwgProof(null)
+          setProbeRows(current => ({ ...current, awg: idleProbeRows().awg }))
+          setProbeProgress(current => current?.transport === 'awg' ? null : current)
+        }
+        if (addressCheckRejected(err)) retryAddressCheck()
         handleError(err)
       }
     } finally {
@@ -565,17 +704,21 @@ export function CascadeWizard({
 
   function pickEntry(id: number) {
     if (id !== entryId) {
-      setEntryCountry('')
-      setEntryEndpoint('')
-      setEntryIpv4Source('')
+      changeAddress(() => {
+        setEntryCountry('')
+        setEntryEndpoint('')
+        setEntryIpv4Source('')
+      })
     }
     setEntryId(id)
   }
 
   function pickExit(id: number) {
     if (id !== exitId) {
-      setExitEndpoint('')
-      setEntryIpv4Source('')
+      changeAddress(() => {
+        setExitEndpoint('')
+        setEntryIpv4Source('')
+      })
     }
     setExitId(id)
   }
@@ -885,7 +1028,7 @@ export function CascadeWizard({
     <div className="clients-head">
       <h3>{title}</h3>
       {closable && (
-        <button className="ghost" disabled={preparing || recoveryBusy || onboardingBusy} onClick={close}>
+        <button className="ghost" disabled={recoveryBusy || onboardingBusy} onClick={close}>
           {t('Закрыть')}
         </button>
       )}
@@ -925,9 +1068,12 @@ export function CascadeWizard({
           <>
             {head(t('Новый каскад'))}
             {steps}
+            <FamilyCheckStatus result={addressResult} pending={addressesPending} retryDisabled={busy || probeRunning || recoveryConfirm} family={addressFamily}
+              entryName={entry?.name || entry?.host || t('Вход')} exitName={exit?.name || exit?.host || t('Выход')}
+              onRetry={retryAddressCheck} />
             <p className="muted small">{t('Выберите канал и запустите проверку. Этапы показаны отдельно для каждого сервера.')}</p>
             <label>{t('Адреса между узлами каскада')}<select value={addressFamily} disabled={busy || recoveryBusy || recoveryConfirm}
-              onChange={event => changeAddress(() => setAddressFamily(event.target.value as 'ipv4' | 'ipv6'))}>
+              onChange={event => changeAddress(() => setAddressFamily(event.target.value as AddressFamily))}>
               <option value="ipv4">IPv4</option><option value="ipv6">IPv6</option>
             </select></label>
             <p className="muted small">{t('Это только межсерверный канал. Адрес SSH и подключение клиентов по IPv4 не меняются. При выборе IPv6 перехода на IPv4 нет.')}</p>
@@ -947,15 +1093,19 @@ export function CascadeWizard({
             <div className="cas-opts cas-opts-compact">
               {PROBE_TRANSPORTS.map(k => <label key={k} className={`cas-transport-option${transport === k ? ' on' : ''}`}>
                 <input type="radio" name="cas-transport" checked={transport === k} disabled={busy || recoveryBusy || recoveryConfirm}
-                  onChange={() => setTransport(k)} />
+                  onChange={() => { stopProbe(); setTransport(k); setError(null) }} />
                 <span><b>{cascadeTransportLabel(k)}</b><small className="muted">{k === 'awg' ? t('UDP · шифрование') : k === 'vless' ? t('TCP · шифрование') : t('Без шифрования')}</small></span>
               </label>)}
             </div>
             {sides(false)}
             <div className="cas-probe-summary">
               <TransportProbeStatus row={probeRows[transport]} />
+              {transport === 'awg' && !awgReady && !addressesBlocked && <p className="muted small" id="cas-awg-requirement">
+                {t('Для сборки каскада по AWG нужна успешная проверка транспорта с выбранными настройками.')}
+              </p>}
               {transport !== 'gre' && probeRows[transport].state === 'unavailable' && probeRows[transport].result?.reason === 'local_image_missing' &&
-                <button className="ghost" disabled={busy || recoveryConfirm} onClick={() => void runProbe(entryId, exitId, transport)}>{t('Подготовить и проверить')}</button>}
+                <button className="ghost" disabled={busy || recoveryConfirm || probeRunning || addressesPending || addressesBlocked}
+                  onClick={() => void runProbe(entryId, exitId, transport)}>{t('Подготовить и проверить')}</button>}
             </div>
             <p className="muted small">{transport === 'gre' ? t('Туннель без шифрования межсерверного участка. Выбирайте только при осознанной необходимости открытого GRE.') : t('Работаем с межсерверным каналом. Клиентские ключи не меняются.')}</p>
             {(!entry?.country || entryCountry || hasManualIpv4) && countryInput()}
@@ -1056,6 +1206,8 @@ export function CascadeWizard({
               className="ghost"
               disabled={busy || recoveryConfirm}
               onClick={() => {
+                stopProbe()
+                setAddressCheck(null)
                 setError(null)
                 setCreateNeedsRecovery(false)
                 setEntryRecovery(null)
@@ -1067,7 +1219,7 @@ export function CascadeWizard({
             </button>
           )}
           {step === 'link' && (
-            <button className="ghost" disabled={busy || recoveryConfirm} onClick={() => runProbe()}>
+            <button className="ghost" disabled={busy || recoveryConfirm || probeRunning || addressesPending || addressesBlocked} onClick={() => runProbe()}>
               {t('Проверить выбранный транспорт')}
             </button>
           )}
@@ -1085,7 +1237,8 @@ export function CascadeWizard({
               <button onClick={removeOldGateway}>{t('Снять старый шлюз')}</button>
             </>}
             {step === 'link' && !recoveryConfirm && (
-              <button disabled={busy || invalidCountry} onClick={build}>
+              <button disabled={busy || invalidCountry || probeRunning || addressesPending || addressesBlocked || transport === 'awg' && !awgReady}
+                aria-describedby={transport === 'awg' && !awgReady && !addressesBlocked ? 'cas-awg-requirement' : undefined} onClick={build}>
                 {t('Собрать каскад')}
               </button>
             )}

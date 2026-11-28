@@ -15,6 +15,7 @@ from sqlalchemy import select
 from app import cascade, cascade_awg, cascadejob
 from app.api import cascades as api
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_unavailable_network_inventory
 
 
 def params():
@@ -227,6 +228,7 @@ def test_preflight_rejects_manual_or_unlabelled_carrier(tmp_path, monkeypatch, c
 
 
 async def test_create_awg_preserves_secrets_in_storage_only(client, auth_headers, session_factory, monkeypatch):
+    mock_unavailable_network_inventory(monkeypatch)
     async with session_factory() as session:
         nodes = [Server(name=f"node-{n}", host=f"192.0.2.{n}", last_check_ok=True) for n in (10, 20)]
         session.add_all(nodes)

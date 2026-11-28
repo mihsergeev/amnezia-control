@@ -3810,6 +3810,7 @@ button.srv-hop-selected {
 .cas-probe-summary { padding: 0.7rem 0.85rem; border: 1px solid var(--border); border-radius: 10px; }
 .cas-probe-summary .cas-transport-probe { margin-top: 0; }
 .cas-probe-summary button { margin-top: 0.65rem; }
+.cas-family-check [role='status'] { display: grid; gap: 0.3rem; overflow-wrap: anywhere; }
 .cas-details summary { cursor: pointer; font-size: 0.86rem; color: var(--text-muted); }
 .cas-opts.cas-opts-compact { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; }
 .cas-opts-compact .cas-transport-option { flex-direction: row; align-items: center; margin: 0; padding: 0.65rem; }

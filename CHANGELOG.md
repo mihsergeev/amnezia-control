@@ -4,6 +4,11 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.95] - 2026-11-29
+
+- Check whether the entry and exit have a common IP family when the cascade wizard reaches the connection step. Explain which endpoint lacks IPv4 or IPv6 when the two cannot connect.
+- Require a successful AmneziaWG transport check in the wizard before building a cascade. Changing the endpoints or transport settings requires a new check.
+
 ## [0.84.94] - 2026-11-28
 
 - Validate the IPv4 address returned by each cascade egress check before marking the gateway ready. An invalid or incomplete response now triggers the fallback check. If both checks fail, installation rolls back and the log records the status of each attempt.

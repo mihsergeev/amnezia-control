@@ -964,6 +964,25 @@ class CascadePair(BaseModel):
         return self
 
 
+class CascadeAddressFamilySide(BaseModel):
+    ipv4: Literal["available", "absent", "unknown"]
+    ipv6: Literal["available", "absent", "unknown"]
+
+
+class CascadeAddressFamilyOut(BaseModel):
+    status: Literal["available", "incompatible", "selected_unavailable", "unknown"]
+    reason: Literal[
+        "common_family", "no_common_family", "selected_family_absent", "inventory_unavailable",
+        "ssh_unavailable", "ambiguous", "manual_endpoint", "nat_possible",
+    ]
+    message: str
+    address_family: Literal["ipv4", "ipv6"]
+    suggested_family: Literal["ipv4", "ipv6"] | None = None
+    ssh_failed_sides: list[Literal["entry", "exit"]] = Field(default_factory=list)
+    entry: CascadeAddressFamilySide
+    exit: CascadeAddressFamilySide
+
+
 class CascadeInstall(BaseModel):
     entry_country: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
 
@@ -984,6 +1003,7 @@ class CascadeCreate(CascadePair, CascadeInstall, RouteUpdate):
     entry_port: int | None = Field(default=None, ge=1, le=65535)
     exit_port: int | None = Field(default=None, ge=1, le=65535)
     request_id: UUID | None = None
+    probe_receipt: UUID | None = None
 
     @model_validator(mode="after")
     def awg_ports_only(self):
@@ -1050,6 +1070,8 @@ class CascadeTransportProbeOut(BaseModel):
     transport: Literal["awg", "vless", "gre"]
     measurement: Literal["awg", "vless", "gre"]
     run_id: str
+    probe_receipt: UUID | None = None
+    probe_receipt_expires_at: datetime | None = None
     requested_bytes: int
     status: Literal["ok", "failed", "unavailable"]
     ok: bool | None

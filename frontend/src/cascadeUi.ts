@@ -143,18 +143,6 @@ export async function runTransportProbes(
   }
 }
 
-export function testedAwgPorts(
-  requested: { entry_port: number | null; exit_port: number | null },
-  result: CascadeTransportProbe | null,
-): { entry_port: number | null; exit_port: number | null } {
-  const valid = (port: number | null | undefined) => port != null && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
-  const measured = result?.transport === 'awg' && result.measurement === 'awg' && result.status === 'ok' && result.ok === true
-  return {
-    entry_port: requested.entry_port ?? (measured ? valid(result.entry_port) : null),
-    exit_port: requested.exit_port ?? (measured ? valid(result.exit_port) : null),
-  }
-}
-
 export function cascadeMeasurement(cascade: Pick<Cascade, 'transport' | 'probe'>): { label: string; mbps: number } | null {
   const measured = cascade.probe[cascade.transport]
   if (measured && 'measurement' in measured) {

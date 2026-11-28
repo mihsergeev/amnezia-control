@@ -14,6 +14,7 @@ from app import cascade, cascade_awg, cascade_endpoints, cascade_exit, cascade_p
 from app.api import cascades as api
 from app.schemas import CascadeCreate, CascadePair
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_unavailable_network_inventory
 from test_cascade_probe import Process
 from test_cascade_shared_exit import params, remote_mocks, setup_nodes
 
@@ -39,6 +40,7 @@ def test_ipv4_defaults_keep_existing_idempotency_payload():
 
 
 async def test_explicit_ipv6_uses_both_remote_routes_without_changing_management_hosts(monkeypatch):
+    mock_unavailable_network_inventory(monkeypatch)
     servers = [SimpleNamespace(host="192.0.2.10"), SimpleNamespace(host="192.0.2.20")]
     calls = []
     async def route(conn, peer):
@@ -55,6 +57,7 @@ async def test_explicit_ipv6_uses_both_remote_routes_without_changing_management
 
 @pytest.mark.parametrize("missing", [False, True])
 async def test_ipv6_route_or_discovery_failure_stops_before_mutation(monkeypatch, missing):
+    mock_unavailable_network_inventory(monkeypatch)
     async def discover(conn): return "" if missing else ENTRY if conn == "entry" else EXIT
     async def route(*args): return "2001:db8::99"
     monkeypatch.setattr(cascade_endpoints, "discover_ipv6", discover)

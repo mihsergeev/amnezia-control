@@ -15,6 +15,7 @@ import pytest
 
 from app import cascade, cascade_exit, cascadejob
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_unavailable_network_inventory
 
 VLESS = {
     "entry_ip": "203.0.113.10", "exit_ip": "198.51.100.20", "port": 443,
@@ -481,6 +482,7 @@ async def test_cascade_entry_country_api_preserves_override_for_retry_and_check(
 ):
     from app.api import cascades as api
 
+    mock_unavailable_network_inventory(monkeypatch)
     entry_id, exit_id, _ = await _servers(session_factory)
     spawned = []
     checks = []

@@ -1337,6 +1337,8 @@ export type CascadeTransportProbe = {
   transfer_ok?: boolean | null
   cleanup_failed?: ('entry' | 'exit')[]
   failed_side?: 'entry' | 'exit' | null
+  probe_receipt?: string | null
+  probe_receipt_expires_at?: string | null
 }
 
 export type CascadeSideProgress = {
@@ -1504,6 +1506,26 @@ export type CascadeAddressOptions = {
   entry_ipv4_source?: string
 }
 
+type CascadeFamilyAvailability = Record<'ipv4' | 'ipv6', 'available' | 'absent' | 'unknown'>
+
+export type CascadeAddressCheck = {
+  status: 'available' | 'incompatible' | 'selected_unavailable' | 'unknown'
+  reason: 'common_family' | 'no_common_family' | 'selected_family_absent' | 'inventory_unavailable'
+    | 'ssh_unavailable' | 'ambiguous' | 'manual_endpoint' | 'nat_possible'
+  suggested_family: 'ipv4' | 'ipv6' | null
+  entry: CascadeFamilyAvailability
+  exit: CascadeFamilyAvailability
+  ssh_failed_sides?: ('entry' | 'exit')[]
+}
+
+export function checkCascadeAddressFamily(entryId: number, exitId: number, addresses: CascadeAddressOptions, signal: AbortSignal): Promise<CascadeAddressCheck> {
+  return api('/api/cascades/check-address-family', {
+    method: 'POST',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    body: JSON.stringify({ entry_id: entryId, exit_id: exitId, ...addresses }),
+  })
+}
+
 export type CascadeCreateRequest = CascadeAddressOptions & {
   entry_id: number
   exit_id: number
@@ -1513,6 +1535,7 @@ export type CascadeCreateRequest = CascadeAddressOptions & {
   entry_country?: string
   routes?: CascadeRoute[]
   request_id: string
+  probe_receipt?: string
 }
 
 export type CascadeEntryRecovery = {

@@ -20,18 +20,20 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app import (
-    audit, cascade, cascade_awg, cascade_endpoints, cascade_exit, cascade_http, cascade_lock, cascade_observations,
-    cascade_probe, cascade_progress, cascade_recovery, cascadejob, cascadewatch, deploy, geo, nodelock, server_ops,
+    audit, cascade, cascade_awg, cascade_awg_probe_state, cascade_endpoints, cascade_exit, cascade_http, cascade_lock,
+    cascade_observations, cascade_probe, cascade_progress, cascade_recovery, cascadejob, cascadewatch, deploy, geo,
+    nodelock, server_ops,
 )
 from app.cascade_routes import (
     Route, RoutePreview, RoutePreviewOut, RouteUpdate, preview_destinations, read_script, routing_state, update_script,
 )
 from app.conflict import conflict
 from app.config import get_settings
-from app import debug_context
+from app import cascade_address_family, debug_context, sshops
 from app.deps import CurrentUser, SessionDep
 from app.models import Cascade, Server
 from app.schemas import (
+    CascadeAddressFamilyOut,
     CascadeCheckOut,
     CascadeCreate,
     CascadeInstall,
@@ -211,14 +213,24 @@ async def _get_or_404(cascade_id: int, session) -> Cascade:
     return c
 
 
-async def _pair(body: CascadePair, session) -> tuple[Server, Server]:
+async def _pair_nodes(body: CascadePair, session) -> tuple[Server, Server]:
     if body.entry_id == body.exit_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Вход и выход - один сервер")
     entry = await session.get(Server, body.entry_id)
     exit_ = await session.get(Server, body.exit_id)
     if entry is None or exit_ is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+    return entry, exit_
+
+
+async def _pair(body: CascadePair, session) -> tuple[Server, Server]:
+    entry, exit_ = await _pair_nodes(body, session)
     await _ensure_free(session, entry, exit_)
+    _require_pair_online(entry, exit_)
+    return entry, exit_
+
+
+def _require_pair_online(entry: Server, exit_: Server) -> None:
     for side, s in (("entry", entry), ("exit", exit_)):
         if s.last_check_ok is not True:
             raise conflict(
@@ -226,7 +238,6 @@ async def _pair(body: CascadePair, session) -> tuple[Server, Server]:
                 f"«{s.name}» не на связи: проверьте сервер и повторите",
                 server_id=s.id, side=side,
             )
-    return entry, exit_
 
 
 async def _ensure_free(session, entry: Server, exit_: Server) -> None:
@@ -294,6 +305,15 @@ async def _addresses(entry_conn, entry: Server, exit_: Server, entry_ipv4_source
 
 
 async def _pair_addresses(ec, xc, entry: Server, exit_: Server, body: CascadePair) -> tuple[str, str]:
+    entry_network, exit_network = await asyncio.gather(
+        cascade_address_family.read_inventory(ec), cascade_address_family.read_inventory(xc),
+    )
+    family = cascade_address_family.diagnose(body, entry_network, exit_network)
+    if family.status in ("incompatible", "selected_unavailable"):
+        code = ("cascade_no_common_address_family" if family.status == "incompatible"
+                else "cascade_selected_address_family_unavailable")
+        raise HTTPException(status.HTTP_409_CONFLICT, {"code": code, **family.model_dump()})
+
     if body.address_family == "ipv4":
         entry_ip, exit_ip = await _addresses(ec, entry, exit_, body.entry_ipv4_source)
         if entry_ip == exit_ip:
@@ -322,6 +342,25 @@ async def list_cascades(_: CurrentUser, session: SessionDep) -> list[CascadeOut]
     return [_out(c, entries.get(c.entry_server_id)) for c in rows]
 
 
+async def _read_node_family(server: Server) -> cascade_address_family.Inventory:
+    try:
+        async with asyncio.timeout(8), cascadejob.connect(server) as conn:
+            return await cascade_address_family.read_inventory(conn)
+    except (asyncssh.Error, OSError, TimeoutError, ValueError, sshops.HostKeyChangedError):
+        return cascade_address_family.Inventory(issue="ssh_unavailable")
+
+
+@router.post("/check-address-family", response_model=CascadeAddressFamilyOut)
+async def check_address_family(body: CascadePair, _: CurrentUser, session: SessionDep) -> CascadeAddressFamilyOut:
+    entry, exit_ = await _pair_nodes(body, session)
+    if entry.host == exit_.host:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Вход и выход указывают на один сервер")
+    # The wizard reads a snapshot. Probe/create check roles, physical aliases
+    # and current addresses again under the cascade locks.
+    entry_network, exit_network = await asyncio.gather(_read_node_family(entry), _read_node_family(exit_))
+    return cascade_address_family.diagnose(body, entry_network, exit_network)
+
+
 @router.post("/probe", response_model=CascadeProbeOut)
 async def probe(body: CascadePair, _: CurrentUser, session: SessionDep) -> CascadeProbeOut:
     entry, exit_ = await _pair(body, session)
@@ -348,13 +387,52 @@ async def probe_transport_progress(run_id: UUID, user: CurrentUser) -> dict:
     return cascade_progress.snapshot(str(run_id), user.id)
 
 
+async def _measure_transport(body, request, session, entry, exit_, report) -> dict:
+    async with _locked_pair(entry, exit_, report) as (ec, xc):
+        entry_ip, exit_ip = await _pair_addresses(ec, xc, entry, exit_, body)
+        nat = {
+            "entry_nat": cascade.behind_nat(await cascade._route_src(ec, exit_ip), entry_ip),
+            "exit_nat": cascade.behind_nat(await cascade._route_src(xc, entry_ip), exit_ip),
+        }
+        report("entry", "queued", "pending")
+        report("exit", "queued", "pending")
+        task = asyncio.create_task(cascade_probe.run(
+            xc, ec, entry_ip, exit_ip, body.transport, body.entry_port, body.exit_port,
+            prepare_missing_image=body.prepare_missing_image,
+            reserved_exit_ports=_reserved_ports(await _siblings(session, exit_.id), body.transport),
+            on_progress=report if body.run_id else None,
+        ))
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.25)
+                if not task.done() and await request.is_disconnected():
+                    raise HTTPException(499, "Проверка отменена")
+            res = await task
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        res.update(checked_at=datetime.now(timezone.utc).isoformat(), address_family=body.address_family,
+                   entry_ip=entry_ip, exit_ip=exit_ip, **nat)
+        if body.run_id:
+            res["run_id"] = str(body.run_id)
+        return res
+
+
 @router.post("/probe-transport", response_model=CascadeTransportProbeOut)
 async def probe_transport(
     body: CascadeTransportProbe, request: Request, user: CurrentUser, session: SessionDep,
 ) -> CascadeTransportProbeOut:
-    entry, exit_ = await _pair(body, session)
+    if body.transport == "awg":
+        entry, exit_ = await _pair_nodes(body, session)
+    else:
+        entry, exit_ = await _pair(body, session)
     first, second = sorted((entry.id, exit_.id))
     run_id = str(body.run_id) if body.run_id else None
+    receipt, expires_at = None, None
     if run_id:
         cascade_progress.start(run_id, user.id, entry.id, exit_.id, body.transport)
 
@@ -365,40 +443,25 @@ async def probe_transport(
     try:
         # A repeated click must not queue another expensive remote measurement.
         async with nodelock.hold("cascade", first, wait=0.1), nodelock.hold("cascade", second, wait=0.1):
-            async with _locked_pair(entry, exit_, report) as (ec, xc):
-                await _ensure_free(session, entry, exit_)
-                entry_ip, exit_ip = await _pair_addresses(ec, xc, entry, exit_, body)
-                nat = {
-                    "entry_nat": cascade.behind_nat(await cascade._route_src(ec, exit_ip), entry_ip),
-                    "exit_nat": cascade.behind_nat(await cascade._route_src(xc, entry_ip), exit_ip),
-                }
-                report("entry", "queued", "pending")
-                report("exit", "queued", "pending")
-                task = asyncio.create_task(cascade_probe.run(
-                    xc, ec, entry_ip, exit_ip, body.transport, body.entry_port, body.exit_port,
-                    prepare_missing_image=body.prepare_missing_image,
-                    reserved_exit_ports=_reserved_ports(await _siblings(session, exit_.id), body.transport),
-                    on_progress=report if run_id else None,
-                ))
+            await _ensure_free(session, entry, exit_)
+            try:
+                if body.transport == "awg":
+                    _require_pair_online(entry, exit_)
+                res = await _measure_transport(body, request, session, entry, exit_, report)
+            except Exception as exc:
+                # A canceled or competing request has no verdict. An attempted
+                # check that hit an SSH or inventory error supersedes the old receipt.
+                if body.transport == "awg" and not (isinstance(exc, HTTPException) and exc.status_code == 499):
+                    await cascade_awg_probe_state.save(session, body, entry, exit_, user.id,
+                                                      {"status": "unavailable", "ok": None})
+                raise
+            if body.transport == "awg":
+                record = asyncio.create_task(cascade_awg_probe_state.save(session, body, entry, exit_, user.id, res))
                 try:
-                    while not task.done():
-                        await asyncio.wait({task}, timeout=0.25)
-                        if not task.done() and await request.is_disconnected():
-                            task.cancel()
-                            try:
-                                await task
-                            except asyncio.CancelledError:
-                                pass
-                            raise HTTPException(499, "Проверка отменена")
-                    res = await task
-                    res["checked_at"] = datetime.now(timezone.utc).isoformat()
-                finally:
-                    if not task.done():
-                        task.cancel()
-                        try:
-                            await task
-                        except asyncio.CancelledError:
-                            pass
+                    receipt, expires_at = await asyncio.shield(record)
+                except asyncio.CancelledError:
+                    await record
+                    raise
     except Exception as exc:  # noqa: BLE001
         if run_id:
             cascade_progress.finish(run_id, "cancelled" if isinstance(exc, HTTPException) and
@@ -409,16 +472,14 @@ async def probe_transport(
             cascade_progress.finish(run_id, "cancelled")
         raise
     if run_id:
-        res["run_id"] = run_id
         cascade_progress.finish(run_id, "done" if res.get("ok") is True else "error")
     country, org = exit_.country or "", ""
     try:
-        found_country, org = await geo.ip_info(exit_ip)
+        found_country, org = await geo.ip_info(res["exit_ip"])
         country = found_country or country
     except Exception:  # noqa: BLE001 — enrichment cannot invalidate measurement
         pass
-    res |= {"address_family": body.address_family, "entry_ip": entry_ip, "exit_ip": exit_ip, "exit_country": country,
-            "exit_org": org, **nat}
+    res |= {"exit_country": country, "exit_org": org}
     # Explicit transport/run markers distinguish these measurements from the
     # legacy plain-TCP prerequisite. No keys/configuration enter this cache.
     cached = _last_probe.setdefault((entry.id, exit_.id), {})
@@ -431,7 +492,7 @@ async def probe_transport(
                              code="cleanup" if res.get("cleanup_failed") else
                              "dependency_missing" if res.get("reason") == "local_image_missing" else None,
                              text=res.get("error"))
-    return CascadeTransportProbeOut(**res)
+    return CascadeTransportProbeOut(**res, probe_receipt=receipt, probe_receipt_expires_at=expires_at)
 
 
 async def _vless_port(conn, reserved: set[int] | None = None) -> int:
@@ -534,7 +595,9 @@ async def create(
 
 def _create_request_data(body: CascadeCreate) -> dict:
     # Requests stored by earlier versions have no routes key.
-    excluded = {"routes"} if not body.routes else set()
+    excluded = {"probe_receipt"}
+    if not body.routes:
+        excluded.add("routes")
     if not body.entry_ipv4_source:
         excluded.add("entry_ipv4_source")
     if body.address_family == "ipv4":
@@ -551,20 +614,30 @@ async def _create_cascade(body: CascadeCreate, request: Request, user: CurrentUs
             from app.api.awg_settings import recover
             await recover(entry, session)
             await recover(exit_, session)
-            # проверка в _pair шла до блокировки: двойной клик проходил ее дважды
-            # и создавал два каскада. Перепроверяем и пишем строку под блокировкой
+            # The first check preceded the node locks. Recheck before allocating.
             await _ensure_free(session, entry, exit_)
+            awg_measurement = None
             params: dict = {"runtime_layout": 2, "runtime_owner": secrets.token_hex(16)}
             await _entry_creation_available(ec, body.transport, params, entry.id)
             entry_ip, exit_ip = await _pair_addresses(ec, xc, entry, exit_, body)
             siblings = await _siblings(session, exit_.id)
+            params.update(entry_ip=entry_ip, exit_ip=exit_ip)
+            if body.transport == "awg":
+                try:
+                    params["entry_port"] = await _awg_port(ec, body.entry_port)
+                    params["exit_port"] = await _awg_port(xc, body.exit_port, _reserved_ports(siblings, "awg"))
+                except HTTPException as exc:
+                    if body.probe_receipt is not None and exc.status_code == 409:
+                        raise cascade_awg_probe_state.stale() from exc
+                    raise
+                awg_measurement = await cascade_awg_probe_state.check(session, body, entry, exit_, user.id, params)
             occupied = []
             if body.transport != "vless":
                 entry_nets, exit_nets = await asyncio.gather(
                     cascade_exit.occupied_networks(ec), cascade_exit.occupied_networks(xc),
                 )
                 occupied = entry_nets + exit_nets
-            params.update(entry_ip=entry_ip, exit_ip=exit_ip, inner_net=_inner_reservation(siblings, occupied))
+            params["inner_net"] = _inner_reservation(siblings, occupied)
             if body.address_family == "ipv6":
                 params["address_family"] = "ipv6"
             params["entry_country_override"] = body.entry_country or ""
@@ -580,18 +653,18 @@ async def _create_cascade(body: CascadeCreate, request: Request, user: CurrentUs
             elif body.transport == "awg":
                 await _awg_preflight(ec)
                 params |= cascade_awg.new_params()
-                params["entry_port"] = await _awg_port(ec, body.entry_port)
-                params["exit_port"] = await _awg_port(xc, body.exit_port, _reserved_ports(siblings, "awg"))
             elif body.transport == "gre":
                 params["gre_key"] = secrets.randbelow(4294967295) + 1
+            cached = _last_probe.get((entry.id, exit_.id), {})
+            if awg_measurement is not None:
+                cached = cached | {"awg": awg_measurement}
             c = Cascade(
                 entry_server_id=entry.id,
                 exit_server_id=exit_.id,
                 transport=body.transport,
                 status="installing",
                 params=json.dumps(params),
-                probe=json.dumps(_bound_probe(_last_probe.get((entry.id, exit_.id), {}),
-                                             body.transport, params)),
+                probe=json.dumps(_bound_probe(cached, body.transport, params)),
             )
             # Different inventory IDs can resolve to the same host and bypass
             # the pair lock. Recheck physical ownership while serializing writes.

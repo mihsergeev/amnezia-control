@@ -761,6 +761,8 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
             exit_port = await _port(exit_conn, exit_port if transport == "awg" else None, protocol,
                                     cascade.VLESS_PORTS if transport == "vless" else cascade_awg.PORTS,
                                     reserved_exit_ports)
+            if transport == "awg":
+                result.update(entry_port=entry_port, exit_port=exit_port)
             report("exit", "queued", "pending")
         if prepare_missing_image:
             prepare_config = _prepare_config(transport, images, xray_version)
@@ -856,7 +858,7 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
         entry_process.stdin.write("go\n")
         sent, received = await asyncio.gather(_event(entry_process), _event(exit_process))
         result.update(verdict(sent, received))
-        if transport != "gre": result.update(entry_port=entry_port, exit_port=exit_port)
+        if transport == "vless": result.update(entry_port=entry_port, exit_port=exit_port)
     except CleanupError:
         cleanup_failed.append(starting_role)
         result["error"] = CLEANUP_ERROR

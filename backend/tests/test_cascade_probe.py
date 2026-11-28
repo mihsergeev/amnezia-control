@@ -5,13 +5,17 @@ import socket
 import subprocess
 import threading
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
-from app import cascade, cascade_awg, cascade_probe
+from app import cascade, cascade_awg, cascade_awg_probe_state, cascade_probe
 from app.api import cascades as api
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_unavailable_network_inventory
 
 
 def worker_namespace():
@@ -567,6 +571,7 @@ async def add_servers(session_factory, entry_host="203.0.113.10"):
 
 
 def mock_pair(monkeypatch, same_host=False, entry_source="203.0.113.10"):
+    mock_unavailable_network_inventory(monkeypatch)
     @asynccontextmanager
     async def locked(*args): yield object(), object()
     async def source(*args): return entry_source
@@ -967,6 +972,299 @@ def test_bound_vless_measurement_uses_its_own_measured_exit_port():
     params = {"entry_ip": "203.0.113.10", "exit_ip": "203.0.113.20", "port": 43124}
     assert api._bound_probe({"vless": result}, "vless", params)["vless"] == result
     assert api._bound_probe({"vless": result}, "vless", params | {"port": 8443}) == {}
+
+
+@pytest.fixture
+async def awg_create_gate(client, auth_headers, session_factory, monkeypatch):
+    entry, exit_ = await add_servers(session_factory)
+    locked_pair = api._locked_pair
+    mock_pair(monkeypatch)
+    monkeypatch.setattr(api, "_locked_pair", locked_pair)
+    monkeypatch.setattr(api, "_last_probe", {})
+    automatic = {entry: 43123, exit_: 43124}
+    jobs = []
+
+    @asynccontextmanager
+    async def locked(server):
+        async with api.nodelock.hold("cascade", server.id):
+            yield server.id
+
+    async def port(server_id, requested=None, reserved=None):
+        return requested if requested is not None else automatic[server_id]
+
+    async def noop(*args):
+        pass
+
+    async def occupied(*args):
+        return []
+
+    monkeypatch.setattr(api, "_locked", locked)
+    monkeypatch.setattr(api, "_awg_port", port)
+    monkeypatch.setattr(api, "_vless_port", lambda server_id, reserved: port(server_id))
+    monkeypatch.setattr(api, "_awg_preflight", noop)
+    monkeypatch.setattr(api.cascade_exit, "occupied_networks", occupied)
+    monkeypatch.setattr(api.cascadejob, "spawn", lambda app, cascade_id: jobs.append(cascade_id))
+
+    base = {"entry_id": entry, "exit_id": exit_, "transport": "awg"}
+
+    async def probe(**fields):
+        response = await client.post("/api/cascades/probe-transport", headers=auth_headers, json=base | fields)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def create(**fields):
+        return await client.post("/api/cascades", headers=auth_headers, json=base | fields)
+
+    return SimpleNamespace(probe=probe, create=create, jobs=jobs, automatic=automatic, entry=entry, base=base)
+
+
+@pytest.mark.parametrize("next_transport", ["vless", "gre"])
+async def test_recent_awg_failure_blocks_legacy_and_receipt_after_cache_loss(
+    awg_create_gate, session_factory, monkeypatch, next_transport,
+):
+    gate = awg_create_gate
+    verdict = measured("awg")
+
+    async def run(*args, **kwargs):
+        return verdict.copy()
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    receipt = (await gate.probe())["probe_receipt"]
+    assert receipt
+    verdict.update(status="failed", ok=False)
+    assert (await gate.probe())["probe_receipt"] is None
+    api._last_probe.clear()
+    for fields in ({}, {"probe_receipt": receipt}, {"entry_port": 43123, "exit_port": 43124}):
+        refused = await gate.create(**fields)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "cascade_awg_probe_failed"
+        assert gate.jobs == []
+    async with session_factory() as session:
+        assert not list(await session.scalars(select(Cascade)))
+    # The failed AWG measurement has no effect on different transports.
+    assert (await gate.create(transport=next_transport)).status_code == 202
+
+
+async def test_awg_retry_needs_latest_receipt_but_create_request_remains_idempotent(awg_create_gate, monkeypatch):
+    gate = awg_create_gate
+    verdict = measured("awg")
+
+    async def run(*args, **kwargs):
+        return verdict.copy()
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    previous = (await gate.probe())["probe_receipt"]
+    verdict.update(status="unavailable", ok=None)
+    verdict.pop("entry_port")
+    verdict.pop("exit_port")
+    assert (await gate.probe())["probe_receipt"] is None
+    refused = await gate.create(probe_receipt=previous)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "cascade_awg_probe_failed"
+
+    verdict.update(measured("awg"))
+    recent = await gate.probe()
+    assert recent["probe_receipt_expires_at"]
+    assert recent["probe_receipt"] != previous
+    refused = await gate.create(probe_receipt=previous)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "cascade_awg_probe_stale"
+
+    request_id = str(uuid4())
+    first = await gate.create(request_id=request_id, probe_receipt=recent["probe_receipt"])
+    assert first.status_code == 202, first.text
+    saved = first.json()
+    assert gate.jobs == [saved["id"]]
+    assert saved["probe"]["awg"]["run_id"] == recent["run_id"]
+    assert "probe_receipt" not in saved["probe"]["awg"]
+    for proof in (None, previous, str(uuid4())):
+        retried = await gate.create(request_id=request_id, probe_receipt=proof)
+        assert retried.status_code == 202 and retried.json()["id"] == saved["id"]
+    assert gate.jobs == [saved["id"]]
+
+
+@pytest.mark.parametrize("change", ["request", "actual", "expiry", "invented", "superseding_alias"])
+async def test_awg_receipt_rejects_changed_or_stale_measurement(awg_create_gate, monkeypatch, change):
+    gate = awg_create_gate
+
+    async def run(*args, **kwargs):
+        return measured("awg")
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    if change == "expiry":
+        monkeypatch.setattr(cascade_awg_probe_state, "RECEIPT_TTL", timedelta(0))
+    receipt = (await gate.probe())["probe_receipt"]
+    create_fields = {}
+    if change == "request":
+        create_fields.update(entry_port=43123, exit_port=43124)
+    elif change == "actual":
+        gate.automatic[gate.entry] = 43125
+    elif change == "invented":
+        receipt = str(uuid4())
+    elif change == "superseding_alias":
+        await gate.probe(entry_port=43123, exit_port=43124)
+
+    refused = await gate.create(probe_receipt=receipt, **create_fields)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "cascade_awg_probe_stale"
+    assert gate.jobs == []
+
+
+@pytest.mark.parametrize("failure", ["ssh", "inventory"])
+async def test_awg_probe_error_supersedes_receipt_after_recovery(
+    awg_create_gate, client, auth_headers, session_factory, monkeypatch, failure,
+):
+    gate = awg_create_gate
+
+    async def run(*args, **kwargs):
+        return measured("awg")
+
+    @asynccontextmanager
+    async def disconnected(*args, **kwargs):
+        raise OSError("test: disconnected")
+        yield
+
+    async def inventory(ok):
+        async with session_factory() as session:
+            entry = await session.get(Server, gate.entry)
+            entry.last_check_ok = ok
+            await session.commit()
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    first = await gate.probe()
+    if failure == "inventory":
+        await inventory(False)
+    with monkeypatch.context() as patch:
+        if failure == "ssh":
+            patch.setattr(api, "_locked_pair", disconnected)
+        failed = await client.post("/api/cascades/probe-transport", json=gate.base, headers=auth_headers)
+        assert failed.status_code == (502 if failure == "ssh" else 409), failed.text
+    if failure == "inventory":
+        await inventory(True)
+    refused = await gate.create(probe_receipt=first["probe_receipt"])
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "cascade_awg_probe_failed"
+    aliased = await gate.create(entry_port=43123, exit_port=43124)
+    assert aliased.status_code == 409 and aliased.json()["detail"]["code"] == "cascade_awg_probe_failed"
+    assert gate.jobs == []
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_evicted_awg_failure_only_blocks_matching_settings_until_expiry(awg_create_gate, monkeypatch, expired):
+    gate = awg_create_gate
+    passed = False
+
+    async def run(_exit, _entry, _entry_ip, _exit_ip, _transport, entry_port, exit_port, **kwargs):
+        return measured("awg") | {
+            "status": "ok" if passed else "failed", "ok": passed,
+            "entry_port": entry_port or 43123, "exit_port": exit_port or 43124,
+        }
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    monkeypatch.setattr(cascade_awg_probe_state, "MAX_RESULTS", 2)
+    if expired:
+        monkeypatch.setattr(cascade_awg_probe_state, "FAILURE_TOMBSTONE_TTL", timedelta(0))
+    await gate.probe()
+    passed = True
+    for port in (43125, 43126):
+        await gate.probe(entry_port=port)
+    refused = await gate.create()
+    if expired:
+        assert refused.status_code == 202
+        return
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "cascade_awg_probe_failed"
+    current = await gate.probe()
+    assert (await gate.create(probe_receipt=current["probe_receipt"])).status_code == 202
+
+
+@pytest.mark.parametrize("independent", ["family", "port"])
+async def test_evicted_awg_failure_does_not_block_other_profiles(awg_create_gate, monkeypatch, independent):
+    gate = awg_create_gate
+    passed = False
+
+    async def addresses(_ec, _xc, _entry, _exit, body):
+        if body.address_family == "ipv6":
+            return "2001:db8::10", "2001:db8::20"
+        return "203.0.113.10", "203.0.113.20"
+
+    async def run(_exit, _entry, _entry_ip, _exit_ip, _transport, entry_port, exit_port, **kwargs):
+        return measured("awg") | {
+            "status": "ok" if passed else "failed", "ok": passed,
+            "entry_port": entry_port or 43123, "exit_port": exit_port or 43124,
+        }
+
+    monkeypatch.setattr(api, "_pair_addresses", addresses)
+    monkeypatch.setattr(cascade_probe, "run", run)
+    monkeypatch.setattr(cascade_awg_probe_state, "MAX_RESULTS", 2)
+    family = "ipv6" if independent == "family" else "ipv4"
+    await gate.probe(address_family=family)
+    passed = True
+    for port in (43125, 43126):
+        await gate.probe(address_family=family, entry_port=port)
+    independent_profile = {"entry_port": 43127} if independent == "port" else {"address_family": "ipv4"}
+    response = await gate.create(**independent_profile)
+    assert response.status_code == 202, response.text
+
+
+async def test_declined_awg_probe_for_occupied_pair_keeps_legacy_create(
+    awg_create_gate, client, auth_headers, session_factory, monkeypatch,
+):
+    gate = awg_create_gate
+    async with session_factory() as session:
+        previous = Cascade(entry_server_id=gate.entry, exit_server_id=gate.base["exit_id"],
+                           transport="vless", status="ready")
+        session.add(previous)
+        await session.commit()
+        previous_id = previous.id
+
+    async def no_probe(*args, **kwargs):
+        pytest.fail("A probe on an occupied entry must never start")
+
+    monkeypatch.setattr(cascade_probe, "run", no_probe)
+    declined = await client.post("/api/cascades/probe-transport", json=gate.base, headers=auth_headers)
+    assert declined.status_code == 409
+    async with session_factory() as session:
+        await session.delete(await session.get(Cascade, previous_id))
+        await session.commit()
+    response = await gate.create()
+    assert response.status_code == 202, response.text
+
+
+async def test_slow_awg_success_response_cannot_restore_receipt_after_new_failure(awg_create_gate, monkeypatch):
+    gate = awg_create_gate
+    geo_started, release_geo = asyncio.Event(), asyncio.Event()
+    measurement_started, release_failure = asyncio.Event(), asyncio.Event()
+    count = 0
+
+    async def run(*args, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 1:
+            return measured("awg")
+        measurement_started.set()
+        await release_failure.wait()
+        return measured("awg") | {"status": "failed", "ok": False}
+
+    async def geo(*args):
+        if count == 1:
+            geo_started.set()
+            await release_geo.wait()
+        return "", ""
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    monkeypatch.setattr(api.geo, "ip_info", geo)
+    first = asyncio.create_task(gate.probe())
+    await asyncio.wait_for(geo_started.wait(), timeout=3)
+    second = asyncio.create_task(gate.probe(entry_port=43123, exit_port=43124))
+    await asyncio.wait_for(measurement_started.wait(), timeout=3)
+    create = asyncio.create_task(gate.create())
+    release_failure.set()
+    assert not (await second)["ok"]
+    release_geo.set()
+    receipt = (await first)["probe_receipt"]
+    assert receipt
+    denied = await create
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "cascade_awg_probe_failed"
+    denied = await gate.create(probe_receipt=receipt)
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "cascade_awg_probe_failed"
+    assert gate.jobs == []
 
 
 async def test_occupied_requested_port_is_unavailable_without_starting_resources(monkeypatch):

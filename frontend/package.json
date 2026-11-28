@@ -14,6 +14,7 @@
     "prebuild": "node scripts/copy-swagger.mjs",
     "test:workflow": "node tests/quickIssue.browser.mjs",
     "test:awg-settings": "node tests/awgSettings.browser.mjs",
+    "test:cascade-wizard": "node tests/cascadeIpv6.browser.mjs",
     "test:ssh-access": "node tests/sshAccess.browser.mjs",
     "test:remembered-login": "node tests/rememberedLogin.browser.mjs",
     "test:panel-updates": "node tests/panelUpdates.browser.mjs"

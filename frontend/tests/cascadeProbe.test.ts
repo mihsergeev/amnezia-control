@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { CascadeProbeProgress, CascadeTransport, CascadeTransportProbe } from '../src/api.ts'
-import { cascadeMeasurement, formatProbeMetric, idleProbeRows, matchingProbeProgress, newerProbeProgress, progressElapsed, probeRowTone, queuedProbeRows, runTransportProbes, testedAwgPorts } from '../src/cascadeUi.ts'
+import { cascadeMeasurement, formatProbeMetric, idleProbeRows, matchingProbeProgress, newerProbeProgress, progressElapsed, probeRowTone, queuedProbeRows, runTransportProbes } from '../src/cascadeUi.ts'
 
 function result(transport: CascadeTransport, status: CascadeTransportProbe['status'] = 'ok'): CascadeTransportProbe {
   return { transport, measurement: transport, run_id: '0'.repeat(32), requested_bytes: 20971520,
@@ -92,15 +92,6 @@ test('a response for another measurement cannot turn the requested transport gre
     (kind, row) => { rows[kind] = row }, new AbortController().signal, errorText)
   assert.equal(rows.awg.state, 'error'); assert.equal(rows.awg.result, null)
   assert.equal(probeRowTone(rows.vless), 'ok')
-})
-
-test('successful auto AWG ports are reused exactly; edits, failure and missing proof cannot reuse them', () => {
-  const auto = { entry_port: null, exit_port: null }
-  assert.deepEqual(testedAwgPorts(auto, result('awg')), { entry_port: 41001, exit_port: 41002 })
-  assert.deepEqual(testedAwgPorts({ entry_port: 42001, exit_port: 42002 }, result('awg')), { entry_port: 42001, exit_port: 42002 })
-  assert.deepEqual(testedAwgPorts(auto, null), auto)
-  assert.deepEqual(testedAwgPorts(auto, result('awg', 'failed')), auto)
-  assert.deepEqual(testedAwgPorts(auto, result('vless')), auto)
 })
 
 test('only the selected transport result controls its own connection color', () => {

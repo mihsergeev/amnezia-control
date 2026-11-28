@@ -23,6 +23,7 @@ from sqlalchemy import select
 from app import cascade, cascade_awg, cascade_exit, cascade_lock, cascadejob, deploy, nodelock, server_ops
 from app.api import cascades as api
 from app.models import Cascade, Server
+from test_cascade_address_family import mock_unavailable_network_inventory
 
 
 def params(transport="gre", owner="a", net="10.99.30.0/30"):
@@ -353,6 +354,7 @@ async def setup_nodes(factory, count=4):
 
 
 def remote_mocks(monkeypatch):
+    mock_unavailable_network_inventory(monkeypatch)
     @asynccontextmanager
     async def locked(server):
         async with nodelock.hold("cascade", server.id):
