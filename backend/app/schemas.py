@@ -1034,14 +1034,20 @@ class CascadeProbeOut(BaseModel):
     exit_nat: bool = False
 
 
+CascadeProbePurpose = Literal["connectivity", "speed"]
+
+
 class CascadeTransportProbe(CascadeCreate):
     """One independent temporary transport measurement."""
 
+    purpose: CascadeProbePurpose = "connectivity"
     prepare_missing_image: bool = False
     run_id: UUID | None = None
 
     @model_validator(mode="after")
-    def docker_transport_only(self):
+    def validate_probe_options(self):
+        if self.purpose == "speed" and self.transport != "awg":
+            raise ValueError("Speed measurement is only supported for AWG")
         if self.prepare_missing_image and self.transport == "gre":
             raise ValueError("Image preparation is only supported for AWG and VLESS")
         return self
@@ -1059,6 +1065,7 @@ class CascadeTransportProgressOut(BaseModel):
     entry_server_id: int
     exit_server_id: int
     transport: Literal["awg", "vless", "gre"]
+    purpose: CascadeProbePurpose
     status: Literal["running", "done", "error", "cancelled"]
     started_at: datetime
     updated_at: datetime
@@ -1076,6 +1083,7 @@ class CascadeTransportProbeOut(BaseModel):
     address_family: Literal["ipv4", "ipv6"] = "ipv4"
     transport: Literal["awg", "vless", "gre"]
     measurement: Literal["awg", "vless", "gre"]
+    purpose: CascadeProbePurpose
     run_id: str
     probe_receipt: UUID | None = None
     probe_receipt_expires_at: datetime | None = None
@@ -1085,6 +1093,7 @@ class CascadeTransportProbeOut(BaseModel):
     bytes: int = 0
     secs: float | None = None
     mbps: float | None = None
+    speed_estimated: bool = False
     sent_bytes: int | None = None
     receiver_secs: float | None = None
     receiver_reported: bool | None = None

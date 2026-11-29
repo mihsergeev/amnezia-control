@@ -4,6 +4,11 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.97] - 2026-11-29
+
+- Check the AmneziaWG cascade link with a 32 KiB transfer. The entry verifies the exit's acknowledgement and checksum before the wizard enables cascade creation.
+- Run an optional speed test of up to 20 MiB. If it reaches the time limit, the wizard estimates the rate from the bytes confirmed by the exit. The wizard uses the connectivity result to decide whether the cascade can be created.
+
 ## [0.84.96] - 2026-11-29
 
 - Show the measured transfer size and the stage reached on each server in cascade transport checks. Distinguish a partial transfer from an unconfirmed measurement and show which server needs a local image before retrying VLESS.

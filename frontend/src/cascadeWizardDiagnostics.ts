@@ -1,4 +1,4 @@
-import type { CascadeTransport, CascadeTransportProbe } from './api'
+import type { CascadeProbePurpose, CascadeTransport, CascadeTransportProbe } from './api'
 
 export const PROBE_SIDE_ROLES = ['entry', 'exit'] as const
 type Side = typeof PROBE_SIDE_ROLES[number]
@@ -104,6 +104,7 @@ export const PROBE_REQUEST_ERROR_LABELS = {
   http_error: 'Панель не смогла выполнить запрос проверки.',
   network_error: 'Не удалось получить ответ от панели.',
   invalid_response: 'Панель вернула некорректный результат проверки.',
+  speed_channel_changed: 'Адреса или порты во время замера отличались от проверенных. Повторите проверку связи AWG.',
 } as const
 
 type RequestError = keyof typeof PROBE_REQUEST_ERROR_LABELS
@@ -137,7 +138,7 @@ export function probeRequestFailure(status: number, code: unknown, message: stri
 export type TransportProbeReport = ReturnType<typeof transportProbeReport>
 
 export function transportProbeReport(transport: CascadeTransport, family: 'ipv4' | 'ipv6', requestSeconds: number,
-  result: CascadeTransportProbe | null, failure: ProbeRequestFailure | undefined) {
+  result: CascadeTransportProbe | null, failure: ProbeRequestFailure | undefined, purpose: CascadeProbePurpose = 'connectivity') {
   const requested = safeNumber(result?.requested_bytes, true)
   const received = safeNumber(result?.bytes, true)
   const sent = safeNumber(result?.sent_bytes, true)
@@ -158,10 +159,18 @@ export function transportProbeReport(transport: CascadeTransport, family: 'ipv4'
   const receivedKnown = receiverReported ?? ((received ?? 0) > 0 || receiverSeconds !== undefined)
   const status = failure || !result ? 'request_error' : result.status === 'unavailable' ? 'unavailable'
     : result.status === 'ok' && result.ok === true && !cleanup.length ? 'ok' : 'failed'
+  const mbps = safeNumber(result?.mbps)
+  const speed = transport === 'awg' && purpose === 'speed' && result?.purpose === 'speed'
+  const measuredSpeed = speed && receiverReported === true && (receiverSeconds ?? 0) > 0
+    && received !== undefined && requested !== undefined && received > 0 && (mbps ?? 0) > 0
+  const partialSpeed = measuredSpeed && status === 'failed' && result.speed_estimated === true && !cleanup.length && received < requested
+  const completeSpeed = measuredSpeed && status === 'ok' && received === requested
+  const throughput = (transport !== 'awg' && status === 'ok') || completeSpeed || partialSpeed ? mbps : undefined
   return {
     version: 1,
     check: 'cascade_transport',
     transport: transport === 'awg' || transport === 'vless' || transport === 'gre' ? transport : undefined,
+    purpose: transport === 'awg' ? purpose : undefined,
     address_family: family === 'ipv4' || family === 'ipv6' ? family : undefined,
     status,
     request_seconds: safeNumber(requestSeconds),
@@ -171,7 +180,9 @@ export function transportProbeReport(transport: CascadeTransport, family: 'ipv4'
     sent_bytes: sent,
     transfer_round_trip_seconds: transferSeconds,
     receiver_seconds: receiverSeconds,
-    throughput_mbps: status === 'ok' ? safeNumber(result?.mbps) : undefined,
+    throughput_mbps: throughput,
+    speed_estimated: partialSpeed ? true : undefined,
+    measurement_status: purpose === 'speed' ? partialSpeed ? 'estimated' : completeSpeed ? 'complete' : 'unavailable' : undefined,
     transfer_ok: typeof result?.transfer_ok === 'boolean' ? result.transfer_ok : undefined,
     preliminary_tcp: typeof result?.prerequisite_tcp?.ok === 'boolean' ? result.prerequisite_tcp.ok : undefined,
     reason: result?.reason === 'local_image_missing' ? 'local_image_missing' : undefined,

@@ -117,7 +117,7 @@ def test_ipv6_install_and_remove_keep_ipv4_inner_network_and_ownership(transport
 
 @pytest.mark.parametrize("transport", ["awg", "gre", "vless"])
 async def test_ipv6_measurement_uses_selected_outer_addresses_and_ipv4_receiver(monkeypatch, transport):
-    size = cascade_probe.PAYLOAD_BYTES
+    size = cascade_probe.AWG_CONNECTIVITY_BYTES if transport == "awg" else cascade_probe.PAYLOAD_BYTES
     processes = iter([
         Process([{"event": "ready", "receiver_port": 43123},
                  {"event": "result", "bytes": size, "stage": "receive", "outcome": "ok"},

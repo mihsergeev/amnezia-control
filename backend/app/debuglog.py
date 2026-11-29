@@ -30,6 +30,7 @@ MAX_EVENTS = 10_000
 LEVELS = frozenset({"info", "warning", "error"})
 OPERATIONS = frozenset({"request", "ssh", "deploy", "cascade", "probe", "clients", "backup", "import", "alerts", "system"})
 PROTOCOLS = frozenset({"awg", "awg2", "awg3", "awg_legacy", "wg", "wireguard", "amneziawg", "openvpn", "xray", "vless", "shadowsocks", "trojan", "ipsec", "ikev2", "gre"})
+PROBE_PURPOSES = frozenset({"connectivity", "speed"})
 STAGES = frozenset({"request", "prepare", "completed", "connect", "authenticate", "install", "configure", "start", "verify", "cleanup", "rollback", "restore", "export", "import", "collect", "update", "remove", "download", "entry", "exit", "gateway", "underlay", "route", "probe", "backup", "deploy", "clients"})
 SUMMARIES = {
     "started": "Операция начата",
@@ -173,6 +174,8 @@ def _safe_event(value: Any) -> dict[str, Any] | None:
         for key, choices in (("protocol", PROTOCOLS), ("stage", STAGES)):
             if isinstance(value.get(key), str) and value[key] in choices:
                 event[key] = value[key]
+        if event["operation"] == "probe" and isinstance(value.get("purpose"), str) and value["purpose"] in PROBE_PURPOSES:
+            event["purpose"] = value["purpose"]
         server = value.get("server_id")
         if type(server) is int and 0 < server <= 2**31 - 1:
             event["server_id"] = server
@@ -356,10 +359,10 @@ class DebugLogStore:
         self._write_all(fd, data)
         return list(reversed(kept))
 
-    def record(self, *, operation: str = "system", level: str = "error", code: str | None = None, text: str | None = None, protocol: str | None = None, stage: str | None = None, server_id: int | None = None, correlation_id: str | None = None, exc: BaseException | None = None) -> dict[str, Any] | None:
+    def record(self, *, operation: str = "system", level: str = "error", code: str | None = None, text: str | None = None, protocol: str | None = None, purpose: str | None = None, stage: str | None = None, server_id: int | None = None, correlation_id: str | None = None, exc: BaseException | None = None) -> dict[str, Any] | None:
         try:
             chosen = code if isinstance(code, str) and code in SUMMARIES else _classify_exception(text, exc)
-            event = {"id": str(uuid4()), "timestamp": _timestamp(_utcnow()), "level": level if level in LEVELS else "error", "operation": operation if operation in OPERATIONS else "system", "code": chosen, "correlation_id": correlation_id if isinstance(correlation_id, str) and re.fullmatch(r"[0-9a-f]{32}", correlation_id) else new_correlation_id(), "protocol": protocol, "stage": stage, "server_id": server_id, "locations": _safe_stack(exc)}
+            event = {"id": str(uuid4()), "timestamp": _timestamp(_utcnow()), "level": level if level in LEVELS else "error", "operation": operation if operation in OPERATIONS else "system", "code": chosen, "correlation_id": correlation_id if isinstance(correlation_id, str) and re.fullmatch(r"[0-9a-f]{32}", correlation_id) else new_correlation_id(), "protocol": protocol, "purpose": purpose, "stage": stage, "server_id": server_id, "locations": _safe_stack(exc)}
             event = _safe_event(event)
             if event is None:
                 return None

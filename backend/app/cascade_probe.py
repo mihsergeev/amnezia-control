@@ -12,6 +12,7 @@ from collections.abc import Callable
 from app import cascade, cascade_awg, cascade_endpoints, deploy, registry_pull
 
 PAYLOAD_BYTES = 20 * 1024 * 1024
+AWG_CONNECTIVITY_BYTES = 32 * 1024
 LEASE_SECONDS = 100
 PREPARE_SECONDS = 180
 LABEL = "org.amnezia.control.probe"
@@ -652,8 +653,8 @@ async def _prepare(conn, config: dict, on_stage: Callable[[str], None] | None = 
     return process.exit_status
 
 
-def _byte_count(value) -> int | None:
-    return value if type(value) is int and 0 <= value <= PAYLOAD_BYTES else None
+def _byte_count(value, total: int = PAYLOAD_BYTES) -> int | None:
+    return value if type(value) is int and 0 <= value <= total else None
 
 
 def _duration(value) -> float | None:
@@ -666,16 +667,18 @@ def _duration(value) -> float | None:
     return None
 
 
-def verdict(sent: dict, received: dict) -> dict:
+def verdict(sent: dict, received: dict, *, transport: str = "gre", purpose: str = "connectivity") -> dict:
     """Only the receiver measures delivered bytes, also carried back in its acknowledgement."""
-    exit_count = _byte_count(received.get("bytes"))
-    acknowledged = _byte_count(sent.get("bytes"))
+    total = _payload_size(transport, purpose)
+    exit_count = _byte_count(received.get("bytes"), total)
+    acknowledged = _byte_count(sent.get("bytes"), total)
     count = exit_count if exit_count is not None else acknowledged or 0
     receiver_reported = exit_count is not None or acknowledged is not None
-    sent_bytes = _byte_count(sent.get("sent"))
+    sent_bytes = _byte_count(sent.get("sent"), total)
     secs = _duration(sent.get("secs"))
-    receiver_secs = _duration(received.get("receiver_secs")) or _duration(sent.get("receiver_secs"))
-    ok = (exit_count == acknowledged == sent_bytes == PAYLOAD_BYTES and sent.get("digest_matches") is True
+    exit_secs = _duration(received.get("receiver_secs"))
+    receiver_secs = exit_secs or _duration(sent.get("receiver_secs"))
+    ok = (exit_count == acknowledged == sent_bytes == total and sent.get("digest_matches") is True
           and not sent.get("error") and sent.get("outcome", "ok") == received.get("outcome", "ok") == "ok")
     error = ""
     if not ok:
@@ -683,16 +686,41 @@ def verdict(sent: dict, received: dict) -> dict:
             error = "Не удалось открыть тестовое соединение через туннель"
         elif not receiver_reported:
             error = "Не удалось подтвердить, сколько данных получил выход"
-        elif 0 < count < PAYLOAD_BYTES:
+        elif 0 < count < total:
             error = "Через туннель получена только часть тестовых данных"
-        elif count == PAYLOAD_BYTES:
+        elif count == total:
             error = "Получены все данные, но проверку не удалось подтвердить полностью"
         else:
             error = "Выход не получил тестовые данные через туннель"
+    mbps, estimated = None, False
+    if purpose == "speed" and exit_count is not None and exit_secs is not None:
+        estimated = _timed_partial(sent, received, exit_count, acknowledged, sent_bytes, total)
+        if ok or estimated:
+            mbps = exit_count * 8 / exit_secs / 1e6
+    elif transport != "awg" and secs and receiver_reported:
+        mbps = count * 8 / secs / 1e6
     return {"status": "ok" if ok else "failed", "ok": ok, "bytes": count, "secs": secs,
-            "mbps": count * 8 / secs / 1e6 if secs and receiver_reported else None,
+            "mbps": mbps, "speed_estimated": estimated,
             "sent_bytes": sent_bytes, "receiver_secs": receiver_secs, "receiver_reported": receiver_reported,
             "error": error}
+
+
+def _payload_size(transport: str, purpose: str) -> int:
+    return AWG_CONNECTIVITY_BYTES if transport == "awg" and purpose == "connectivity" else PAYLOAD_BYTES
+
+
+def _timed_partial(sent: dict, received: dict, exit_count: int | None, acknowledged: int | None,
+                   sent_bytes: int | None, total: int) -> bool:
+    if exit_count is None or not 0 < exit_count < total or received.get("stage") != "receive":
+        return False
+    if ((sent_bytes is not None and sent_bytes < exit_count)
+            or (acknowledged is not None and acknowledged != exit_count)
+            or (acknowledged == sent_bytes == exit_count and sent.get("digest_matches") is not True)):
+        return False
+    timed = {"timeout", "transfer_window_elapsed"}
+    outcome = received.get("outcome")
+    # The exit may see EOF when the sender closes after its own payload deadline.
+    return outcome in timed or (outcome == "eof" and sent.get("stage") == "send" and sent.get("outcome") in timed)
 
 
 def xray_configs(params: dict, peer_ip: str, exit_port: int, entry_port: int) -> tuple[dict, dict]:
@@ -768,7 +796,7 @@ async def _transfer_result(process, role: str) -> tuple[dict, dict]:
         stage, outcome = "worker_result", "unknown"
     # Only fixed values and typed measurements leave the worker boundary.
     measurement = {"bytes": _byte_count(record.get("bytes")),
-                   "receiver_secs": _duration(record.get("receiver_secs")), "outcome": outcome}
+                   "receiver_secs": _duration(record.get("receiver_secs")), "stage": stage, "outcome": outcome}
     if role == "entry":
         connected = record.get("connected")
         measurement.update(sent=_byte_count(record.get("sent")), secs=_duration(record.get("secs")),
@@ -823,12 +851,14 @@ async def _close(process) -> bool:
 
 async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str,
               entry_port: int | None = None, exit_port: int | None = None,
-              entry_source_ip: str | None = None, *, prepare_missing_image: bool = False,
+              entry_source_ip: str | None = None, *, purpose: str = "connectivity", prepare_missing_image: bool = False,
               reserved_exit_ports=(),
               on_progress: Callable[[str, str, str], None] | None = None) -> dict:
     """One measurement with two independently expiring remote leases."""
     if transport not in {"awg", "vless", "gre"}:
         raise ValueError("Unknown transport")
+    if purpose not in {"connectivity", "speed"} or (purpose == "speed" and transport != "awg"):
+        raise ValueError("Unsupported measurement purpose")
     if prepare_missing_image and transport == "gre":
         raise ValueError("GRE does not use a Docker image")
     entry_ip, exit_ip = cascade_endpoints.address(entry_ip), cascade_endpoints.address(exit_ip)
@@ -846,15 +876,17 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
         if transport == "awg" else [*cascade.xray_image_refs(), "amnezia-xray"]
     )
     xray_version = cascade.XRAY_VERSION
+    total = _payload_size(transport, purpose)
     base = {"tag": run_id, "transport": transport, "address_family": version, "token": secrets.token_hex(24),
-            "total": PAYLOAD_BYTES, "lease": LEASE_SECONDS, "images": images, "network": str(subnet),
+            "total": total, "lease": LEASE_SECONDS, "images": images, "network": str(subnet),
             "gre_key": int(run_id[:8], 16) or 1, "xray_version": xray_version}
     configs = []
     processes = []
     diagnostics = {role: _diagnostic("setup", "not_started") for role in ("entry", "exit")}
-    result = {"transport": transport, "measurement": transport, "run_id": run_id,
-              "requested_bytes": PAYLOAD_BYTES, "status": "unavailable", "ok": None,
-              "bytes": 0, "secs": None, "mbps": None, "receiver_reported": False, "diagnostics": diagnostics,
+    result = {"transport": transport, "measurement": transport, "purpose": purpose, "run_id": run_id,
+              "requested_bytes": total, "status": "unavailable", "ok": None,
+              "bytes": 0, "secs": None, "mbps": None, "speed_estimated": False,
+              "receiver_reported": False, "diagnostics": diagnostics,
               "error": "Проверка не запущена"}
     cleanup_failed = []
     starting_role = "exit"
@@ -993,7 +1025,8 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
             if record:
                 measurements[role] = record
         if measurements:
-            result.update(verdict(measurements.get("entry", {}), measurements.get("exit", {})))
+            result.update(verdict(measurements.get("entry", {}), measurements.get("exit", {}),
+                                  transport=transport, purpose=purpose))
         else:
             result["error"] = "Не удалось получить результаты временной проверки"
         if transport == "vless": result.update(entry_port=entry_port, exit_port=exit_port)
@@ -1025,12 +1058,15 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
                 await cleanup
                 raise
             cleanup_failed.extend(role for (role, _), ok in zip(processes, confirmed) if not ok)
+            transfer_failed = (not result.get("speed_estimated") and
+                               (result.get("status") == "failed" or transferring and result.get("ok") is not True))
             for (role, _), ok in zip(processes, confirmed):
-                failed = (cancelled or not ok or role == result.get("failed_side") or
-                          result.get("status") == "failed" or transferring and result.get("ok") is not True)
+                failed = cancelled or not ok or role == result.get("failed_side") or transfer_failed
                 report(role, "cancelled" if cancelled else "failed" if failed else "completed",
                        "error" if failed else "done")
         if cleanup_failed:
             result.update(status="failed", transfer_ok=result["ok"], ok=False, reason=None,
                           cleanup_failed=cleanup_failed, error=result["error"] or CLEANUP_ERROR)
+            if purpose == "speed":
+                result.update(mbps=None, speed_estimated=False)
     return result

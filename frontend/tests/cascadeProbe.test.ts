@@ -127,6 +127,15 @@ test('explicit selection checks one transport while all other transports remain 
   assert.equal(probeRowTone(rows.awg), 'muted')
 })
 
+test('only an explicit AWG speed result can complete a speed request', async () => {
+  const rows = idleProbeRows()
+  for (const purpose of [undefined, 'connectivity', 'speed'] as const) {
+    await runTransportProbes(async () => ({ ...result('awg'), purpose }),
+      (kind, row) => { rows[kind] = row }, new AbortController().signal, errorText, undefined, 'awg', undefined, 'speed')
+    assert.equal(rows.awg.state, purpose === 'speed' ? 'done' : 'error')
+  }
+})
+
 const progress = (): CascadeProbeProgress => ({
   run_id: 'current-run', transport: 'awg', entry_server_id: 1, exit_server_id: 2,
   status: 'running', started_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:05Z',
@@ -134,13 +143,16 @@ const progress = (): CascadeProbeProgress => ({
     exit: { status: 'running', stage: 'building_image', started_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:05Z' } },
 })
 
-test('progress must match the active run, transport and both selected servers', () => {
+test('progress must match the active run, transport, purpose and both selected servers', () => {
   const value = progress()
   assert.equal(matchingProbeProgress(value, 'current-run', 'awg', 1, 2), true)
   assert.equal(matchingProbeProgress(value, 'previous-run', 'awg', 1, 2), false)
   assert.equal(matchingProbeProgress(value, 'current-run', 'vless', 1, 2), false)
   assert.equal(matchingProbeProgress(value, 'current-run', 'awg', 3, 2), false)
   assert.equal(matchingProbeProgress(value, 'current-run', 'awg', 1, 3), false)
+  assert.equal(matchingProbeProgress(value, 'current-run', 'awg', 1, 2, 'speed'), false)
+  assert.equal(matchingProbeProgress({ ...value, purpose: 'speed' }, 'current-run', 'awg', 1, 2), false)
+  assert.equal(matchingProbeProgress({ ...value, purpose: 'speed' }, 'current-run', 'awg', 1, 2, 'speed'), true)
 })
 
 test('late older snapshots and running snapshots after completion cannot regress progress', () => {

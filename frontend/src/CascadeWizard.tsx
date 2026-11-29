@@ -20,6 +20,7 @@ import {
   type CascadeEntryRecovery,
   type CascadeImageTransport,
   type CascadeProbeProgress,
+  type CascadeProbePurpose,
   type CascadeSideProgress,
   type CascadeTransport,
   type Server,
@@ -75,7 +76,8 @@ const EMPTY_SERVER_FORM = { name: '', host: '', port: 22, user: 'root', password
 
 type AddressFamily = 'ipv4' | 'ipv6'
 type AddressCheck = { key: string; result: CascadeAddressCheck | null }
-type ActiveProbe = { controller: AbortController; transport: CascadeTransport; previousRow: TransportProbeRow; timer?: number }
+type ActiveProbe = { controller: AbortController; transport: CascadeTransport; purpose: CascadeProbePurpose; previousRow: TransportProbeRow; timer?: number }
+const IDLE_SPEED_PROBE: TransportProbeRow = { state: 'idle', result: null, error: '' }
 const familyLabels = { ipv4: 'IPv4', ipv6: 'IPv6' } as const
 
 function FamilyCheckStatus({ result, pending, retryDisabled, entryName, exitName, family, onRetry }: {
@@ -137,10 +139,13 @@ function addressCheckRejected(err: unknown): boolean {
   return err instanceof ApiError && (err.code === 'cascade_no_common_address_family' || err.code === 'cascade_selected_address_family_unavailable')
 }
 
-function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
+function TransportProbeStatus({ row, purpose }: { row: TransportProbeRow; purpose?: CascadeProbePurpose }) {
   const { t, lang } = useI18n()
-  const tone = probeRowTone(row)
   const report = row.report
+  const speed = purpose === 'speed'
+  const partialSpeed = speed && report?.speed_estimated === true
+  const tone = partialSpeed ? 'muted'
+    : speed && row.state === 'done' && report?.throughput_mbps === undefined ? 'bad' : probeRowTone(row)
   const cleanupFailed = report?.cleanup_unconfirmed ?? []
   const cleanupText = cleanupFailed.length === 2 ? t('Очистка временных ресурсов не подтверждена на входе и выходе')
     : cleanupFailed.includes('entry') ? t('Очистка временных ресурсов не подтверждена на входе')
@@ -149,15 +154,18 @@ function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
   const failedSide = requestFailure?.side ?? report?.failed_side
   const reason = report?.probe_error
   const missingImage = report?.reason === 'local_image_missing'
-  const passed = report?.status === 'ok'
-  const text = row.state === 'idle' ? t('Еще не проверен') : row.state === 'queued' ? t('В очереди')
+  const passed = report?.status === 'ok' && (!speed || report.throughput_mbps !== undefined)
+  const speedText = speed && report?.throughput_mbps !== undefined
+    ? t('≈ {mbps} Мбит/с', { mbps: formatProbeMetric(report.throughput_mbps, lang, 'mbps') }) : undefined
+  const text = row.state === 'idle' ? t(speed ? 'Скорость еще не измерена' : 'Еще не проверен') : row.state === 'queued' ? t('В очереди')
     : row.state === 'preparing' ? t('Подготовка образа и проверка…')
-    : row.state === 'running' ? t('Проверяется…')
-    : passed ? t('Данные прошли')
+    : row.state === 'running' ? t(speed ? 'Измеряем скорость…' : 'Проверяется…')
+    : speed ? speedText ?? t('Не удалось измерить скорость')
+    : passed ? t(purpose === 'connectivity' ? 'Связь AWG подтверждена' : 'Данные прошли')
     : !report && row.state === 'unavailable' ? t(row.error || 'Проверка недоступна')
     : missingImage || report?.status === 'unavailable' ? t('Проверка недоступна')
     : t('Проверка транспорта не прошла')
-  const reasonText = requestFailure ? t(PROBE_REQUEST_ERROR_LABELS[requestFailure.code])
+  const reasonText = partialSpeed ? '' : requestFailure ? t(PROBE_REQUEST_ERROR_LABELS[requestFailure.code])
     : reason && reason !== 'cleanup_unconfirmed' ? t(PROBE_ERROR_LABELS[reason])
     : missingImage ? t('На сервере нет нужного локального образа') : ''
   const seconds = (value: number) => formatProbeMetric(value, lang, 'secs')
@@ -167,6 +175,7 @@ function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
         <span aria-hidden="true">{passed ? '✓' : tone === 'bad' ? '✕' : tone === 'run' ? '●' : '○'}</span>
         <span>{text}</span>
       </div>
+      {partialSpeed && <div className="small">{t('Время замера истекло. Скорость рассчитана по полученным данным.')}</div>}
       {reasonText && <div className="small">{failedSide
         ? t('{role}: {reason}', { role: failedSide === 'entry' ? t('Вход') : t('Выходной сервер'), reason: reasonText })
         : reasonText}{requestFailure?.http_status !== undefined ? ` (HTTP ${requestFailure.http_status})` : ''}</div>}
@@ -177,14 +186,14 @@ function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
             : t('На выходе получено {received}', { received: formatBytes(report.received_bytes) })}
         </div>}
         {report.receiver_reported === false && reason !== 'receiver_result_missing' && <div className="muted small">{t('Выход не подтвердил объем принятых данных.')}</div>}
-        {report.sent_bytes !== undefined && !passed && <div className="muted small">
+        {report.sent_bytes !== undefined && (speed || !passed) && <div className="muted small">
           {t('Сокет на входе принял {size} на отправку', { size: formatBytes(report.sent_bytes) })}
         </div>}
-        {report.transfer_round_trip_seconds !== undefined && <div className="muted small">
+        {!speed && report.transfer_round_trip_seconds !== undefined && <div className="muted small">
           {t('Замер на входе с ожиданием ответа: {seconds} с', { seconds: seconds(report.transfer_round_trip_seconds) })}
           {report.throughput_mbps !== undefined && ` · ${t('~{mbps} Мбит/с', { mbps: formatProbeMetric(report.throughput_mbps, lang, 'mbps') })}`}
         </div>}
-        {report.receiver_seconds !== undefined && !passed && <div className="muted small">
+        {report.receiver_seconds !== undefined && (speed || !passed) && <div className="muted small">
           {t('Чтение на выходе: {seconds} с', { seconds: seconds(report.receiver_seconds) })}
         </div>}
         {report.request_seconds !== undefined && !passed && <div className="muted small">
@@ -203,7 +212,9 @@ function TransportProbeStatus({ row }: { row: TransportProbeRow }) {
 
 type ProbeSideObservation = NonNullable<TransportProbeReport['sides']>['entry']
 
-function SideProgress({ side, observation, now, waiting }: { side?: CascadeSideProgress; observation?: ProbeSideObservation; now: number; waiting: string }) {
+function SideProgress({ side, observation, now, waiting, timedEstimate = false }: {
+  side?: CascadeSideProgress; observation?: ProbeSideObservation; now: number; waiting: string; timedEstimate?: boolean
+}) {
   const { t } = useI18n()
   const elapsed = progressElapsed(side, now)
   const stage = (() => {
@@ -224,7 +235,7 @@ function SideProgress({ side, observation, now, waiting }: { side?: CascadeSideP
       default: return side?.status === 'error' ? t('Этап не завершен') : waiting
     }
   })()
-  const tone = side?.status === 'error' || observation && observation.outcome !== 'ok' && observation.outcome !== 'not_started'
+  const tone = side?.status === 'error' || !timedEstimate && observation && observation.outcome !== 'ok' && observation.outcome !== 'not_started'
     ? 'bad' : side?.status === 'done' ? 'ok' : side?.status === 'running' ? 'run' : 'muted'
   return <div className={`cas-side-progress cas-probe-${tone}`} aria-live="polite" aria-busy={side?.status === 'running'}>
     <div className="cas-transport-status"><span aria-hidden="true">{tone === 'ok' ? '✓' : tone === 'bad' ? '✕' : tone === 'run' ? '●' : '○'}</span>
@@ -263,6 +274,7 @@ export function CascadeWizard({
   const [script, setScript] = useState<{ server: Server; text: string } | null>(null)
   const [copied, setCopied] = useState(false)
   const [probeRows, setProbeRows] = useState<TransportProbeRows>(idleProbeRows)
+  const [speedProbe, setSpeedProbe] = useState<TransportProbeRow>(IDLE_SPEED_PROBE)
   const activeProbe = useRef<ActiveProbe | null>(null)
   const [probeRunning, setProbeRunning] = useState(false)
   const [awgProof, setAwgProof] = useState<{ key: string; receipt: string; expiresAt: number } | null>(null)
@@ -308,8 +320,11 @@ export function CascadeWizard({
   const awgReady = awgProof?.key === awgKey && awgProof.expiresAt > performance.now()
   const selectedProbe = probeRows[transport]
   const probeReport = selectedProbe.report
+  const speedReport = speedProbe.report
   const probeFailed = probeReport !== undefined && probeReport.status !== 'ok'
   const prepareImage = transport !== 'gre' && probeReport?.reason === 'local_image_missing'
+  const speedSupported = transport === 'awg' && selectedProbe.result?.purpose === 'connectivity' && probeReport?.status === 'ok'
+  const probeDisabled = busy || recoveryConfirm || probeRunning || addressesPending || addressesBlocked
   const [cascade, setCascade] = useState<Cascade | null>(resume ?? null)
   const createRequests = useRef(new Map<string, string>())
   const [extra, setExtra] = useState<Server[]>([])
@@ -483,7 +498,8 @@ export function CascadeWizard({
 
   useEffect(() => {
     if (!awgProof) return
-    const expiry = window.setTimeout(() => setAwgProof(null), Math.max(0, awgProof.expiresAt - performance.now()))
+    const expiry = window.setTimeout(() => setAwgProof(current => current === awgProof ? null : current),
+      Math.max(0, awgProof.expiresAt - performance.now()))
     return () => window.clearTimeout(expiry)
   }, [awgProof])
 
@@ -506,30 +522,45 @@ export function CascadeWizard({
     activeProbe.current = null
     setProbeRunning(false)
     setProbeProgress(null)
-    setProbeRows(current => ['running', 'preparing'].includes(current[run.transport].state)
+    if (run.purpose === 'speed') {
+      setSpeedProbe(current => current.state === 'running' ? run.previousRow : current)
+    } else setProbeRows(current => ['running', 'preparing'].includes(current[run.transport].state)
       ? { ...current, [run.transport]: run.previousRow } : current)
   }
 
-  async function runProbe(eId = entryId, xId = exitId, prepareTransport?: CascadeImageTransport) {
+  async function runProbe(purpose: CascadeProbePurpose = 'connectivity', prepareTransport?: CascadeImageTransport) {
+    const eId = entryId
+    const xId = exitId
     if (eId == null || xId == null || busy || addressesPending || addressesBlocked || activeProbe.current) return
+    if (purpose === 'speed' && (!speedSupported || !awgReady)) return
     const selectedTransport = prepareTransport ?? transport
     if (selectedTransport === 'awg' && (ports.entry_port === undefined || ports.exit_port === undefined)) {
       setError(t('UDP-порт должен быть целым числом от 1 до 65535 или пустым для автовыбора.'))
       return
     }
+    const probePorts = {
+      entry_port: (purpose === 'speed' ? selectedProbe.result?.entry_port : undefined) ?? ports.entry_port ?? null,
+      exit_port: (purpose === 'speed' ? selectedProbe.result?.exit_port : undefined) ?? ports.exit_port ?? null,
+    }
     const controller = new AbortController()
     const previousRow = probeRows[selectedTransport]
-    const run: ActiveProbe = { controller, transport: selectedTransport,
-      previousRow: previousRow.report && previousRow.report.status !== 'ok' ? previousRow : idleProbeRows()[selectedTransport] }
+    const run: ActiveProbe = { controller, transport: selectedTransport, purpose,
+      previousRow: purpose === 'speed' ? speedProbe : previousRow.report && previousRow.report.status !== 'ok'
+        ? previousRow : idleProbeRows()[selectedTransport] }
     activeProbe.current = run
     const runId = cascadeRequestId()
     const startedAt = performance.now()
     const pending: CascadeSideProgress = { status: 'pending', stage: 'queued', started_at: null, updated_at: null }
-    setProbeProgress({ run_id: runId, entry_server_id: eId, exit_server_id: xId, transport: selectedTransport,
+    setProbeProgress({ run_id: runId, entry_server_id: eId, exit_server_id: xId, transport: selectedTransport, purpose,
       status: 'running', started_at: '', updated_at: '', sides: { entry: { ...pending }, exit: { ...pending } } })
     setProbeRunning(true)
-    if (selectedTransport === 'awg') setAwgProof(null)
-    setError(null)
+    if (purpose === 'connectivity') {
+      if (selectedTransport === 'awg') {
+        setAwgProof(null)
+        setSpeedProbe(IDLE_SPEED_PROBE)
+      }
+      setError(null)
+    }
     let finished = false
     let requestFailure: ProbeRequestFailure | undefined
     const poll = async () => {
@@ -537,7 +568,7 @@ export function CascadeWizard({
       try {
         const progress = await getCascadeProbeProgress(runId, controller.signal)
         if (!finished && activeProbe.current === run && !controller.signal.aborted
-          && matchingProbeProgress(progress, runId, selectedTransport, eId, xId)) setProbeProgress(current => newerProbeProgress(current, progress))
+          && matchingProbeProgress(progress, runId, selectedTransport, eId, xId, purpose)) setProbeProgress(current => newerProbeProgress(current, progress))
       } catch (err) {
         // Registration may not yet be visible; transient errors do not end the POST.
         if (!controller.signal.aborted && err instanceof ApiError && err.status === 401) {
@@ -552,21 +583,33 @@ export function CascadeWizard({
     try {
       await runTransportProbes(async (kind, signal) => {
         try {
-          return await probeCascadeTransport(eId, xId, kind,
-            { entry_port: ports.entry_port ?? null, exit_port: ports.exit_port ?? null }, signal, kind === prepareTransport, runId, addressOptions)
+          return await probeCascadeTransport(eId, xId, kind, probePorts, signal, kind === prepareTransport, runId, addressOptions, purpose)
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             controller.abort()
             onUnauthorized()
           }
-          if (!controller.signal.aborted && addressCheckRejected(err)) retryAddressCheck()
+          if (purpose === 'connectivity' && !controller.signal.aborted && addressCheckRejected(err)) retryAddressCheck()
           throw err
         }
       }, (kind, row) => {
         if (activeProbe.current !== run || controller.signal.aborted) return
         const result = row.result
+        const confirmed = selectedProbe.result
+        if (purpose === 'speed' && confirmed && result && (result.status === 'ok' || result.speed_estimated === true)
+          && (result.entry_ip !== confirmed.entry_ip || result.exit_ip !== confirmed.exit_ip
+            || result.entry_port !== probePorts.entry_port || result.exit_port !== probePorts.exit_port)) {
+          const failure: ProbeRequestFailure = { code: 'speed_channel_changed' }
+          setSpeedProbe({ state: 'error', result: null, error: PROBE_REQUEST_ERROR_LABELS[failure.code],
+            report: transportProbeReport(kind, addressFamily, (performance.now() - startedAt) / 1000, null, failure, purpose) })
+          return
+        }
         const report = result || requestFailure ? transportProbeReport(kind, addressFamily,
-          Math.round(performance.now() - startedAt) / 1000, result, requestFailure) : undefined
+          Math.round(performance.now() - startedAt) / 1000, result, requestFailure, purpose) : undefined
+        if (purpose === 'speed') {
+          setSpeedProbe({ ...row, report })
+          return
+        }
         setProbeRows(current => ({ ...current, [kind]: { ...row, report } }))
         if (kind === 'awg' && report?.status === 'ok' && result?.probe_receipt) {
           const lifetime = Date.parse(result.probe_receipt_expires_at ?? '') - Date.parse(result.checked_at)
@@ -578,12 +621,12 @@ export function CascadeWizard({
         requestFailure = err instanceof ApiError ? probeRequestFailure(err.status, err.code, err.message, err.side)
           : { code: err instanceof TypeError ? 'network_error' : 'invalid_response' }
         return PROBE_REQUEST_ERROR_LABELS[requestFailure.code]
-      }, prepareTransport, selectedTransport, runId)
+      }, prepareTransport, selectedTransport, runId, purpose)
       // Fetch the final stage once before stopping the progress loop.
       try {
         const progress = await getCascadeProbeProgress(runId, controller.signal)
         if (activeProbe.current === run && !controller.signal.aborted
-          && matchingProbeProgress(progress, runId, selectedTransport, eId, xId)) setProbeProgress(current => newerProbeProgress(current, progress))
+          && matchingProbeProgress(progress, runId, selectedTransport, eId, xId, purpose)) setProbeProgress(current => newerProbeProgress(current, progress))
       } catch { /* The POST result remains authoritative if progress expired. */ }
     } finally {
       finished = true
@@ -602,6 +645,7 @@ export function CascadeWizard({
     set(value)
     if (activeProbe.current?.transport === 'awg') stopProbe()
     setAwgProof(null)
+    setSpeedProbe(IDLE_SPEED_PROBE)
     setProbeProgress(current => current?.transport === 'awg' ? null : current)
     // A missing image is independent of the UDP ports.
     setProbeRows(current => current.awg.result?.reason === 'local_image_missing' ? current : { ...current, awg: {
@@ -613,6 +657,7 @@ export function CascadeWizard({
     change()
     stopProbe()
     setAwgProof(null)
+    setSpeedProbe(IDLE_SPEED_PROBE)
     retryAddressCheck()
     setProbeRows(idleProbeRows())
     setProbeProgress(null)
@@ -692,6 +737,7 @@ export function CascadeWizard({
         createRequests.current.delete(signature)
         if (err instanceof ApiError && (err.code === 'cascade_awg_probe_failed' || err.code === 'cascade_awg_probe_stale')) {
           setAwgProof(null)
+          setSpeedProbe(IDLE_SPEED_PROBE)
           setProbeRows(current => ({ ...current, awg: idleProbeRows().awg }))
           setProbeProgress(current => current?.transport === 'awg' ? null : current)
         }
@@ -794,6 +840,15 @@ export function CascadeWizard({
     )
   }
 
+  function downloadProbe(report: TransportProbeReport) {
+    const data = new Response(JSON.stringify(report, null, 2) + '\n', {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    })
+    const suffix = report.purpose === 'speed' ? '-speed' : ''
+    void downloadResponse(data, `cascade-${report.transport ?? 'transport'}${suffix}-diagnostics.json`)
+      .catch(() => setError(t('Не удалось скачать диагностику.')))
+  }
+
   const stepIdx = STEPS.findIndex((s) => s.key === step)
   const measurement = cascade ? cascadeMeasurement(cascade) : null
   const steps = (
@@ -827,10 +882,13 @@ export function CascadeWizard({
     s && s.name !== s.host ? s.name : t(role)
 
   function sides(installing: boolean) {
+    const purpose = probeProgress?.purpose ?? 'connectivity'
     const currentProgress = probeProgress && entryId !== null && exitId !== null
-      && matchingProbeProgress(probeProgress, probeProgress.run_id, transport, entryId, exitId) ? probeProgress : null
-    const row = probeRows[transport]
-    return <div className="cas-sides">
+      && matchingProbeProgress(probeProgress, probeProgress.run_id, transport, entryId, exitId, purpose) ? probeProgress : null
+    const progressPurpose = currentProgress?.purpose ?? 'connectivity'
+    const row = progressPurpose === 'speed' ? speedProbe : probeRows[transport]
+    const timedEstimate = !installing && progressPurpose === 'speed' && row.report?.speed_estimated === true
+    return <div className="cas-sides" data-probe-progress={installing ? undefined : progressPurpose}>
       {(['entry', 'exit'] as const).map(side => {
         const server = side === 'entry' ? entry : exit
         const country = side === 'entry' ? cascade ? cascadeEntryCountry(cascade, entry) : entryCountry || entry?.country : exit?.country
@@ -856,7 +914,8 @@ export function CascadeWizard({
           </div>
           <div className="cas-side-role small muted">{side === 'entry' ? t('Вход · подключение клиентов') : t('Выход · доступ в интернет')}</div>
           {interserver && <div className="mono small muted">IPv6: {interserver}</div>}
-          <SideProgress side={progress} observation={observation} now={clockNow} waiting={installing ? t('Ожидает своей очереди') : currentProgress || row.report ? t('Ход этого сервера не подтвержден') : t('Готов к проверке')} />
+          <SideProgress side={progress} observation={observation} now={clockNow} timedEstimate={timedEstimate}
+            waiting={installing ? t('Ожидает своей очереди') : currentProgress || row.report ? t('Ход этого сервера не подтвержден') : t('Готов к проверке')} />
           {cleanupFailed && <p className="small err-text">{t('Очистка временных ресурсов не подтверждена')}</p>}
         </section>
       })}
@@ -1144,26 +1203,34 @@ export function CascadeWizard({
                 <span><b>{cascadeTransportLabel(k)}</b><small className="muted">{k === 'awg' ? t('UDP · шифрование') : k === 'vless' ? t('TCP · шифрование') : t('Без шифрования')}</small></span>
               </label>)}
             </div>
+            {transport === 'awg' && probeProgress?.transport === 'awg' && <strong className="small">
+              {t(probeProgress.purpose === 'speed' ? 'Ход замера скорости AWG' : 'Ход проверки связи AWG')}
+            </strong>}
             {sides(false)}
-            <div className="cas-probe-summary">
-              <TransportProbeStatus row={selectedProbe} />
+            <div className="cas-probe-summary" data-probe-purpose="connectivity">
+              <TransportProbeStatus row={selectedProbe} purpose={transport === 'awg' ? 'connectivity' : undefined} />
               {(probeFailed || transport === 'awg' && !awgReady) && !addressesBlocked && <p className="muted small" id="cas-probe-requirement">
                 {prepareImage ? t('Подготовьте образ и повторите проверку перед сборкой.')
-                  : transport === 'awg' ? t('Для сборки каскада по AWG нужна успешная проверка транспорта с выбранными настройками.')
+                  : transport === 'awg' ? t('Для сборки каскада по AWG подтвердите связь с выбранными настройками.')
                   : t('Перед сборкой повторите проверку выбранного транспорта.')}
               </p>}
               {(prepareImage || probeReport) && <div className="cas-probe-actions">
-                {prepareImage && <button className="ghost" disabled={busy || recoveryConfirm || probeRunning || addressesPending || addressesBlocked}
-                  onClick={() => void runProbe(entryId, exitId, transport)}>{t('Подготовить и проверить')}</button>}
-                {probeReport && <button className="ghost" onClick={() => {
-                  const data = new Response(JSON.stringify(probeReport, null, 2) + '\n', {
-                    headers: { 'Content-Type': 'application/json; charset=utf-8' },
-                  })
-                  void downloadResponse(data, `cascade-${probeReport.transport ?? 'transport'}-diagnostics.json`)
-                    .catch(() => setError(t('Не удалось скачать диагностику.')))
-                }}>{t('Скачать диагностику')}</button>}
+                {prepareImage && <button className="ghost" disabled={probeDisabled}
+                  onClick={() => void runProbe('connectivity', transport)}>{t('Подготовить и проверить')}</button>}
+                {probeReport && <button className="ghost" onClick={() => downloadProbe(probeReport)}>{t('Скачать диагностику')}</button>}
               </div>}
             </div>
+            {transport === 'awg' && (speedSupported || speedProbe.state !== 'idle') && <div className="cas-probe-summary" data-probe-purpose="speed">
+              <strong>{t('Замер скорости AWG')}</strong>
+              <TransportProbeStatus row={speedProbe} purpose="speed" />
+              <div className="cas-probe-actions">
+                <button className="ghost" disabled={probeDisabled || !speedSupported || !awgReady}
+                  onClick={() => void runProbe('speed')}>{t('Измерить скорость')}</button>
+                {speedReport && <button className="ghost" onClick={() => downloadProbe(speedReport)}>
+                  {t('Скачать диагностику замера скорости')}
+                </button>}
+              </div>
+            </div>}
             <p className="muted small">{transport === 'gre' ? t('Туннель без шифрования межсерверного участка. Выбирайте только при осознанной необходимости открытого GRE.') : t('Работаем с межсерверным каналом. Клиентские ключи не меняются.')}</p>
             {(!entry?.country || entryCountry || hasManualIpv4) && countryInput()}
             {transport === 'awg' && <details className="cas-port-options">
@@ -1276,8 +1343,8 @@ export function CascadeWizard({
             </button>
           )}
           {step === 'link' && (
-            <button className="ghost" disabled={busy || recoveryConfirm || probeRunning || addressesPending || addressesBlocked} onClick={() => runProbe()}>
-              {t('Проверить выбранный транспорт')}
+            <button className="ghost" disabled={probeDisabled} onClick={() => void runProbe()}>
+              {t(transport === 'awg' ? 'Проверить связь AWG' : 'Проверить выбранный транспорт')}
             </button>
           )}
           <div className="cas-actions-r">

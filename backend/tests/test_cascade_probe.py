@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from app import cascade, cascade_awg, cascade_awg_probe_state, cascade_probe
 from app.api import cascades as api
-from app.models import Cascade, Server
+from app.models import AppSetting, Cascade, Server
 from test_cascade_address_family import mock_unavailable_network_inventory
 
 
@@ -25,29 +25,39 @@ def worker_namespace():
     return scope
 
 
-def test_transfer_confirms_receiver_bytes_and_digest_without_rounding():
+@pytest.mark.parametrize("transport,purpose,total", [
+    ("awg", "connectivity", cascade_probe.AWG_CONNECTIVITY_BYTES),
+    ("awg", "speed", cascade_probe.PAYLOAD_BYTES),
+    ("gre", "connectivity", cascade_probe.PAYLOAD_BYTES),
+])
+def test_transfer_confirms_receiver_bytes_and_digest_without_rounding(transport, purpose, total):
     worker = worker_namespace()
     result = {}
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         token = b"test-token"
-        thread = threading.Thread(target=lambda: result.update(worker["receive"](
-            listener, token, cascade_probe.PAYLOAD_BYTES)))
+        thread = threading.Thread(target=lambda: result.update(worker["receive"](listener, token, total)))
         thread.start()
-        sent = worker["send"]("127.0.0.1", listener.getsockname()[1], token,
-                              cascade_probe.PAYLOAD_BYTES)
+        sent = worker["send"]("127.0.0.1", listener.getsockname()[1], token, total)
         thread.join(timeout=20)
     assert not thread.is_alive()
     assert sent["digest_matches"] is True
-    verdict = cascade_probe.verdict(sent, result)
+    verdict = cascade_probe.verdict(sent, result, transport=transport, purpose=purpose)
     assert verdict["ok"] is True
-    assert verdict["bytes"] == cascade_probe.PAYLOAD_BYTES
+    assert verdict["bytes"] == total
     assert verdict["receiver_reported"] is True
-    assert verdict["sent_bytes"] == cascade_probe.PAYLOAD_BYTES
-    assert verdict["secs"] == sent["secs"] > 0
-    assert verdict["receiver_secs"] == result["receiver_secs"] > 0
-    assert verdict["mbps"] > 0
+    assert verdict["sent_bytes"] == total
+    assert verdict["secs"] == (sent["secs"] or None)
+    assert verdict["receiver_secs"] == (result["receiver_secs"] or None)
+    assert verdict["speed_estimated"] is False
+    if transport == "awg" and purpose == "connectivity":
+        assert total == 32 * 1024
+        assert verdict["mbps"] is None
+    else:
+        elapsed = result["receiver_secs"] if purpose == "speed" else sent["secs"]
+        assert elapsed > 0
+        assert verdict["mbps"] == pytest.approx(total * 8 / elapsed / 1e6)
     assert (result["stage"], result["outcome"]) == ("receive", "ok")
     assert (sent["stage"], sent["outcome"]) == ("acknowledgement", "ok")
 
@@ -138,6 +148,56 @@ def test_short_transfer_keeps_real_time_and_requires_digest():
     assert cascade_probe.verdict(sent, {"bytes": total})["secs"] == 0.00123456789
     sent["digest_matches"] = False
     assert cascade_probe.verdict(sent, {"bytes": total})["ok"] is False
+
+
+@pytest.mark.parametrize("side,field,bad", [
+    ("entry", "bytes", None), ("entry", "sent", 1024), ("entry", "digest_matches", False),
+    ("exit", "bytes", None), ("exit", "bytes", cascade_probe.AWG_CONNECTIVITY_BYTES + 1),
+])
+def test_awg_connectivity_requires_exact_authenticated_transfer(side, field, bad):
+    total = cascade_probe.AWG_CONNECTIVITY_BYTES
+    workers = {
+        "entry": {"bytes": total, "sent": total, "secs": 4.1, "digest_matches": True},
+        "exit": {"bytes": total, "receiver_secs": 4.1},
+    }
+    workers[side][field] = bad
+    result = cascade_probe.verdict(workers["entry"], workers["exit"], transport="awg")
+    assert result["status"] == "failed" and result["ok"] is False
+    assert result["mbps"] is None
+
+
+@pytest.mark.parametrize("exit_outcome,entry_stage,entry_outcome,estimated", [
+    ("transfer_window_elapsed", "send", "unknown", True),
+    ("timeout", "send", "unknown", True),
+    ("eof", "send", "transfer_window_elapsed", True),
+    ("eof", "acknowledgement", "timeout", False),
+    ("unknown", "send", "transfer_window_elapsed", False),
+])
+def test_awg_speed_partial_rate_requires_observed_payload_timeout(
+    exit_outcome, entry_stage, entry_outcome, estimated,
+):
+    result = cascade_probe.verdict(
+        {"sent": 1_000_000, "secs": 21.0, "stage": entry_stage, "outcome": entry_outcome},
+        {"bytes": 120_000, "receiver_secs": 15.0, "stage": "receive", "outcome": exit_outcome},
+        transport="awg", purpose="speed",
+    )
+    assert result["status"] == "failed" and result["ok"] is False
+    assert result["bytes"] == 120_000
+    assert result["speed_estimated"] is estimated
+    assert result["mbps"] == (0.064 if estimated else None)
+
+
+@pytest.mark.parametrize("exit_record", [{}, {"bytes": 120_000, "receiver_secs": None},
+                                          {"bytes": 120_001, "receiver_secs": 15.0}])
+def test_awg_speed_partial_rate_requires_consistent_exit_count_and_timing(exit_record):
+    result = cascade_probe.verdict(
+        {"bytes": 120_000, "sent": 1_000_000, "receiver_secs": 15.0,
+         "stage": "send", "outcome": "transfer_window_elapsed"},
+        {"stage": "receive", "outcome": "transfer_window_elapsed"} | exit_record,
+        transport="awg", purpose="speed",
+    )
+    assert result["speed_estimated"] is False
+    assert result["mbps"] is None
 
 
 def test_reality_config_has_no_direct_fallback_and_restricts_exit_receiver():
@@ -513,13 +573,13 @@ def test_docker_daemon_error_is_not_reported_as_missing_image():
         worker["local_image"](["example"], "0", command, None)
 
 
-@pytest.mark.parametrize("transport", ["awg", "vless"])
-async def test_opt_in_prepares_both_nodes_before_starting_measurement(monkeypatch, transport):
-    size = cascade_probe.PAYLOAD_BYTES
+@pytest.mark.parametrize("transport,purpose", [("awg", "connectivity"), ("awg", "speed"), ("vless", "connectivity")])
+async def test_opt_in_prepares_both_nodes_before_starting_measurement(monkeypatch, transport, purpose):
+    size = cascade_probe.AWG_CONNECTIVITY_BYTES if (transport, purpose) == ("awg", "connectivity") else cascade_probe.PAYLOAD_BYTES
     nodes = [object(), object()]
     processes = iter([
         Process([{"event": "ready", "receiver_port": 43123},
-                 {"event": "result", "bytes": size, "stage": "receive", "outcome": "ok"},
+                 {"event": "result", "bytes": size, "receiver_secs": 0.15, "stage": "receive", "outcome": "ok"},
                  {"event": "cleanup", "ok": True}]),
         Process([{"event": "ready"}, {"event": "result", "bytes": size, "sent": size,
                                       "secs": 0.2, "digest_matches": True, "stage": "acknowledgement", "outcome": "ok"},
@@ -545,6 +605,7 @@ async def test_opt_in_prepares_both_nodes_before_starting_measurement(monkeypatc
         return 0
     async def start(node, config):
         assert prepared == set(nodes)
+        assert config["total"] == size
         if transport == "vless":
             assert config["images"][1] == mirror_ref
         return next(processes)
@@ -553,8 +614,11 @@ async def test_opt_in_prepares_both_nodes_before_starting_measurement(monkeypatc
     monkeypatch.setattr(cascade_probe, "_start", start)
     monkeypatch.setattr(cascade_probe, "_port", port)
     result = await cascade_probe.run(*nodes, "203.0.113.10", "203.0.113.20", transport,
-                                     prepare_missing_image=True)
+                                     prepare_missing_image=True, purpose=purpose)
     assert result["status"] == "ok" and result["bytes"] == size
+    assert result["requested_bytes"] == size and result["purpose"] == purpose
+    if purpose == "speed":
+        assert result["mbps"] == pytest.approx(size * 8 / 0.15 / 1e6)
 
 
 @pytest.mark.parametrize("code,status,reason", [
@@ -708,9 +772,10 @@ def mock_pair(monkeypatch, same_host=False, entry_source="203.0.113.10"):
 
 
 def measured(transport):
+    size = cascade_probe.AWG_CONNECTIVITY_BYTES if transport == "awg" else cascade_probe.PAYLOAD_BYTES
     return {"transport": transport, "measurement": transport, "run_id": "f" * 32,
-            "requested_bytes": cascade_probe.PAYLOAD_BYTES, "status": "ok", "ok": True,
-            "bytes": cascade_probe.PAYLOAD_BYTES, "secs": 0.25, "mbps": 671.08864,
+            "requested_bytes": size, "status": "ok", "ok": True,
+            "bytes": size, "secs": 0.25, "mbps": None if transport == "awg" else 671.08864,
             "error": "", "entry_port": 43123, "exit_port": 43124}
 
 
@@ -725,6 +790,10 @@ async def test_transport_api_requires_jwt_and_rejects_unknown_transport(client, 
     body.update(transport="gre", prepare_missing_image=True)
     assert (await client.post("/api/cascades/probe-transport", json=body,
                               headers=auth_headers)).status_code == 422
+    for transport, purpose in (("gre", "speed"), ("vless", "speed"), ("awg", "other")):
+        body.update(transport=transport, purpose=purpose, prepare_missing_image=False)
+        assert (await client.post("/api/cascades/probe-transport", json=body,
+                                  headers=auth_headers)).status_code == 422
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -748,6 +817,7 @@ async def test_probe_support_event_uses_observed_failure(client, auth_headers, s
     event, = [e for e in events if e["operation"] == "probe" and e["code"] == code]
     assert event["server_id"] == (exit_ if missing else entry)
     assert event["stage"] == ("prepare" if missing else "verify")
+    assert event["purpose"] == "connectivity"
     assert "synthetic detail" not in str(events)
 
 
@@ -896,8 +966,13 @@ async def test_transport_api_rechecks_free_pair_after_lock(
     assert response.status_code == 409 and len(calls) == 2
 
 
+@pytest.mark.parametrize("transport,first_purpose,next_purpose", [
+    ("gre", "connectivity", "connectivity"),
+    ("awg", "speed", "speed"),
+    ("awg", "speed", "connectivity"),
+])
 async def test_repeated_transport_requests_do_not_queue_extra_probe(
-    client, auth_headers, session_factory, monkeypatch,
+    client, auth_headers, session_factory, monkeypatch, transport, first_purpose, next_purpose,
 ):
     entry, exit_ = await add_servers(session_factory)
     mock_pair(monkeypatch)
@@ -906,15 +981,15 @@ async def test_repeated_transport_requests_do_not_queue_extra_probe(
     async def run(*args, **kwargs):
         calls.append(True); started.set()
         await release.wait()
-        return measured("gre")
+        return measured(transport)
     monkeypatch.setattr(cascade_probe, "run", run)
-    async def request():
+    async def request(purpose):
         return await client.post("/api/cascades/probe-transport", headers=auth_headers,
-            json={"entry_id": entry, "exit_id": exit_, "transport": "gre"})
-    task = asyncio.create_task(request())
+            json={"entry_id": entry, "exit_id": exit_, "transport": transport, "purpose": purpose})
+    task = asyncio.create_task(request(first_purpose))
     await started.wait()
     try:
-        assert (await request()).status_code == 409
+        assert (await request(next_purpose)).status_code == 409
     finally: release.set()
     assert (await task).status_code == 200 and len(calls) == 1
 
@@ -994,6 +1069,7 @@ async def test_transport_progress_polling_is_live_authenticated_and_rejects_repl
         assert response.status_code == 200
         snapshot = response.json()
         assert snapshot["status"] == "running"
+        assert snapshot["purpose"] == "connectivity"
         assert snapshot["entry_server_id"] == entry and snapshot["exit_server_id"] == exit_
         assert snapshot["sides"]["exit"]["stage"] == "building_image"
         assert snapshot["sides"]["exit"]["started_at"]
@@ -1158,6 +1234,89 @@ async def awg_create_gate(client, auth_headers, session_factory, monkeypatch):
         return await client.post("/api/cascades", headers=auth_headers, json=base | fields)
 
     return SimpleNamespace(probe=probe, create=create, jobs=jobs, automatic=automatic, entry=entry, base=base)
+
+
+@pytest.mark.parametrize("outcome", ["ok", "partial", "error", "cancelled"])
+async def test_awg_speed_keeps_connectivity_receipt_and_cached_measurement(
+    outcome, awg_create_gate, client, auth_headers, session_factory, monkeypatch,
+):
+    gate = awg_create_gate
+    run_id = str(uuid4())
+    cancelled = asyncio.Event()
+
+    async def run(*args, purpose, **kwargs):
+        if purpose == "connectivity":
+            return measured("awg")
+        if outcome == "error":
+            raise OSError("synthetic SSH error")
+        if outcome == "cancelled":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        total = cascade_probe.PAYLOAD_BYTES
+        result = measured("awg") | {"requested_bytes": total, "bytes": total, "mbps": 600.0}
+        if outcome == "partial":
+            result.update(status="failed", ok=False, bytes=120_000, mbps=0.064, speed_estimated=True)
+        return result
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    connectivity = await gate.probe()
+    assert connectivity["purpose"] == "connectivity"
+    assert connectivity["requested_bytes"] == connectivity["bytes"] == 32 * 1024
+    assert connectivity["probe_receipt"] and connectivity["mbps"] is None
+    key = f"cascade_awg_probe:{gate.base['entry_id']}:{gate.base['exit_id']}"
+    async with session_factory() as session:
+        previous = (await session.get(AppSetting, key)).value
+
+    if outcome == "cancelled":
+        async def disconnected(self): return True
+        monkeypatch.setattr(api.Request, "is_disconnected", disconnected)
+    response = await client.post("/api/cascades/probe-transport", headers=auth_headers,
+                                 json=gate.base | {"purpose": "speed", "run_id": run_id,
+                                                   "probe_receipt": connectivity["probe_receipt"]})
+    if outcome in {"ok", "partial"}:
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["purpose"] == "speed"
+        assert result["probe_receipt"] is result["probe_receipt_expires_at"] is None
+        assert result["speed_estimated"] is (outcome == "partial")
+    else:
+        assert response.status_code == (499 if outcome == "cancelled" else 502), response.text
+        assert cancelled.is_set() == (outcome == "cancelled")
+    progress = (await client.get(f"/api/cascades/probe-transport/{run_id}/progress", headers=auth_headers)).json()
+    assert progress["purpose"] == "speed"
+    assert progress["status"] == {"ok": "done", "partial": "done", "error": "error", "cancelled": "cancelled"}[outcome]
+    if outcome == "partial":
+        events = (await client.get("/api/debug-logs", headers=auth_headers)).json()["events"]
+        event, = [e for e in events if e["operation"] == "probe" and e["code"] == "partial_transfer"]
+        assert event["purpose"] == "speed" and event["level"] == "info"
+    async with session_factory() as session:
+        assert (await session.get(AppSetting, key)).value == previous
+    cached = api._last_probe[(gate.base["entry_id"], gate.base["exit_id"])]["awg"]
+    assert cached["purpose"] == "connectivity" and cached["run_id"] == connectivity["run_id"]
+
+    created = await gate.create(probe_receipt=connectivity["probe_receipt"])
+    assert created.status_code == 202, created.text
+    saved = created.json()["probe"]["awg"]
+    assert saved["purpose"] == "connectivity" and saved["run_id"] == connectivity["run_id"]
+
+
+async def test_successful_awg_speed_does_not_clear_connectivity_failure(awg_create_gate, monkeypatch):
+    gate = awg_create_gate
+
+    async def run(*args, purpose, **kwargs):
+        result = measured("awg")
+        if purpose == "connectivity":
+            return result | {"status": "failed", "ok": False, "bytes": 0}
+        return result | {"requested_bytes": cascade_probe.PAYLOAD_BYTES, "bytes": cascade_probe.PAYLOAD_BYTES}
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    assert not (await gate.probe())["ok"]
+    speed = await gate.probe(purpose="speed")
+    assert speed["ok"] and speed["probe_receipt"] is None
+    denied = await gate.create()
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "cascade_awg_probe_failed"
 
 
 @pytest.mark.parametrize("next_transport", ["vless", "gre"])
@@ -1476,6 +1635,33 @@ async def test_transfer_exception_does_not_report_successful_sides_after_cleanup
     assert all(process.started.is_set() for process in processes)
     assert all(side["status"] == "error" and side["stage"] == "failed"
                for side in snapshot["sides"].values())
+
+
+@pytest.mark.parametrize("cleanup_ok", [True, False])
+async def test_awg_speed_timeout_can_finish_with_exit_rate_after_confirmed_cleanup(monkeypatch, cleanup_ok):
+    processes = iter([
+        Process([{"event": "ready", "receiver_port": 43123},
+                 {"event": "result", "bytes": 120_000, "receiver_secs": 15.0,
+                  "stage": "receive", "outcome": "transfer_window_elapsed"},
+                 {"event": "cleanup", "ok": cleanup_ok}]),
+        Process([{"event": "ready"},
+                 {"event": "result", "sent": 1_000_000, "secs": 19.0, "stage": "send", "outcome": "unknown"},
+                 {"event": "cleanup", "ok": True}]),
+    ])
+
+    async def start(*args): return next(processes)
+    async def port(*args): return 43123
+
+    stages = []
+    monkeypatch.setattr(cascade_probe, "_start", start)
+    monkeypatch.setattr(cascade_probe, "_port", port)
+    result = await cascade_probe.run(None, None, "203.0.113.10", "203.0.113.20", "awg", purpose="speed",
+                                     on_progress=lambda *event: stages.append(event))
+    assert result["ok"] is False and result["bytes"] == 120_000
+    assert result["speed_estimated"] is cleanup_ok
+    assert result["mbps"] == (0.064 if cleanup_ok else None)
+    exit_result = ("exit", "completed", "done") if cleanup_ok else ("exit", "failed", "error")
+    assert stages[-2:] == [exit_result, ("entry", "completed", "done")]
 
 
 @pytest.mark.parametrize("missing_side,missing_outcome,acknowledged", [

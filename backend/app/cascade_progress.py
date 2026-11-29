@@ -43,7 +43,8 @@ def _expire() -> None:
             del _runs[key]
 
 
-def start(run_id: str, user_id: int, entry_id: int, exit_id: int, transport: str) -> None:
+def start(run_id: str, user_id: int, entry_id: int, exit_id: int, transport: str,
+          purpose: str = "connectivity") -> None:
     _expire()
     if run_id in _runs:
         raise HTTPException(409, "Идентификатор проверки уже использован")
@@ -52,7 +53,7 @@ def start(run_id: str, user_id: int, entry_id: int, exit_id: int, transport: str
     timestamp = now()
     _runs[run_id] = {"user_id": user_id, "finished": None, "snapshot": {
         "run_id": run_id, "entry_server_id": entry_id, "exit_server_id": exit_id,
-        "transport": transport, "status": "running", "started_at": timestamp,
+        "transport": transport, "purpose": purpose, "status": "running", "started_at": timestamp,
         "updated_at": timestamp, "sides": pending(),
     }}
 

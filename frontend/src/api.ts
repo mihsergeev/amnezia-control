@@ -1315,10 +1315,13 @@ export type CascadeProbe = {
   exit_nat: boolean
 }
 
+export type CascadeProbePurpose = 'connectivity' | 'speed'
+
 export type CascadeTransportProbe = {
   address_family?: 'ipv4' | 'ipv6'
   transport: CascadeTransport
   measurement: CascadeTransport
+  purpose?: CascadeProbePurpose
   run_id: string
   requested_bytes: number
   status: 'ok' | 'failed' | 'unavailable'
@@ -1331,6 +1334,7 @@ export type CascadeTransportProbe = {
   receiver_reported?: boolean | null
   diagnostics?: Partial<Record<'entry' | 'exit', { stage: string; outcome: string }>> | null
   mbps: number | null
+  speed_estimated?: boolean
   error: string
   checked_at: string
   entry_ip: string
@@ -1361,6 +1365,7 @@ export type CascadeProbeProgress = {
   entry_server_id: number
   exit_server_id: number
   transport: CascadeTransport
+  purpose?: CascadeProbePurpose
   status: 'running' | 'done' | 'error' | 'cancelled'
   started_at: string
   updated_at: string
@@ -1491,11 +1496,13 @@ export function probeCascadeTransport(
   prepareMissingImage = false,
   runId?: string,
   addresses: CascadeAddressOptions = {},
+  purpose: CascadeProbePurpose = 'connectivity',
 ): Promise<CascadeTransportProbe> {
   return api('/api/cascades/probe-transport', {
     method: 'POST', signal,
     body: JSON.stringify({
-      entry_id: entryId, exit_id: exitId, transport, ...addresses, ...(transport === 'awg' ? ports : {}),
+      entry_id: entryId, exit_id: exitId, transport, ...addresses,
+      ...(transport === 'awg' ? { ...ports, purpose } : {}),
       ...(runId ? { run_id: runId } : {}),
       ...(prepareMissingImage && transport !== 'gre' ? { prepare_missing_image: true } : {}),
     }),

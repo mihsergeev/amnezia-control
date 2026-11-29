@@ -17,7 +17,7 @@ MAX_RESULTS = 24
 FAILURE_TOMBSTONE_TTL = timedelta(hours=24)
 MAX_FAILURE_TOMBSTONES = 96
 MEASUREMENT_FIELDS = frozenset({
-    "address_family", "transport", "measurement", "run_id", "requested_bytes", "status", "ok", "bytes",
+    "address_family", "transport", "measurement", "purpose", "run_id", "requested_bytes", "status", "ok", "bytes",
     "secs", "mbps", "checked_at", "entry_ip", "exit_ip", "entry_port", "exit_port", "entry_nat", "exit_nat",
 })
 

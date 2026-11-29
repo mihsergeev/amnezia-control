@@ -28,21 +28,31 @@ try {
       if (path.endsWith('/probe-transport')) {
         const body = request.postDataJSON()
         probes.push(body)
-        const status = await (probeReplies.shift() ?? 'ok')
+        const reply = await (probeReplies.shift() ?? 'ok')
+        const legacy = reply === 'legacy'
+        const purpose = legacy ? undefined : body.purpose
+        const requestedBytes = !legacy && body.transport === 'awg' && purpose === 'connectivity' ? 32768 : 20971520
+        const status = legacy ? 'ok' : reply
+        const channel = {
+          entry_ip: body.entry_endpoint || '192.0.2.10', exit_ip: body.exit_endpoint || '192.0.2.20',
+          entry_port: body.entry_port ?? 51830, exit_port: body.exit_port ?? 51831,
+        }
         if (typeof status === 'object') {
           if (status.response) return route.fulfill(status.response)
           if (status.progress) progressReplies.set(body.run_id, { ...status.progress, run_id: body.run_id, transport: body.transport,
-            entry_server_id: body.entry_id, exit_server_id: body.exit_id })
+            purpose, entry_server_id: body.entry_id, exit_server_id: body.exit_id })
           return route.fulfill({ json: { transport: body.transport, measurement: body.transport, run_id: body.run_id,
-            requested_bytes: 20971520, ...status.json } })
+            purpose, requested_bytes: requestedBytes, ...channel, ...status.json } })
         }
         const checkedAt = Date.now()
         const ok = status === 'ok' || status === 'expired'
         return route.fulfill({ json: {
-          transport: body.transport, measurement: body.transport, run_id: body.run_id,
-          ok, status: ok ? 'ok' : status, bytes: ok ? 20971520 : 0, requested_bytes: 20971520, secs: 1,
-          mbps: 168, error: '', entry_port: 51830, exit_port: 51831, checked_at: new Date(checkedAt).toISOString(),
-          probe_receipt: body.transport === 'awg' && ok ? `receipt-${probes.length}` : null,
+          transport: body.transport, measurement: body.transport, run_id: body.run_id, purpose,
+          ok, status: ok ? 'ok' : status, bytes: ok ? requestedBytes : 0, requested_bytes: requestedBytes, secs: 1.1,
+          receiver_secs: ok ? 1 : null, receiver_reported: ok,
+          mbps: purpose === 'connectivity' ? null : 167.77216, error: '',
+          ...channel, checked_at: new Date(checkedAt).toISOString(),
+          probe_receipt: body.transport === 'awg' && purpose !== 'speed' && ok ? `receipt-${probes.length}` : null,
           probe_receipt_expires_at: new Date(checkedAt + (status === 'expired' ? -1 : 900000)).toISOString(),
         } })
       }
@@ -62,7 +72,11 @@ try {
     const nat = page.getByText(lang === 'ru' ? 'Вход за NAT' : 'Entry behind NAT', { exact: true })
     const source = page.getByRole('textbox', { name: lang === 'ru' ? 'Публичный IPv4 источника входа' : 'Public IPv4 source of the entry' })
     const buildButton = page.getByRole('button', { name: lang === 'ru' ? 'Собрать каскад' : 'Build the cascade' })
-    const testButton = page.getByRole('button', { name: lang === 'ru' ? 'Проверить выбранный транспорт' : 'Test selected transport' })
+    const testButton = page.getByRole('button', { name: lang === 'ru'
+      ? /^(Проверить связь AWG|Проверить выбранный транспорт)$/ : /^(Test AWG connectivity|Test selected transport)$/ })
+    const speedButton = page.getByRole('button', { name: lang === 'ru' ? 'Измерить скорость' : 'Measure speed' })
+    const probeSummary = page.locator('[data-probe-purpose="connectivity"] .cas-transport-probe')
+    const speedSummary = page.locator('[data-probe-purpose="speed"] .cas-transport-probe')
     const familyStatus = status => page.locator(`[data-family-status="${status}"]`)
     const choose = transport => page.getByRole('radio', { name: new RegExp(`^${transport}`) }).check()
     const checked = () => familyStatus('available').waitFor({ state: 'attached' })
@@ -79,11 +93,12 @@ try {
     }
     const probe = async (state = 'done') => {
       await testButton.click()
-      await page.locator(`[data-probe-state="${state}"]`).waitFor()
+      await probeSummary.and(page.locator(`[data-probe-state="${state}"]`)).waitFor()
     }
     assert.equal(await family.inputValue(), 'ipv4')
     await checked()
     assert.deepEqual(checks[0], { entry_id: 1, exit_id: 2, address_family: 'ipv4' })
+    assert.equal(await speedButton.count(), 0)
     await assertNoBuild()
     await nat.click()
     assert.equal(await country.count(), 0)
@@ -101,6 +116,72 @@ try {
     assert.equal(auto.probe_receipt, 'receipt-1')
     assert.equal(auto.entry_port, null, 'server must receive requested auto ports with the receipt')
     assert.equal(auto.exit_port, null)
+    assert.equal(probes.at(-1).purpose, 'connectivity')
+    assert.match(await probeSummary.textContent(), /32\.0 KiB/)
+    assert.doesNotMatch(await probeSummary.textContent(), /Мбит\/с|Mbps/)
+    await speedButton.click()
+    await speedSummary.and(page.locator('[data-probe-state="done"]')).waitFor()
+    assert.equal(probes.at(-1).purpose, 'speed')
+    assert.equal(probes.at(-1).entry_port, 51830)
+    assert.equal(probes.at(-1).exit_port, 51831)
+    assert.match(await speedSummary.textContent(), /≈ 168 (Мбит\/с|Mbps)/)
+    assert.equal((await build()).probe_receipt, auto.probe_receipt)
+
+    const pendingSpeed = Promise.withResolvers()
+    probeReplies.push(pendingSpeed.promise)
+    await Promise.all([page.waitForRequest('**/api/cascades/probe-transport'), speedButton.click()])
+    await speedSummary.and(page.locator('[data-probe-state="running"]')).waitFor()
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /Связь AWG подтверждена/ : /AWG connectivity verified/)
+    await page.locator('.cas-sides[data-probe-progress="speed"]').waitFor()
+    await choose('VLESS')
+    assert.equal(await speedSummary.count(), 0)
+    await choose('AWG')
+    pendingSpeed.resolve('failed')
+    assert.match(await speedSummary.textContent(), /≈ 168 (Мбит\/с|Mbps)/)
+    assert.equal((await build()).probe_receipt, auto.probe_receipt, 'a late cancelled speed response must not supersede connectivity')
+
+    const estimateSide = { status: 'done', stage: 'completed', started_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:08Z' }
+    probeReplies.push({
+      progress: { status: 'done', started_at: estimateSide.started_at, updated_at: estimateSide.updated_at,
+        sides: { entry: estimateSide, exit: estimateSide } },
+      json: {
+        status: 'failed', ok: false, bytes: 4194304, sent_bytes: 6291456, receiver_secs: 8, receiver_reported: true,
+        mbps: 4.194304, speed_estimated: true, probe_receipt: 'unexpected-speed-receipt',
+        diagnostics: { entry: { stage: 'acknowledgement', outcome: 'timeout' },
+          exit: { stage: 'receive', outcome: 'transfer_window_elapsed' } },
+      },
+    })
+    await speedButton.click()
+    await speedSummary.and(page.locator('[data-probe-state="done"]')).waitFor()
+    assert.match(await speedSummary.textContent(), lang === 'ru' ? /≈ 4,19 Мбит\/с.*Время замера истекло/ : /≈ 4\.19 Mbps.*The test time expired/)
+    assert.match(await speedSummary.textContent(), /4\.0 MiB.*20\.0 MiB.*6\.0 MiB/)
+    assert.doesNotMatch(await speedSummary.textContent(), /Проверка транспорта не прошла|Transport test failed/)
+    assert.equal(await page.locator('.cas-sides .cas-probe-bad').count(), 0)
+    const [speedDownload] = await Promise.all([page.waitForEvent('download'),
+      page.getByRole('button', { name: lang === 'ru' ? 'Скачать диагностику замера скорости' : 'Download speed test diagnostics' }).click()])
+    assert.equal(speedDownload.suggestedFilename(), 'cascade-awg-speed-diagnostics.json')
+    const speedContents = await readFile(await speedDownload.path(), 'utf8')
+    assert.doesNotMatch(speedContents, /probe_receipt|run_id|unexpected-speed-receipt/)
+    const speedDiagnostic = JSON.parse(speedContents)
+    assert.equal(speedDiagnostic.purpose, 'speed')
+    assert.equal(speedDiagnostic.speed_estimated, true)
+    assert.equal(speedDiagnostic.measurement_status, 'estimated')
+    assert.equal(speedDiagnostic.throughput_mbps, 4.194304)
+    assert.equal((await build()).probe_receipt, auto.probe_receipt)
+
+    probeReplies.push({ json: { status: 'unavailable', ok: null, reason: 'local_image_missing', bytes: 0 } })
+    await speedButton.click()
+    await speedSummary.and(page.locator('[data-probe-state="unavailable"]')).waitFor()
+    assert.match(await speedSummary.textContent(), lang === 'ru' ? /Не удалось измерить скорость/ : /Could not measure speed/)
+    assert.equal((await build()).probe_receipt, auto.probe_receipt)
+
+    probeReplies.push({ json: { status: 'ok', ok: true, exit_ip: '192.0.2.21', bytes: 20971520,
+      receiver_reported: true, receiver_secs: 2, mbps: 83.88608 } })
+    await speedButton.click()
+    await speedSummary.and(page.locator('[data-probe-state="error"]')).waitFor()
+    assert.match(await speedSummary.textContent(), lang === 'ru' ? /адреса или порты во время замера отличались/i : /different addresses or ports/)
+    assert.doesNotMatch(await speedSummary.textContent(), /Мбит\/с|Mbps/)
+    assert.equal((await build()).probe_receipt, auto.probe_receipt)
     assert.equal(await country.isVisible(), true, 'manual IPv4 needs an editable country even for a known entry country')
     assert.equal(await country.inputValue(), '')
     await country.fill('ru')
@@ -109,6 +190,7 @@ try {
     assert.equal(overridden.entry_country, 'RU')
     assert.equal(overridden.probe_receipt, auto.probe_receipt, 'country does not change the channel')
     await family.selectOption('ipv6')
+    assert.equal(await speedSummary.count(), 0)
     assert.equal(await country.inputValue(), 'RU')
     await assertNoBuild()
     await page.getByRole('textbox', { name: lang === 'ru' ? 'IPv6 входа' : 'Entry IPv6' }).fill('2001:db8::10')
@@ -118,7 +200,7 @@ try {
     assert.equal(probes.at(-1).entry_endpoint, '2001:db8::10')
     assert.equal(probes.at(-1).exit_endpoint, '2001:db8::20')
     await page.getByRole('textbox', { name: lang === 'ru' ? 'IPv6 выхода' : 'Exit IPv6' }).fill('2001:db8::21')
-    assert.equal(await page.getByText(lang === 'ru' ? 'Данные прошли' : 'Data received', { exact: true }).count(), 0)
+    assert.equal(await page.getByText(lang === 'ru' ? 'Связь AWG подтверждена' : 'AWG connectivity verified', { exact: true }).count(), 0)
     await checked()
     await assertNoBuild()
     const pendingProbe = Promise.withResolvers()
@@ -150,6 +232,7 @@ try {
     const portSummary = page.getByText(lang === 'ru' ? 'UDP-порты межсерверного канала' : 'Inter-server UDP ports', { exact: true })
     await portSummary.click()
     await page.getByRole('textbox', { name: lang === 'ru' ? 'UDP-порт входа' : 'Entry UDP port' }).fill('42123')
+    assert.equal(await speedSummary.count(), 0)
     await assertNoBuild()
     await probe()
     createReplies.push({ status: 503, json: { detail: 'Fixture lost create response' } })
@@ -290,14 +373,13 @@ try {
     probeReplies.push({
       progress: { status: 'error', started_at: progressError.started_at, updated_at: progressError.updated_at,
         sides: { entry: progressError, exit: progressError } },
-      json: { ...privateFields, status: 'failed', ok: false, bytes: 17930650, sent_bytes: 18035507,
+      json: { ...privateFields, status: 'failed', ok: false, bytes: 17930, sent_bytes: 18035,
         secs: 21.54321, receiver_secs: 21.125, receiver_reported: true, error: 'private-fixture-host /private/path',
         diagnostics: { entry: { stage: 'acknowledgement', outcome: 'timeout', log: 'private-fixture-log' },
           exit: { stage: 'receive', outcome: 'transfer_window_elapsed' } } },
     })
     await probe()
-    const probeSummary = page.locator('.cas-transport-probe')
-    assert.match(await probeSummary.textContent(), lang === 'ru' ? /получено 17\.1 MiB из 20\.0 MiB/ : /received 17\.1 MiB of 20\.0 MiB/)
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /получено 17\.5 KiB из 32\.0 KiB/ : /received 17\.5 KiB of 32\.0 KiB/)
     assert.match(await probeSummary.textContent(), lang === 'ru' ? /ожиданием ответа: 21,543 с/ : /acknowledgement: 21\.543 s/)
     assert.match(await page.locator('.cas-sides').textContent(), lang === 'ru' ? /Истекло окно передачи/ : /Transfer window elapsed/)
     assert.doesNotMatch(await page.locator('.cas-sides').textContent(), lang === 'ru' ? /Этап не завершен/ : /Stage did not complete/)
@@ -305,8 +387,9 @@ try {
     await assertNoBuild()
     const partial = await downloadProbe('awg')
     assert.equal(partial.status, 'failed')
-    assert.equal(partial.received_bytes, 17930650)
-    assert.equal(partial.requested_bytes, 20971520)
+    assert.equal(partial.purpose, 'connectivity')
+    assert.equal(partial.received_bytes, 17930)
+    assert.equal(partial.requested_bytes, 32768)
     assert.equal(partial.transfer_round_trip_seconds, 21.54321)
     assert.equal(partial.receiver_seconds, 21.125)
     assert.deepEqual(partial.sides.exit, { stage: 'receive', outcome: 'transfer_window_elapsed' })
@@ -341,7 +424,7 @@ try {
     await assertNoBuild()
 
     await prepare.click()
-    await page.locator('[data-probe-state="done"]').waitFor()
+    await probeSummary.and(page.locator('[data-probe-state="done"]')).waitFor()
     await page.waitForFunction(() => !document.querySelector('.cas-actions-r button').disabled)
     assert.equal(probes.at(-1).prepare_missing_image, true)
     assert.equal(await prepare.count(), 0)
@@ -360,10 +443,29 @@ try {
     await probe('error')
     await waitForMismatch()
     assert.equal((await downloadProbe('vless')).request_failure.code, 'cascade_no_common_address_family')
+    await retryAddresses.click()
+    await checked()
+    await choose('AWG')
+    probeReplies.push('legacy')
+    await probe()
+    assert.equal(await speedButton.count(), 0, 'older APIs must never be asked to measure speed with a connectivity request')
+    assert.doesNotMatch(await probeSummary.textContent(), /Мбит\/с|Mbps/)
+    assert.equal((await build()).probe_receipt, `receipt-${probes.length}`)
+
+    await page.clock.install()
+    await probe()
+    const speedDuringExpiry = Promise.withResolvers()
+    probeReplies.push(speedDuringExpiry.promise)
+    await Promise.all([page.waitForRequest('**/api/cascades/probe-transport'), speedButton.click()])
+    await page.clock.fastForward(900001)
+    speedDuringExpiry.resolve('ok')
+    await speedSummary.and(page.locator('[data-probe-state="done"]')).waitFor()
+    await assertNoBuild()
+    assert.equal(await speedButton.isDisabled(), true)
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log('Cascade wizard: address families, AWG proof, per-attempt diagnostic downloads and image preparation passed in RU/EN on desktop/mobile')
+  console.log('Cascade wizard: address families, AWG connectivity and speed, diagnostic downloads and image preparation passed in RU/EN on desktop/mobile')
 } finally {
   await browser.close()
   await server.close()

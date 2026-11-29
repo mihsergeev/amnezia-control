@@ -20,12 +20,49 @@ test('partial transfer report serializes only typed observations from its attemp
     diagnostics: { entry, exit }, receiver_reported: true, sent_bytes: 18712300,
     failed_side: 'exit', error: 'private-host.example: failed at /private/path',
   }), undefined)), {
-    version: 1, check: 'cascade_transport', transport: 'awg', address_family: 'ipv6', status: 'failed',
+    version: 1, check: 'cascade_transport', transport: 'awg', purpose: 'connectivity', address_family: 'ipv6', status: 'failed',
     request_seconds: 47.251, requested_bytes: 20971520, received_bytes: 17930650, receiver_reported: true,
     sent_bytes: 18712300, transfer_round_trip_seconds: 21.543, receiver_seconds: 21.125, probe_error: 'partial_transfer',
     failed_side: 'exit', sides: { entry: { stage: 'acknowledgement', outcome: 'timeout' },
       exit: { stage: 'receive', outcome: 'transfer_window_elapsed' } },
   })
+})
+
+test('AWG connectivity never displays throughput, including older responses', () => {
+  for (const purpose of [undefined, 'connectivity'] as const) {
+    const report = transportProbeReport('awg', 'ipv4', 1, result({
+      purpose, status: 'ok', ok: true, bytes: 32768, requested_bytes: 32768, mbps: 1000,
+    }), undefined)
+    assert.equal(report.status, 'ok')
+    assert.equal(report.purpose, 'connectivity')
+    assert.equal(report.throughput_mbps, undefined)
+  }
+})
+
+test('a partial speed estimate requires a confirmed timed measurement from the exit', () => {
+  const attempt = (overrides: Partial<CascadeTransportProbe> = {}) =>
+    transportProbeReport('awg', 'ipv6', 25, result({
+      purpose: 'speed', speed_estimated: true, receiver_reported: true, ...overrides,
+    }), undefined, 'speed')
+  const partial = attempt()
+  assert.equal(partial.status, 'failed')
+  assert.equal(partial.purpose, 'speed')
+  assert.equal(partial.speed_estimated, true)
+  assert.equal(partial.measurement_status, 'estimated')
+  assert.equal(partial.throughput_mbps, 6.7)
+  const incomplete: Partial<CascadeTransportProbe>[] = [
+    { receiver_reported: false }, { receiver_secs: null }, { purpose: undefined },
+    { speed_estimated: false }, { cleanup_failed: ['exit'] },
+  ]
+  for (const overrides of incomplete) {
+    const unavailable = attempt(overrides)
+    assert.equal(unavailable.throughput_mbps, undefined)
+    assert.equal(unavailable.measurement_status, 'unavailable')
+  }
+  const full = attempt({ status: 'ok', ok: true, bytes: 20971520, speed_estimated: false })
+  assert.equal(full.throughput_mbps, 6.7)
+  assert.equal(full.measurement_status, 'complete')
+  assert.equal(full.speed_estimated, undefined)
 })
 
 test('unknown receiver result is distinct from a confirmed zero or a legacy partial result', () => {

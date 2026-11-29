@@ -113,6 +113,8 @@ GRE uses an IPv6 outer tunnel with an IPv4 inner network.
 
 The entry and exit need a common IP family for the interserver link. The wizard checks this when the connection step opens. To build an AWG cascade, first run a successful transport check with the endpoints and UDP ports you intend to use. If a check fails, download its diagnostic report from the result. It lists what each server observed. For an installed cascade, open **Check cascade** to download a report of the server-side route checks.
 
+The AmneziaWG connectivity check sends 32 KiB through a temporary tunnel. The entry verifies the exit's acknowledgement and checksum. The wizard uses this result to decide whether the cascade can be created. A separate, optional speed test sends up to 20 MiB. If it reaches the time limit, the wizard estimates the transfer rate from the bytes confirmed by the exit.
+
 Leave both IPv6 fields empty to discover a single stable global IPv6 address on
 each server, or enter the addresses explicitly when a server has several prefixes.
 Both addresses must be reachable from the opposite node and match the outgoing

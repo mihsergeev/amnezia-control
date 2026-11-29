@@ -398,6 +398,7 @@ async def _measure_transport(body, request, session, entry, exit_, report) -> di
         report("exit", "queued", "pending")
         task = asyncio.create_task(cascade_probe.run(
             xc, ec, entry_ip, exit_ip, body.transport, body.entry_port, body.exit_port,
+            purpose=body.purpose,
             prepare_missing_image=body.prepare_missing_image,
             reserved_exit_ports=_reserved_ports(await _siblings(session, exit_.id), body.transport),
             on_progress=report if body.run_id else None,
@@ -416,6 +417,7 @@ async def _measure_transport(body, request, session, entry, exit_, report) -> di
                 except asyncio.CancelledError:
                     pass
         res.update(checked_at=datetime.now(timezone.utc).isoformat(), address_family=body.address_family,
+                   purpose=body.purpose,
                    entry_ip=entry_ip, exit_ip=exit_ip, **nat)
         if body.run_id:
             res["run_id"] = str(body.run_id)
@@ -432,9 +434,10 @@ async def probe_transport(
         entry, exit_ = await _pair(body, session)
     first, second = sorted((entry.id, exit_.id))
     run_id = str(body.run_id) if body.run_id else None
+    checks_awg_connectivity = body.transport == "awg" and body.purpose == "connectivity"
     receipt, expires_at = None, None
     if run_id:
-        cascade_progress.start(run_id, user.id, entry.id, exit_.id, body.transport)
+        cascade_progress.start(run_id, user.id, entry.id, exit_.id, body.transport, body.purpose)
 
     def report(side, stage, status="running"):
         if run_id:
@@ -451,11 +454,11 @@ async def probe_transport(
             except Exception as exc:
                 # A canceled or competing request has no verdict. An attempted
                 # check that hit an SSH or inventory error supersedes the old receipt.
-                if body.transport == "awg" and not (isinstance(exc, HTTPException) and exc.status_code == 499):
+                if checks_awg_connectivity and not (isinstance(exc, HTTPException) and exc.status_code == 499):
                     await cascade_awg_probe_state.save(session, body, entry, exit_, user.id,
                                                       {"status": "unavailable", "ok": None})
                 raise
-            if body.transport == "awg":
+            if checks_awg_connectivity:
                 record = asyncio.create_task(cascade_awg_probe_state.save(session, body, entry, exit_, user.id, res))
                 try:
                     receipt, expires_at = await asyncio.shield(record)
@@ -471,8 +474,9 @@ async def probe_transport(
         if run_id:
             cascade_progress.finish(run_id, "cancelled")
         raise
+    estimated = res.get("speed_estimated") is True
     if run_id:
-        cascade_progress.finish(run_id, "done" if res.get("ok") is True else "error")
+        cascade_progress.finish(run_id, "done" if res.get("ok") is True or estimated else "error")
     country, org = exit_.country or "", ""
     try:
         found_country, org = await geo.ip_info(res["exit_ip"])
@@ -482,10 +486,11 @@ async def probe_transport(
     res |= {"exit_country": country, "exit_org": org}
     # Explicit transport/run markers distinguish these measurements from the
     # legacy plain-TCP prerequisite. No keys/configuration enter this cache.
-    cached = _last_probe.setdefault((entry.id, exit_.id), {})
-    previous = cached.get(body.transport, {})
-    if not isinstance(previous, dict) or str(previous.get("checked_at", "")) <= res["checked_at"]:
-        cached[body.transport] = res.copy()
+    if body.purpose == "connectivity":
+        cached = _last_probe.setdefault((entry.id, exit_.id), {})
+        previous = cached.get(body.transport, {})
+        if not isinstance(previous, dict) or str(previous.get("checked_at", "")) <= res["checked_at"]:
+            cached[body.transport] = res.copy()
     if res.get("ok") is not True:
         stage, code = "verify", None
         if res.get("cleanup_failed"):
@@ -495,7 +500,8 @@ async def probe_transport(
         elif 0 < (res.get("bytes") or 0) < (res.get("requested_bytes") or 0):
             code = "partial_transfer"
         await debug_context.arecord(
-            operation="probe", protocol=body.transport, stage=stage, code=code,
+            operation="probe", protocol=body.transport, purpose=body.purpose,
+            level="info" if estimated else "error", stage=stage, code=code,
             server_id=exit_.id if res.get("failed_side") == "exit" else entry.id,
             text=res.get("error"),
         )

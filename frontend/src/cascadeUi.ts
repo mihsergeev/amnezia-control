@@ -1,4 +1,4 @@
-import type { Cascade, CascadeEncryption, CascadeImageTransport, CascadeProbeProgress, CascadeRoute, CascadeSideProgress, CascadeTransport, CascadeTransportProbe, Server } from './api'
+import type { Cascade, CascadeEncryption, CascadeImageTransport, CascadeProbeProgress, CascadeProbePurpose, CascadeRoute, CascadeSideProgress, CascadeTransport, CascadeTransportProbe, Server } from './api'
 import type { TransportProbeReport } from './cascadeWizardDiagnostics'
 
 export const DEFAULT_CASCADE_TRANSPORT: CascadeTransport = 'awg'
@@ -92,8 +92,10 @@ export function idleProbeRows(): TransportProbeRows {
   return Object.fromEntries(PROBE_TRANSPORTS.map(k => [k, { state: 'idle', result: null, error: '' }])) as TransportProbeRows
 }
 
-export function matchingProbeProgress(progress: CascadeProbeProgress, runId: string, transport: CascadeTransport, entryId: number, exitId: number): boolean {
-  return progress.run_id === runId && progress.transport === transport && progress.entry_server_id === entryId && progress.exit_server_id === exitId
+export function matchingProbeProgress(progress: CascadeProbeProgress, runId: string, transport: CascadeTransport,
+  entryId: number, exitId: number, purpose: CascadeProbePurpose = 'connectivity'): boolean {
+  return progress.run_id === runId && progress.transport === transport && (progress.purpose ?? 'connectivity') === purpose
+    && progress.entry_server_id === entryId && progress.exit_server_id === exitId
 }
 
 export function newerProbeProgress(current: CascadeProbeProgress | null, next: CascadeProbeProgress): CascadeProbeProgress {
@@ -127,6 +129,7 @@ export async function runTransportProbes(
   prepareTransport?: CascadeImageTransport,
   selectedTransport?: CascadeTransport,
   expectedRunId?: string,
+  purpose: CascadeProbePurpose = 'connectivity',
 ): Promise<void> {
   for (const transport of prepareTransport ? [prepareTransport] : selectedTransport ? [selectedTransport] : PROBE_TRANSPORTS) {
     if (signal.aborted) return
@@ -135,6 +138,7 @@ export async function runTransportProbes(
       const result = await request(transport, signal)
       if (signal.aborted) return
       if (result?.transport !== transport || result.measurement !== transport
+        || (result.purpose ?? 'connectivity') !== purpose
         || expectedRunId !== undefined && result.run_id !== expectedRunId
         || !['ok', 'failed', 'unavailable'].includes(result.status)) {
         update(transport, { state: 'error', result: null, error: errorText(null) })
@@ -151,6 +155,7 @@ export async function runTransportProbes(
 export function cascadeMeasurement(cascade: Pick<Cascade, 'transport' | 'probe'>): { label: string; mbps: number } | null {
   const measured = cascade.probe[cascade.transport]
   if (measured && 'measurement' in measured) {
+    if (cascade.transport === 'awg' && measured.purpose === 'connectivity') return null
     return measured.measurement === cascade.transport && measured.ok === true && measured.mbps != null
       ? { label: cascadeTransportLabel(cascade.transport), mbps: measured.mbps } : null
   }
