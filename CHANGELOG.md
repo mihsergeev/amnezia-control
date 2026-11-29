@@ -4,6 +4,11 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.98] - 2026-11-29
+
+- Create a one-time diagnostic link and run a browser check from the VPN client's device within 60 seconds.
+- Compare the browser request with available handshake data, transfer counters and the expected exit address. Download a JSON report from the operator's authenticated panel. The check uses connection metadata and a test request.
+
 ## [0.84.97] - 2026-11-29
 
 - Check the AmneziaWG cascade link with a 32 KiB transfer. The entry verifies the exit's acknowledgement and checksum before the wizard enables cascade creation.

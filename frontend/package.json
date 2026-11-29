@@ -17,6 +17,7 @@
     "test:cascade-wizard": "node tests/cascadeIpv6.browser.mjs",
     "test:ssh-access": "node tests/sshAccess.browser.mjs",
     "test:remembered-login": "node tests/rememberedLogin.browser.mjs",
+    "test:client-diagnostics": "node tests/clientDiagnostics.browser.mjs",
     "test:panel-updates": "node tests/panelUpdates.browser.mjs"
   },
   "dependencies": {

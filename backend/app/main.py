@@ -21,6 +21,7 @@ from app.api import (
     branding,
     bulk_clients,
     cascades,
+    client_diagnostics,
     clients,
     debug_logs,
     fullaccess,
@@ -39,6 +40,7 @@ from app.api import (
 )
 from app.autobackup import backup_loop
 from app import awg_boot, geo_vet
+from app.client_diagnostics import Checks
 from app.cascadewatch import cascade_watch_loop
 from app.bootstrap import ensure_admin, prune_api_key_scopes
 from app.collector import collector_loop
@@ -109,15 +111,18 @@ def create_app() -> FastAPI:
         cas_task = asyncio.create_task(background(cascade_watch_loop(session_factory, settings), "cascade", "verify"))
         geo_task = asyncio.create_task(background(geo_vet.geo_vet_loop(session_factory, settings), "cascade", "verify"))
         awg_boot_task = asyncio.create_task(background(awg_boot.watch_loop(session_factory, settings), "awg3", "verify"))
-        yield
-        task.cancel()
-        backup_task.cancel()
-        expiry_task.cancel()
-        hb_task.cancel()
-        cas_task.cancel()
-        geo_task.cancel()
-        awg_boot_task.cancel()
-        await engine.dispose()
+        try:
+            yield
+        finally:
+            task.cancel()
+            backup_task.cancel()
+            expiry_task.cancel()
+            hb_task.cancel()
+            cas_task.cancel()
+            geo_task.cancel()
+            awg_boot_task.cancel()
+            await app.state.client_diagnostics.close()
+            await engine.dispose()
 
     # Доки/схему отдаём в debug ИЛИ когда явно включены (api_docs) — интегратору
     # нужен читаемый контракт /api/v1. Сами ручки при этом всё равно закрыты
@@ -149,6 +154,7 @@ def create_app() -> FastAPI:
     )
     app.state.engine = engine
     app.state.session_factory = session_factory
+    app.state.client_diagnostics = Checks(session_factory)
     app.state.debug_logs = DebugLogStore(Path(settings.data_dir) / "debug-logs")
     app.state.release_check = ReleaseCheck(settings.version, enabled=settings.release_check_enabled)
     app.add_middleware(DiagnosticMiddleware, store=app.state.debug_logs)
@@ -163,6 +169,7 @@ def create_app() -> FastAPI:
     app.include_router(awg3.router, prefix="/api")
     app.include_router(awg_settings.router, prefix="/api")
     app.include_router(clients.router, prefix="/api")
+    app.include_router(client_diagnostics.router, prefix="/api")
     app.include_router(clients.metadata_router, prefix="/api")
     app.include_router(bulk_clients.router, prefix="/api")
     app.include_router(openvpn.router, prefix="/api")

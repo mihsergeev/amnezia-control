@@ -656,6 +656,63 @@ export type ClientCapabilities = Partial<Record<'native_config' | 'pause' | 'rei
 export type ClientProtocol = 'awg' | 'awg3' | 'awglegacy' | 'openvpn' | 'xray' | 'wireguard' | 'openvpn-native'
 export type DeployProtocol = 'awg' | 'awg3' | 'xray' | 'openvpn' | 'wireguard' | 'openvpn-native'
 
+export type DiagnosticStage = 'observed' | 'not_observed' | 'unknown' | 'unsupported'
+export type ClientDiagnostic = {
+  schema_version: 1
+  id: string
+  protocol: ClientProtocol
+  status: 'preparing' | 'waiting' | 'checking' | 'complete' | 'expired' | 'cancelled' | 'unavailable'
+  created_at: string
+  expires_at: string
+  window_started_at: string | null
+  browser_observed_at: string | null
+  final_sampled_at: string | null
+  finished_at: string | null
+  stages: {
+    browser: 'observed' | 'not_observed'
+    handshake: DiagnosticStage
+    traffic: DiagnosticStage
+    egress: 'matches' | 'different' | 'unknown'
+    rx_bytes: number | null
+    tx_bytes: number | null
+  }
+}
+
+const diagnosticPath = '/api/client-diagnostics'
+
+export function startClientDiagnostic(serverId: number, protocol: ClientProtocol, clientId: string) {
+  return api<ClientDiagnostic & { token: string }>(diagnosticPath, {
+    method: 'POST',
+    body: JSON.stringify({ server_id: serverId, protocol, client_id: clientId }),
+    cache: 'no-store',
+    signal: AbortSignal.timeout(10000),
+  })
+}
+
+export function getClientDiagnostic(id: string, signal: AbortSignal) {
+  return api<ClientDiagnostic>(`${diagnosticPath}/${encodeURIComponent(id)}`, { signal, cache: 'no-store' })
+}
+
+export function cancelClientDiagnostic(id: string) {
+  return api<void>(`${diagnosticPath}/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    cache: 'no-store',
+    keepalive: true,
+    signal: AbortSignal.timeout(8000),
+  })
+}
+
+export async function downloadClientDiagnostic(id: string): Promise<void> {
+  const response = await authorizedFetch(`${diagnosticPath}/${encodeURIComponent(id)}/report`, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(8000),
+  })
+  if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/json')) {
+    throw new ApiError(translate('Не удалось скачать отчёт проверки.'), response.status)
+  }
+  await downloadResponse(response, 'client-diagnostic.json')
+}
+
 export type ImportPreview = {
   name: string
   host: string

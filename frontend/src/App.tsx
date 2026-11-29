@@ -12,6 +12,7 @@ import {
   type Branding,
 } from './api'
 import { hasRememberedLogin, refreshSession, setToken, watchSessionEnd } from './authSession'
+import { clearClientDiagnosticRuns } from './clientDiagnosticRuns'
 import { LoginPage } from './LoginPage'
 import { AboutModal, PROJECT_URL } from './AboutModal'
 import { DebugLogsModal } from './DebugLogsModal'
@@ -216,7 +217,10 @@ function App() {
     setDebugLogsOpen(false)
   }, [])
 
-  useEffect(() => watchSessionEnd(closeSession), [closeSession])
+  useEffect(() => watchSessionEnd(() => {
+    clearClientDiagnosticRuns()
+    closeSession()
+  }), [closeSession])
 
   useEffect(() => {
     if (restoration !== 'pending') return

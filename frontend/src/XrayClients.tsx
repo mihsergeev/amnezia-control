@@ -24,6 +24,7 @@ import { useSelection } from './useSelection'
 import { Menu } from './Menu'
 import { NoteCell } from './NoteCell'
 import { ClientStatsModal } from './ClientStatsModal'
+import { ClientDiagnosticModal } from './ClientDiagnosticModal'
 import { RollbackMenu } from './RollbackMenu'
 import { XrayRealitySettings } from './XrayRealitySettings'
 import { copyText } from './clipboard'
@@ -116,6 +117,7 @@ export function XrayClients({
   const [statsFor, setStatsFor] = useState<{ id: string; name: string } | null>(
     null,
   )
+  const [diagnosticFor, setDiagnosticFor] = useState<XrayClient | null>(null)
   const [copied, setCopied] = useState(false)
 
   const variant = view ? view.variants[Math.min(variantIdx, view.variants.length - 1)] : null
@@ -696,6 +698,10 @@ export function XrayClients({
                                 ]
                               : [
                                   {
+                                    label: t('Диагностика подключения'),
+                                    onClick: () => setDiagnosticFor(c),
+                                  },
+                                  {
                                     label: t('Перевыпустить'),
                                     onClick: () => reissue(c.client_id, c.name),
                                   },
@@ -736,6 +742,14 @@ export function XrayClients({
         </>
       )}
 
+      {diagnosticFor && <ClientDiagnosticModal
+        serverId={serverId}
+        protocol="xray"
+        clientId={diagnosticFor.client_id}
+        name={diagnosticFor.name}
+        onClose={() => setDiagnosticFor(null)}
+        onUnauthorized={onUnauthorized}
+      />}
       {statsFor && (
         <ClientStatsModal
           serverId={serverId}

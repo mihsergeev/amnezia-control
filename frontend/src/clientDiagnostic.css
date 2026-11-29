@@ -1,0 +1,45 @@
+.client-diagnostic {
+  width: min(43rem, 100%);
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  gap: 0.8rem;
+}
+
+.client-diagnostic .clients-head { margin: 0; align-items: flex-start; }
+.client-diagnostic p { margin: 0; }
+.client-diagnostic-client { color: var(--text-muted); overflow-wrap: anywhere; }
+.client-diagnostic-status { display: flex; flex-wrap: wrap; gap: 0.25rem 0.65rem; align-items: baseline; }
+.client-diagnostic-status [role='status'] { font-weight: 650; }
+.client-diagnostic-share {
+  border: 1px solid var(--border-strong);
+  border-radius: 0.65rem;
+  padding: 0.75rem;
+  display: grid;
+  gap: 0.5rem;
+}
+.client-diagnostic-share label { font-weight: 600; }
+.client-diagnostic-link { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.client-diagnostic-link input { flex: 1 1 12rem; min-width: 0; }
+.client-diagnostic-stages { margin: 0; }
+.client-diagnostic-stages > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 0.9rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.client-diagnostic-stages dd { color: var(--text-muted); margin: 0; }
+.client-diagnostic-stages dd[data-stage='observed'],
+.client-diagnostic-stages dd[data-stage='matches'],
+.client-diagnostic-stages dd[data-stage='different'] { color: var(--text); font-weight: 600; }
+.client-diagnostic-stages time { font-variant-numeric: tabular-nums; }
+.client-diagnostic-delta { display: block; font-weight: 400; }
+.client-diagnostic-times { display: flex; flex-wrap: wrap; gap: 0.25rem 0.9rem; }
+.client-diagnostic-times:empty { display: none; }
+.client-diagnostic .modal-actions { margin: 0; flex-wrap: wrap; }
+
+@media (max-width: 450px) {
+  .client-diagnostic .modal-actions { justify-content: flex-start; }
+  .client-diagnostic-stages > div { flex-direction: column; }
+}

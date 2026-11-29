@@ -30,6 +30,7 @@ import { groupClients, clientGroupNames, clientGroupHeader } from './clientGroup
 import { ClientGroupHeader, ClientGroupingBar, ClientViewSwitch } from './ClientPeople'
 import { useAddClientDevice } from './useAddClientDevice'
 import { ClientStatsModal } from './ClientStatsModal'
+import { ClientDiagnosticModal } from './ClientDiagnosticModal'
 import { BulkRevokeBar, SelectAllCell, SelectCell } from './BulkActions'
 import { BulkClientsModal } from './BulkClientsModal'
 import { useSelection } from './useSelection'
@@ -115,6 +116,7 @@ export function ClientsModal({
   const [busyKey, setBusyKey] = useState<string | null>(null)
 
   const [statsFor, setStatsFor] = useState<AwgClient | null>(null)
+  const [diagnosticFor, setDiagnosticFor] = useState<AwgClient | null>(null)
   const [view, setView] = useState<ConfigView | null>(null)
   const resultHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -564,6 +566,7 @@ export function ClientsModal({
                   setAddOpen(false)
                   setMetadataFor(null)
                   setBusyKey(null)
+                  setDiagnosticFor(null)
                   setProto(p.key)
                   setFocus(null)
                   sel.clear()
@@ -1036,6 +1039,10 @@ export function ClientsModal({
                                       },
                                     ]
                                   : [
+                                      {
+                                        label: t('Диагностика подключения'),
+                                        onClick: () => setDiagnosticFor(c),
+                                      },
                                       ...(c.has_config
                                         ? [
                                             {
@@ -1088,6 +1095,14 @@ export function ClientsModal({
           </>
         )}
 
+        {diagnosticFor && <ClientDiagnosticModal
+          serverId={server.id}
+          protocol={limitProto}
+          clientId={diagnosticFor.public_key}
+          name={diagnosticFor.name}
+          onClose={() => setDiagnosticFor(null)}
+          onUnauthorized={onUnauthorized}
+        />}
         {statsFor && (
           <ClientStatsModal
             serverId={server.id}

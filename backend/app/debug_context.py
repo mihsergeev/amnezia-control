@@ -26,7 +26,7 @@ class DiagnosticContext:
 
 
 _current: ContextVar[DiagnosticContext | None] = ContextVar("support_diagnostics", default=None)
-_EXCLUDED = {"auth", "debug_logs", "health", "branding", "stats", "audit"}
+_EXCLUDED = {"auth", "debug_logs", "health", "branding", "stats", "audit", "client_diagnostics"}
 _PROTOCOLS = {"awg", "awg2", "awg3", "wireguard", "openvpn", "xray", "vless", "gre"}
 
 

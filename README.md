@@ -104,6 +104,22 @@ global and use the configured channels.
 
 ---
 
+## Client connection diagnostics
+
+Open the diagnostic action for a client in the panel and create a one-time link
+when the client is ready. Ask them to enable the VPN on the affected device,
+open the link, and run the browser check within 60 seconds. The panel combines
+the result with available handshake and transfer counters for the selected
+client. The operator who created the link can download the report as JSON.
+Copy and share the link before closing the dialog. To see the result, reopen
+the diagnostic action for the same client in the same panel tab.
+The exit address comparison applies to the browser check. Routes for other sites
+and apps may differ.
+
+The diagnostic page and its check requests must be reachable from the client's
+network. A reverse-proxy IP allow-list or external sign-in requirement can block
+the link even when the authenticated panel is working for operators.
+
 ## IPv6 between cascade nodes
 
 The cascade wizard defaults to IPv4. Select **IPv6** at the link step to use IPv6

@@ -21,6 +21,7 @@ import { useAddClientDevice } from './useAddClientDevice'
 import { BulkRevokeBar, SelectAllCell, SelectCell } from './BulkActions'
 import { useSelection } from './useSelection'
 import { ClientStatsModal } from './ClientStatsModal'
+import { ClientDiagnosticModal } from './ClientDiagnosticModal'
 import { Menu } from './Menu'
 import { NoteCell } from './NoteCell'
 import { RollbackMenu } from './RollbackMenu'
@@ -97,6 +98,7 @@ export function OpenVpnClients({
   const [statsFor, setStatsFor] = useState<{ id: string; name: string } | null>(
     null,
   )
+  const [diagnosticFor, setDiagnosticFor] = useState<OvpnClient | null>(null)
   const [copied, setCopied] = useState(false)
 
   const handleError = useCallback(
@@ -592,6 +594,10 @@ export function OpenVpnClients({
                                   },
                                 ]
                               : [
+                                  {
+                                    label: t('Диагностика подключения'),
+                                    onClick: () => setDiagnosticFor(c),
+                                  },
                                   ...(c.has_config
                                     ? [
                                         {
@@ -638,6 +644,14 @@ export function OpenVpnClients({
         </>
       )}
 
+      {diagnosticFor && <ClientDiagnosticModal
+        serverId={serverId}
+        protocol={protocol}
+        clientId={diagnosticFor.client_id}
+        name={diagnosticFor.name}
+        onClose={() => setDiagnosticFor(null)}
+        onUnauthorized={onUnauthorized}
+      />}
       {statsFor && (
         <ClientStatsModal
           serverId={serverId}
