@@ -4,6 +4,11 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.96] - 2026-11-29
+
+- Show the measured transfer size and the stage reached on each server in cascade transport checks. Distinguish a partial transfer from an unconfirmed measurement and show which server needs a local image before retrying VLESS.
+- Download a diagnostic report for the current transport check or for a check of an installed cascade. Reports include observed stages and outcomes, with addresses, credentials, client details and raw logs excluded.
+
 ## [0.84.95] - 2026-11-29
 
 - Check whether the entry and exit have a common IP family when the cascade wizard reaches the connection step. Explain which endpoint lacks IPv4 or IPv6 when the two cannot connect.

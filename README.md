@@ -111,7 +111,7 @@ only between the entry and exit. SSH management addresses and existing IPv4 VPN
 client profiles stay unchanged. AWG, VLESS Reality and GRE support this choice;
 GRE uses an IPv6 outer tunnel with an IPv4 inner network.
 
-The entry and exit need a common IP family for the interserver link. The wizard checks this when the connection step opens. To build an AWG cascade, first run a successful transport check with the endpoints and UDP ports you intend to use.
+The entry and exit need a common IP family for the interserver link. The wizard checks this when the connection step opens. To build an AWG cascade, first run a successful transport check with the endpoints and UDP ports you intend to use. If a check fails, download its diagnostic report from the result. It lists what each server observed. For an installed cascade, open **Check cascade** to download a report of the server-side route checks.
 
 Leave both IPv6 fields empty to discover a single stable global IPv6 address on
 each server, or enter the addresses explicitly when a server has several prefixes.

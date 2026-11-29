@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, checkCascade, type Cascade, type CascadeCheck, type Server } from './api'
+import { CASCADE_CHECK_REPORT_FILENAME, cascadeCheckReport, cascadeGatewayExitConfirmed, type CascadeCheckFailure } from './cascadeCheckReport'
+import { downloadResponse } from './download'
 import { countryFlag } from './format'
 import { cascadeClientExitConfirmed, cascadeEntryCountry, cascadeLocalExpected, cascadeLocalRoute, cascadeTransportLabel } from './cascadeUi'
 import { CascadeSecurity } from './CascadeSecurity'
@@ -18,6 +20,7 @@ type Props = {
 
 type StepState = 'wait' | 'ok' | 'bad' | 'warn'
 type Step = { label: string; fail: string; detail?: string; state: StepState }
+type CheckError = CascadeCheckFailure & { message: string }
 
 // пауза между шагами, когда пришел ответ: результат "проявляется" по пути трафика
 const REVEAL_MS = 260
@@ -28,7 +31,8 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
   const { t } = useI18n()
   const dismiss = useModalDismiss(onClose)
   const [result, setResult] = useState<CascadeCheck | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<CheckError | null>(null)
+  const [downloadFailed, setDownloadFailed] = useState(false)
   const [running, setRunning] = useState(true)
   const [progress, setProgress] = useState(0)
   const [shown, setShown] = useState(0)
@@ -45,6 +49,7 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
     let alive = true
     setResult(null)
     setError(null)
+    setDownloadFailed(false)
     setRunning(true)
     setProgress(0)
     setShown(0)
@@ -64,7 +69,13 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
           return
         }
         const message = err instanceof Error ? err.message : t('Ошибка')
-        setError(err instanceof ApiError && err.status === 409 ? t(message) : t('Вход не ответил: {err}', { err: message }))
+        const httpStatus = err instanceof ApiError ? err.status : undefined
+        setError({
+          message: httpStatus === 409 ? t(message) : t('Не удалось выполнить серверную проверку: {err}', { err: message }),
+          at: new Date(),
+          httpStatus,
+          cascadeChanged: err instanceof ApiError && err.code === 'cascade_check_changed',
+        })
       })
       .finally(() => {
         if (!alive) return
@@ -87,10 +98,10 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
     state: st(result?.gateway),
   })
   steps.push({
-    label: t('Клиенты идут через шлюз'),
+    label: t('Правила перехвата трафика действуют'),
     fail: result && result.tproxy && !result.rule
       ? t('пропало правило маршрутизации в шлюз')
-      : t('клиенты идут мимо шлюза'),
+      : t('Перехват трафика отключен'),
     state: st(result ? result.tproxy && result.rule !== false : undefined),
   })
   if (tunnelled) {
@@ -104,28 +115,27 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
     })
   }
   const egressIdx = steps.length
-  const gatewayConfirmed = result && (result.egress_confirmed ?? Boolean(result.egress && result.direct && result.egress !== result.direct))
+  const gatewayConfirmed = result && cascadeGatewayExitConfirmed(result)
   steps.push({
     label: gatewayConfirmed === false ? t('Выход шлюза через каскад не подтвержден') : t('Интернет через выход'),
     fail: t('Выход шлюза через каскад не подтвержден'),
     detail: result?.egress ? t('адрес {ip}', { ip: result.egress }) : undefined,
     state: st(gatewayConfirmed ?? undefined),
   })
-  // путь клиентов целиком: адрес изнутри VPN-контейнера на входе. Шлюз выше
-  // проверяется напрямую и не заметит, если клиенты идут в интернет мимо него
+  // Запрос из сети VPN-контейнера проверяет перехват, минуя подключение к VPN.
   const clientIdx = steps.length
   const clientConfirmed = result ? cascadeClientExitConfirmed(result) : false
   steps.push({
     label: result?.leak
-      ? t('Клиенты выходят в интернет мимо выхода')
+      ? t('Трафик из сети VPN-контейнера идет мимо выхода')
       : !result || clientConfirmed
-        ? t('Клиенты выходят с адреса выхода')
-        : t('Выход клиентов через каскад не подтвержден'),
-    fail: result?.leak ? t('клиенты выходят в интернет мимо выхода') : t('Выход клиентов через каскад не подтвержден'),
+        ? t('Запрос из сети VPN-контейнера идет через выход')
+        : t('Выход из сети VPN-контейнера не подтвержден'),
+    fail: result?.leak ? t('Трафик из сети VPN-контейнера идет мимо выхода') : t('Выход из сети VPN-контейнера не подтвержден'),
     detail: result
       ? result.client
         ? t('адрес {ip}', { ip: result.client })
-        : t('из контейнера спросить нечем')
+        : t('Внешний адрес из сети VPN-контейнера не получен')
       : undefined,
     state: !result
       ? 'wait'
@@ -136,12 +146,14 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
   const localRoute = result ? cascadeLocalRoute(result) : 'unknown'
   const localExpected = cascadeLocalExpected(cascade.routes)
   const checksLocalRoute = entryCountry === 'RU' || Boolean(result?.ru)
-  // a blocked check site must stay unreachable; any other rule must match the observed route
+  // For a block rule the check expects no address, for other rules it compares the observed route.
   const localRouteWarning = checksLocalRoute && (localExpected === 'block' ? Boolean(result?.ru) : localRoute !== localExpected)
   if (checksLocalRoute) {
     steps.push({
       label: localExpected === 'block'
-        ? t('Проверочный сайт страны входа заблокирован ручным правилом')
+        ? !result
+          ? t('Проверка блокировки сайта страны входа')
+          : result.ru ? t('Сайт страны входа ответил, хотя задана блокировка') : t('Адрес от сайта страны входа не получен при заданной блокировке')
         : localExpected === 'exit' && (!result || localRoute === 'exit')
         ? t('Проверочный сайт страны входа идет через выход по ручному правилу')
         : !result || localRoute === 'entry'
@@ -175,12 +187,27 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
   const toExit = link(tunnelled ? [view(2)] : [view(egressIdx)])
   const toNet = link([view(egressIdx), view(clientIdx)])
   const done = !running && !!result && shown >= steps.length
+  const finished = done || (!running && !!error)
   const healthy = result?.ok && gatewayConfirmed
   const verdictTone = !healthy ? 'bad' : !clientConfirmed || localRouteWarning ? 'warn' : 'ok'
 
   const reason = result && !healthy
     ? result.reason ? t(result.reason) : steps.find((s) => s.state === 'bad')?.fail ?? ''
     : ''
+
+  async function downloadReport() {
+    const outcome = result ? { result } : error ? { failure: error } : null
+    if (!finished || !outcome) return
+    setDownloadFailed(false)
+    try {
+      const report = cascadeCheckReport(cascade.transport, outcome, checksLocalRoute ? localExpected : undefined)
+      await downloadResponse(new Response(JSON.stringify(report, null, 2), {
+        headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+      }), CASCADE_CHECK_REPORT_FILENAME)
+    } catch {
+      setDownloadFailed(true)
+    }
+  }
 
   const node = (flag: string, title: string, sub: string, state: 'ok' | 'bad' | 'idle') => (
     <div className={`cc-node cc-node-${state}`}>
@@ -194,11 +221,11 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
 
   return (
     <div className="modal-backdrop" onClick={dismiss}>
-      <div className="card modal modal-wide cc" onClick={(e) => e.stopPropagation()}>
+      <div className="card modal modal-wide cc cascade-check-modal" onClick={(e) => e.stopPropagation()}>
         <h3>{t('Проверка каскада')}</h3>
 
         <div className="cc-route cc-route-cascade">
-          <div className="cc-node cc-node-plain">{t('Клиенты')}</div>
+          <div className="cc-node cc-node-plain">{t('Сеть VPN-контейнера')}</div>
           <div className={`cc-link cc-link-${toEntry}`} />
           {node(
             countryFlag(entryCountry),
@@ -239,7 +266,7 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
                 <span className="cc-icon" aria-hidden="true">
                   {v === 'ok' ? '✓' : v === 'bad' ? '✕' : v === 'warn' ? '!' : ''}
                 </span>
-                <span>{s.label}</span>
+                <span>{v === 'bad' && s.fail ? s.fail : s.label}</span>
                 {i < shown && s.detail && <span className="muted small mono">{s.detail}</span>}
               </li>
             )
@@ -247,14 +274,14 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
         </ul>
 
         {done && result && (
-          <p className={`cc-verdict cc-verdict-${verdictTone}`}>
+          <p className={`cc-verdict cc-verdict-${verdictTone}`} role="status">
             {healthy
               ? !clientConfirmed
-                ? t('Шлюз отвечает, выход клиентов через каскад не подтвержден')
-                : localRouteWarning ? t('Связь через выход работает') : t('Каскад работает')
+                ? t('Шлюз отвечает, выход из сети VPN-контейнера не подтвержден')
+                : t('Серверный маршрут каскада работает')
               : reason
-                ? t('Каскад не работает: {reason}', { reason })
-                : t('Каскад не работает')}
+                ? t('Серверная проверка не пройдена: {reason}', { reason })
+                : t('Серверная проверка не пройдена')}
             <span className="muted small">
               {' · '}
               {new Date(result.checked_at).toLocaleTimeString()}
@@ -262,14 +289,25 @@ export function CascadeCheckModal({ cascade, entry, exit, onClose, onChecked, on
           </p>
         )}
         {error && !running && (
-          <p className="form-error">{error}</p>
+          <p className="form-error" role="alert">{error.message}</p>
         )}
+        {finished && (
+          <div className="cc-support muted small">
+            <p>{t('Панель проверяет маршрут со шлюза и из сети VPN-контейнера. Подключение устройства к входу проверяется отдельно.')}</p>
+            <p>{t('Повторите подключение с устройства в проблемной сети. Если VPN подключился, откройте HTTPS-сайт. Для поддержки приложите диагностику, время попытки с часовым поясом, название и версию приложения и текст ошибки.')}</p>
+          </div>
+        )}
+        {downloadFailed && <p className="form-error" role="alert">{t('Не удалось скачать отчет проверки. Повторите попытку.')}</p>}
 
         <div className="modal-actions">
           <button className="ghost" onClick={onClose}>
             {t('Закрыть')}
           </button>
-          <button disabled={running} onClick={() => setRun((n) => n + 1)}>
+          {finished && <button className="ghost" type="button" onClick={() => void downloadReport()}>{t('Скачать диагностику')}</button>}
+          <button disabled={running} onClick={() => {
+            setRunning(true)
+            setRun((n) => n + 1)
+          }}>
             {running ? t('Проверяю…') : t('Проверить еще раз')}
           </button>
         </div>

@@ -94,6 +94,14 @@ test('a response for another measurement cannot turn the requested transport gre
   assert.equal(probeRowTone(rows.vless), 'ok')
 })
 
+test('a previous run cannot replace the result of the current transport attempt', async () => {
+  const rows = idleProbeRows()
+  await runTransportProbes(async kind => result(kind), (kind, row) => { rows[kind] = row },
+    new AbortController().signal, errorText, undefined, 'awg', 'current-run')
+  assert.equal(rows.awg.state, 'error')
+  assert.equal(rows.awg.result, null)
+})
+
 test('only the selected transport result controls its own connection color', () => {
   const rows = queuedProbeRows(); rows.vless = { state: 'done', result: result('vless'), error: '' }
   rows.gre = { state: 'done', result: result('gre', 'failed'), error: '' }

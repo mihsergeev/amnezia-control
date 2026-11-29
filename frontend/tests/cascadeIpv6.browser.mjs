@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { createServer } from 'vite'
 import { chromium } from 'playwright'
 
@@ -16,9 +16,10 @@ try {
     await page.addInitScript(language => localStorage.setItem('acontrol_lang', language), lang)
     const checks = [], probes = [], creates = []
     const addressReplies = [], probeReplies = [], createReplies = []
+    const progressReplies = new Map()
     await page.route('**/api/**', async route => {
       const request = route.request(), path = new URL(request.url()).pathname
-      if (path.endsWith('/progress')) return route.fulfill({ json: {} })
+      if (path.endsWith('/progress')) return route.fulfill({ json: progressReplies.get(path.split('/').at(-2)) ?? {} })
       if (path.endsWith('/check-address-family')) {
         const body = request.postDataJSON()
         checks.push(body)
@@ -28,6 +29,13 @@ try {
         const body = request.postDataJSON()
         probes.push(body)
         const status = await (probeReplies.shift() ?? 'ok')
+        if (typeof status === 'object') {
+          if (status.response) return route.fulfill(status.response)
+          if (status.progress) progressReplies.set(body.run_id, { ...status.progress, run_id: body.run_id, transport: body.transport,
+            entry_server_id: body.entry_id, exit_server_id: body.exit_id })
+          return route.fulfill({ json: { transport: body.transport, measurement: body.transport, run_id: body.run_id,
+            requested_bytes: 20971520, ...status.json } })
+        }
         const checkedAt = Date.now()
         const ok = status === 'ok' || status === 'expired'
         return route.fulfill({ json: {
@@ -264,10 +272,98 @@ try {
     assert.equal(replacement.exit_id, 3)
     assert.equal(replacement.entry_endpoint, '2001:db8::10')
     assert.notEqual(replacement.probe_receipt, nextEntry.probe_receipt)
+
+    const downloadButton = page.getByRole('button', { name: lang === 'ru' ? 'Скачать диагностику' : 'Download diagnostics' })
+    const prepare = page.getByRole('button', { name: lang === 'ru' ? 'Подготовить и проверить' : 'Prepare and test', exact: true })
+    const downloadProbe = async transport => {
+      const [download] = await Promise.all([page.waitForEvent('download'), downloadButton.click()])
+      assert.equal(download.suggestedFilename(), `cascade-${transport}-diagnostics.json`)
+      const contents = await readFile(await download.path(), 'utf8')
+      assert.doesNotMatch(contents, /probe_receipt|run_id|private-fixture|192\.0\.2\.95|2001:db8::95|\/private\/path|2026-01-01/)
+      return JSON.parse(contents)
+    }
+    const progressError = { status: 'error', stage: 'failed', started_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:55Z' }
+    const privateFields = {
+      probe_receipt: 'private-fixture-receipt', entry_ip: '192.0.2.95', exit_ip: '2001:db8::95', exit_org: 'private-fixture-host',
+      checked_at: '2026-01-01T00:00:55Z', entry_port: 41009, exit_port: 41010, log: 'secret=/private/path',
+    }
+    probeReplies.push({
+      progress: { status: 'error', started_at: progressError.started_at, updated_at: progressError.updated_at,
+        sides: { entry: progressError, exit: progressError } },
+      json: { ...privateFields, status: 'failed', ok: false, bytes: 17930650, sent_bytes: 18035507,
+        secs: 21.54321, receiver_secs: 21.125, receiver_reported: true, error: 'private-fixture-host /private/path',
+        diagnostics: { entry: { stage: 'acknowledgement', outcome: 'timeout', log: 'private-fixture-log' },
+          exit: { stage: 'receive', outcome: 'transfer_window_elapsed' } } },
+    })
+    await probe()
+    const probeSummary = page.locator('.cas-transport-probe')
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /получено 17\.1 MiB из 20\.0 MiB/ : /received 17\.1 MiB of 20\.0 MiB/)
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /ожиданием ответа: 21,543 с/ : /acknowledgement: 21\.543 s/)
+    assert.match(await page.locator('.cas-sides').textContent(), lang === 'ru' ? /Истекло окно передачи/ : /Transfer window elapsed/)
+    assert.doesNotMatch(await page.locator('.cas-sides').textContent(), lang === 'ru' ? /Этап не завершен/ : /Stage did not complete/)
+    assert.doesNotMatch(await probeSummary.textContent(), /private-fixture|\/private\/path/)
+    await assertNoBuild()
+    const partial = await downloadProbe('awg')
+    assert.equal(partial.status, 'failed')
+    assert.equal(partial.received_bytes, 17930650)
+    assert.equal(partial.requested_bytes, 20971520)
+    assert.equal(partial.transfer_round_trip_seconds, 21.54321)
+    assert.equal(partial.receiver_seconds, 21.125)
+    assert.deepEqual(partial.sides.exit, { stage: 'receive', outcome: 'transfer_window_elapsed' })
+    assert.equal(Object.hasOwn(partial, 'entry_port'), false)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${lang}/${width} diagnostics fit viewport`)
+
+    await choose('VLESS')
+    assert.equal(await downloadButton.count(), 0)
+    probeReplies.push({ json: { ...privateFields, status: 'unavailable', ok: null, bytes: 0, receiver_reported: false,
+      reason: 'local_image_missing', error: 'На сервере нет нужного локального образа', failed_side: 'exit',
+      diagnostics: { entry: { stage: 'setup', outcome: 'not_started' }, exit: { stage: 'checking_image', outcome: 'local_image_missing' } } } })
+    await probe('unavailable')
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /нет нужного локального образа/ : /required image is missing/)
+    assert.equal(await prepare.isEnabled(), true)
+    await assertNoBuild()
+    const unavailable = await downloadProbe('vless')
+    assert.equal(unavailable.reason, 'local_image_missing')
+    assert.equal(Object.hasOwn(unavailable, 'received_bytes'), false)
+    assert.deepEqual(unavailable.sides.exit, { stage: 'checking_image', outcome: 'local_image_missing' })
+    await choose('AWG')
+    assert.deepEqual(await downloadProbe('awg'), partial)
+    await choose('VLESS')
+
+    const preparePending = Promise.withResolvers()
+    probeReplies.push(preparePending.promise)
+    await Promise.all([page.waitForRequest('**/api/cascades/probe-transport'), prepare.click()])
+    assert.equal(probes.at(-1).prepare_missing_image, true)
+    await choose('GRE')
+    await choose('VLESS')
+    preparePending.resolve('ok')
+    assert.deepEqual(await downloadProbe('vless'), unavailable)
+    await assertNoBuild()
+
+    await prepare.click()
+    await page.locator('[data-probe-state="done"]').waitFor()
+    await page.waitForFunction(() => !document.querySelector('.cas-actions-r button').disabled)
+    assert.equal(probes.at(-1).prepare_missing_image, true)
+    assert.equal(await prepare.count(), 0)
+    assert.equal((await downloadProbe('vless')).status, 'ok')
+
+    probeReplies.push({ response: { status: 409, json: { detail: { code: 'cascade_server_offline', side: 'exit',
+      message: '«private-fixture-host» не на связи /private/path' } } } })
+    await probe('error')
+    assert.match(await probeSummary.textContent(), lang === 'ru' ? /Выходной сервер: Сервер недоступен/ : /Exit server: The server is unavailable/)
+    assert.doesNotMatch(await probeSummary.textContent(), /private-fixture|\/private\/path/)
+    await assertNoBuild()
+    assert.deepEqual((await downloadProbe('vless')).request_failure, { code: 'cascade_server_offline', http_status: 409, side: 'exit' })
+
+    addressReplies.push(() => mismatch(true))
+    probeReplies.push({ response: { status: 409, json: { detail: { code: 'cascade_no_common_address_family' } } } })
+    await probe('error')
+    await waitForMismatch()
+    assert.equal((await downloadProbe('vless')).request_failure.code, 'cascade_no_common_address_family')
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log('Cascade wizard: family diagnostics, manual IPv4/IPv6, current AWG proof and retries passed in RU/EN on desktop/mobile')
+  console.log('Cascade wizard: address families, AWG proof, per-attempt diagnostic downloads and image preparation passed in RU/EN on desktop/mobile')
 } finally {
   await browser.close()
   await server.close()

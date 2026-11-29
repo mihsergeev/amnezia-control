@@ -487,11 +487,18 @@ async def probe_transport(
     if not isinstance(previous, dict) or str(previous.get("checked_at", "")) <= res["checked_at"]:
         cached[body.transport] = res.copy()
     if res.get("ok") is not True:
-        await debug_context.arecord(operation="probe", protocol=body.transport,
-                             server_id=entry.id, stage="cleanup" if res.get("cleanup_failed") else "verify",
-                             code="cleanup" if res.get("cleanup_failed") else
-                             "dependency_missing" if res.get("reason") == "local_image_missing" else None,
-                             text=res.get("error"))
+        stage, code = "verify", None
+        if res.get("cleanup_failed"):
+            stage, code = "cleanup", "cleanup"
+        elif res.get("reason") == cascade_probe.LOCAL_IMAGE_MISSING:
+            stage, code = "prepare", "dependency_missing"
+        elif 0 < (res.get("bytes") or 0) < (res.get("requested_bytes") or 0):
+            code = "partial_transfer"
+        await debug_context.arecord(
+            operation="probe", protocol=body.transport, stage=stage, code=code,
+            server_id=exit_.id if res.get("failed_side") == "exit" else entry.id,
+            text=res.get("error"),
+        )
     return CascadeTransportProbeOut(**res, probe_receipt=receipt, probe_receipt_expires_at=expires_at)
 
 

@@ -119,10 +119,12 @@ def test_ipv6_install_and_remove_keep_ipv4_inner_network_and_ownership(transport
 async def test_ipv6_measurement_uses_selected_outer_addresses_and_ipv4_receiver(monkeypatch, transport):
     size = cascade_probe.PAYLOAD_BYTES
     processes = iter([
-        Process([{"event": "ready", "receiver_port": 43123}, {"event": "result", "bytes": size},
+        Process([{"event": "ready", "receiver_port": 43123},
+                 {"event": "result", "bytes": size, "stage": "receive", "outcome": "ok"},
                  {"event": "cleanup", "ok": True}]),
         Process([{"event": "ready"}, {"event": "result", "bytes": size, "sent": size,
-                 "secs": 0.2, "digest_matches": True}, {"event": "cleanup", "ok": True}]),
+                                      "secs": 0.2, "digest_matches": True, "stage": "acknowledgement", "outcome": "ok"},
+                 {"event": "cleanup", "ok": True}]),
     ])
     configs = []
     async def start(node, config):

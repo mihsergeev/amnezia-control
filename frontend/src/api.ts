@@ -44,12 +44,14 @@ export class ApiError extends Error {
   status: number
   code?: string
   hasJsonBody: boolean
+  side?: 'entry' | 'exit'
 
-  constructor(message: string, status: number, code?: string, hasJsonBody = true) {
+  constructor(message: string, status: number, code?: string, hasJsonBody = true, side?: 'entry' | 'exit') {
     super(message)
     this.status = status
     this.code = code
     this.hasJsonBody = hasJsonBody
+    this.side = side
   }
 }
 
@@ -181,7 +183,9 @@ async function responseData<T>(res: Response): Promise<T> {
   const body = await res.json().catch(() => null)
   if (!res.ok) {
     const code = body?.detail?.code
-    throw new ApiError(errorDetail(body, res.status), res.status, typeof code === 'string' ? code : undefined, body !== null)
+    const side = body?.detail?.side
+    throw new ApiError(errorDetail(body, res.status), res.status, typeof code === 'string' ? code : undefined, body !== null,
+      side === 'entry' || side === 'exit' ? side : undefined)
   }
   return body as T
 }
@@ -1322,6 +1326,10 @@ export type CascadeTransportProbe = {
   ok: boolean | null
   bytes: number
   secs: number | null
+  sent_bytes?: number | null
+  receiver_secs?: number | null
+  receiver_reported?: boolean | null
+  diagnostics?: Partial<Record<'entry' | 'exit', { stage: string; outcome: string }>> | null
   mbps: number | null
   error: string
   checked_at: string

@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import math
 import secrets
 import shlex
 import uuid
@@ -26,6 +27,10 @@ CLEANUP_ERROR = "Не удалось подтвердить очистку вр�
 
 
 class CleanupError(Exception):
+    pass
+
+
+class WorkerEOF(RuntimeError):
     pass
 
 
@@ -82,6 +87,16 @@ from pathlib import Path
 ''' + IMAGE_SELECTION + r'''
 
 class WorkerStopped(BaseException): pass
+class PeerEOF(OSError): pass
+TRANSFER_WINDOW_NS = 15_000_000_000
+
+def socket_outcome(exc):
+    if isinstance(exc, TimeoutError):
+        return 'timeout'
+    if isinstance(exc, PeerEOF):
+        return 'eof'
+    return 'unknown'
+
 def emit(**value): print(json.dumps(value),flush=True)
 def command(args,required=True):
     try: p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8,env={**os.environ,'LC_ALL':'C'})
@@ -95,7 +110,7 @@ def exact(sock,size):
     result=b''
     while len(result)<size:
         part=sock.recv(size-len(result))
-        if not part: raise OSError('incomplete acknowledgement')
+        if not part: raise PeerEOF()
         result+=part
     return result
 def gre_key(value):
@@ -106,26 +121,47 @@ def bind_receiver(config,port):
     config['routing']['rules'][0]['port']=str(port)
     config['outbounds'][1]['settings']['finalRules'][0]['port']=str(port)
 def receive(listener,token,total):
-    listener.settimeout(25)
-    conn,_=listener.accept()
-    with conn:
-        conn.settimeout(15)
-        if exact(conn,len(token))!=token: raise OSError('invalid measurement token')
-        conn.sendall(b'READY')
-        begin=time.monotonic_ns(); count=0; digest=hashlib.sha256()
-        try:
-            while count<total and time.monotonic_ns()-begin<15_000_000_000:
-                part=conn.recv(min(262144,total-count))
-                if not part: break
-                count+=len(part)
-                digest.update(part)
-        except OSError: pass
-        record={'bytes':count,'receiver_secs':(time.monotonic_ns()-begin)/1e9,'sha256':digest.hexdigest()}
-        try: conn.sendall(json.dumps(record).encode()+b'\n')
-        except OSError: pass
-        return record
+    stage='accept'; outcome='ok'; count=0; elapsed=None
+    try:
+        listener.settimeout(25)
+        conn,_=listener.accept()
+        with conn:
+            stage='handshake'
+            conn.settimeout(15)
+            if exact(conn,len(token))!=token: raise OSError('invalid measurement token')
+            conn.sendall(b'READY')
+            stage='receive'
+            begin=time.monotonic_ns(); digest=hashlib.sha256()
+            interrupted=False
+            try:
+                while count<total:
+                    if time.monotonic_ns()-begin>=TRANSFER_WINDOW_NS:
+                        outcome='transfer_window_elapsed'
+                        break
+                    part=conn.recv(min(262144,total-count))
+                    if not part: raise PeerEOF()
+                    count+=len(part)
+                    digest.update(part)
+            except (OSError, WorkerStopped) as exc:
+                interrupted = isinstance(exc, WorkerStopped)
+                outcome = socket_outcome(exc)
+            elapsed=(time.monotonic_ns()-begin)/1e9
+            if not interrupted:
+                # A failed acknowledgement must preserve the bytes read on exit.
+                try:
+                    acknowledgement = {'bytes': count, 'receiver_secs': elapsed, 'sha256': digest.hexdigest()}
+                    conn.sendall(json.dumps(acknowledgement).encode() + b'\n')
+                except (OSError, WorkerStopped) as exc:
+                    if outcome == 'ok':
+                        stage = 'acknowledgement'
+                        outcome = socket_outcome(exc)
+    except (OSError, WorkerStopped) as exc:
+        outcome = socket_outcome(exc)
+    return {'bytes':count,'receiver_secs':elapsed,'stage':stage,'outcome':outcome}
+
 def send(host,port,token,total,interface=None,own=None):
-    count=0; received=0; start=None; error=''; digest=hashlib.sha256(); matched=False; connected=False
+    count=0; start=None; digest=hashlib.sha256(); matched=False; connected=False
+    received=None; receiver_secs=None; stage='connect'; outcome='ok'
     try:
         with socket.socket() as conn:
             conn.settimeout(8)
@@ -134,27 +170,45 @@ def send(host,port,token,total,interface=None,own=None):
                 conn.bind((own,0))
             conn.connect((host,port))
             connected=True
+            stage='handshake'
             conn.settimeout(15)
             conn.sendall(token)
             if exact(conn,5)!=b'READY': raise OSError('receiver not ready')
             block=os.urandom(65536)
+            stage='send'
             start=time.monotonic_ns()
-            while count<total and time.monotonic_ns()-start<15_000_000_000:
+            while count<total:
+                if time.monotonic_ns()-start>=TRANSFER_WINDOW_NS:
+                    outcome='transfer_window_elapsed'
+                    break
                 part=block[:min(len(block),total-count)]
                 size=conn.send(part)
                 if not size: raise OSError('short send')
                 count+=size; digest.update(part[:size])
             conn.shutdown(socket.SHUT_WR)
+            if outcome=='ok': stage='acknowledgement'
             data=b''
             while b'\n' not in data and len(data)<2048:
                 part=conn.recv(2048-len(data))
-                if not part: break
+                if not part: raise PeerEOF()
                 data+=part
+            if b'\n' not in data: raise ValueError('invalid acknowledgement')
             record=json.loads(data)
-            received=int(record['bytes'])
-            matched=record.get('sha256')==digest.hexdigest()
-    except (OSError,ValueError,KeyError): error='transfer incomplete or timed out'
-    return {'bytes':received,'sent':count,'secs':(time.monotonic_ns()-start)/1e9 if start else None,'digest_matches':matched,'error':error,'connected':connected}
+            size=record['bytes']; checksum=record['sha256']
+            if type(size) is not int or not 0<=size<=total:
+                raise ValueError('invalid byte count')
+            if not isinstance(checksum,str) or len(checksum)!=64 or any(c not in '0123456789abcdef' for c in checksum):
+                raise ValueError('invalid acknowledgement checksum')
+            received=size
+            receiver_secs=record.get('receiver_secs')
+            matched=checksum==digest.hexdigest()
+            if received==count==total and not matched:
+                outcome='integrity_mismatch'
+    except (OSError,ValueError,KeyError,TypeError,WorkerStopped) as exc:
+        if outcome == 'ok':
+            outcome = socket_outcome(exc)
+    return {'bytes':received,'sent':count,'secs':(time.monotonic_ns()-start)/1e9 if start is not None else None,
+            'receiver_secs':receiver_secs,'digest_matches':matched,'connected':connected,'stage':stage,'outcome':outcome}
 
 def main():
     os.umask(0o077)
@@ -598,26 +652,46 @@ async def _prepare(conn, config: dict, on_stage: Callable[[str], None] | None = 
     return process.exit_status
 
 
+def _byte_count(value) -> int | None:
+    return value if type(value) is int and 0 <= value <= PAYLOAD_BYTES else None
+
+
+def _duration(value) -> float | None:
+    if type(value) in (int, float) and value >= 1e-9:
+        try:
+            if math.isfinite(value):
+                return float(value)
+        except OverflowError:
+            pass
+    return None
+
+
 def verdict(sent: dict, received: dict) -> dict:
-    """Only receiver-confirmed full delivery is success; never use socket-buffer bytes."""
-    count = min(max(int(received.get("bytes", 0)), 0), PAYLOAD_BYTES)
-    secs = sent.get("secs")
-    secs = float(secs) if isinstance(secs, (int, float)) and secs > 0 else None
-    ok = (count == PAYLOAD_BYTES and sent.get("bytes") == count
-          and sent.get("sent") == count and sent.get("digest_matches") is True
-          and not sent.get("error"))
+    """Only the receiver measures delivered bytes, also carried back in its acknowledgement."""
+    exit_count = _byte_count(received.get("bytes"))
+    acknowledged = _byte_count(sent.get("bytes"))
+    count = exit_count if exit_count is not None else acknowledged or 0
+    receiver_reported = exit_count is not None or acknowledged is not None
+    sent_bytes = _byte_count(sent.get("sent"))
+    secs = _duration(sent.get("secs"))
+    receiver_secs = _duration(received.get("receiver_secs")) or _duration(sent.get("receiver_secs"))
+    ok = (exit_count == acknowledged == sent_bytes == PAYLOAD_BYTES and sent.get("digest_matches") is True
+          and not sent.get("error") and sent.get("outcome", "ok") == received.get("outcome", "ok") == "ok")
     error = ""
     if not ok:
         if sent.get("connected") is False:
             error = "Не удалось открыть тестовое соединение через туннель"
+        elif not receiver_reported:
+            error = "Не удалось подтвердить, сколько данных получил выход"
         elif 0 < count < PAYLOAD_BYTES:
             error = "Через туннель получена только часть тестовых данных"
         elif count == PAYLOAD_BYTES:
-            error = "Получены все данные, но проверка целостности не подтверждена"
+            error = "Получены все данные, но проверку не удалось подтвердить полностью"
         else:
             error = "Выход не получил тестовые данные через туннель"
     return {"status": "ok" if ok else "failed", "ok": ok, "bytes": count, "secs": secs,
-            "mbps": count * 8 / secs / 1e6 if secs else None,
+            "mbps": count * 8 / secs / 1e6 if secs and receiver_reported else None,
+            "sent_bytes": sent_bytes, "receiver_secs": receiver_secs, "receiver_reported": receiver_reported,
             "error": error}
 
 
@@ -654,6 +728,8 @@ async def _port(conn, requested: int | None, protocol: str, candidates=(), reser
 
 async def _event(process) -> dict:
     line = await asyncio.wait_for(process.stdout.readline(), timeout=45)
+    if not line:
+        raise WorkerEOF()
     try:
         value = json.loads(line)
         if isinstance(value, dict):
@@ -661,6 +737,44 @@ async def _event(process) -> dict:
     except (ValueError, TypeError):
         pass
     raise RuntimeError("Временная проверка не ответила")
+
+
+def _event_failure(exc: Exception) -> str:
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, WorkerEOF):
+        return "eof"
+    return "unknown"
+
+
+def _diagnostic(stage: str, outcome: str) -> dict:
+    return {"stage": stage, "outcome": outcome}
+
+
+async def _transfer_result(process, role: str) -> tuple[dict, dict]:
+    try:
+        record = await _event(process)
+    except Exception as exc:
+        return {}, _diagnostic("worker_result", _event_failure(exc))
+    if record.get("event") != "result":
+        return {}, _diagnostic("worker_result", "unknown")
+    stage, outcome = record.get("stage"), record.get("outcome")
+    allowed_stages = ("connect", "handshake", "send", "acknowledgement") if role == "entry" else (
+        "accept", "handshake", "receive", "acknowledgement")
+    completed_stage = "acknowledgement" if role == "entry" else "receive"
+    if (stage not in allowed_stages
+            or outcome not in ("ok", "timeout", "transfer_window_elapsed", "eof", "unknown", "integrity_mismatch")
+            or (outcome == "ok" and stage != completed_stage)):
+        stage, outcome = "worker_result", "unknown"
+    # Only fixed values and typed measurements leave the worker boundary.
+    measurement = {"bytes": _byte_count(record.get("bytes")),
+                   "receiver_secs": _duration(record.get("receiver_secs")), "outcome": outcome}
+    if role == "entry":
+        connected = record.get("connected")
+        measurement.update(sent=_byte_count(record.get("sent")), secs=_duration(record.get("secs")),
+                           digest_matches=record.get("digest_matches") is True,
+                           connected=connected if type(connected) is bool else None)
+    return measurement, _diagnostic(stage, outcome)
 
 
 async def _start(conn, config: dict):
@@ -737,11 +851,14 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
             "gre_key": int(run_id[:8], 16) or 1, "xray_version": xray_version}
     configs = []
     processes = []
+    diagnostics = {role: _diagnostic("setup", "not_started") for role in ("entry", "exit")}
     result = {"transport": transport, "measurement": transport, "run_id": run_id,
               "requested_bytes": PAYLOAD_BYTES, "status": "unavailable", "ok": None,
-              "bytes": 0, "secs": None, "mbps": None, "error": "Проверка не запущена"}
+              "bytes": 0, "secs": None, "mbps": None, "receiver_reported": False, "diagnostics": diagnostics,
+              "error": "Проверка не запущена"}
     cleanup_failed = []
     starting_role = "exit"
+    starting_stage = "setup"
     transferring = cancelled = False
 
     def report(role, stage, status="running"):
@@ -751,6 +868,7 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
     try:
         if transport != "gre":
             starting_role = "entry"
+            starting_stage = "checking_port"
             report("entry", "preparing")
             protocol = "udp" if transport == "awg" else "tcp"
             entry_port = await _port(entry_conn, entry_port if transport == "awg" else None, protocol,
@@ -764,6 +882,7 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
             if transport == "awg":
                 result.update(entry_port=entry_port, exit_port=exit_port)
             report("exit", "queued", "pending")
+            starting_stage = "setup"
         if prepare_missing_image:
             prepare_config = _prepare_config(transport, images, xray_version)
 
@@ -786,6 +905,10 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
                      for status in statuses]
             code = 4 if 4 in codes else next((code for code in codes if code != 0), 0)
             if code != 0:
+                for role, side_code in zip(("exit", "entry"), codes):
+                    _, reason = PREPARE_ERRORS.get(side_code, PREPARE_ERRORS[6])
+                    outcome = {0: "ok", 3: "timeout"}.get(side_code, reason or "unknown")
+                    diagnostics[role] = _diagnostic("preparing_image", outcome)
                 result["failed_side"] = "exit" if codes[0] == code else "entry"
                 result["error"], result["reason"] = PREPARE_ERRORS.get(code, PREPARE_ERRORS[6])
                 if code == 4:
@@ -823,48 +946,66 @@ async def run(exit_conn, entry_conn, entry_ip: str, exit_ip: str, transport: str
                 cfg["xray_config"] = exit_config if role == "exit" else entry_config
                 cfg["peer_port"] = exit_port if role == "entry" else entry_port
             configs.append(cfg)
-        starting_role = "exit"
-        report("exit", "preparing")
-        exit_process = await _start(exit_conn, configs[0]); processes.append(("exit", exit_process))
-        ready = await _event(exit_process)
-        if ready.get("event") != "ready":
-            result["failed_side"] = "exit"
-            report("exit", "failed", "error")
-            result["error"] = REASONS.get(ready.get("error"), "Выход не готов к проверке")
-            if ready.get("error") == LOCAL_IMAGE_MISSING:
-                result["reason"] = LOCAL_IMAGE_MISSING
-            return result
-        configs[1]["receiver_port"] = ready["receiver_port"]
-        report("exit", "ready")
-        starting_role = "entry"
-        report("entry", "preparing")
-        entry_process = await _start(entry_conn, configs[1]); processes.append(("entry", entry_process))
-        ready = await _event(entry_process)
-        if ready.get("event") != "ready":
-            result["failed_side"] = "entry"
-            report("entry", "failed", "error")
-            result["error"] = REASONS.get(ready.get("error"), "Вход не готов к проверке")
-            if ready.get("error") == LOCAL_IMAGE_MISSING:
-                result["reason"] = LOCAL_IMAGE_MISSING
-            return result
-        if transport == "vless": result["prerequisite_tcp"] = ready.get("prerequisite_tcp")
-        if result.get("prerequisite_tcp") and result["prerequisite_tcp"].get("error"):
-            result["prerequisite_tcp"]["error"] = "Не удалось подключиться к TCP-порту VLESS"
-        report("entry", "ready")
+        for role, conn, cfg in zip(("exit", "entry"), (exit_conn, entry_conn), configs):
+            starting_role = role
+            report(role, "preparing")
+            process = await _start(conn, cfg)
+            processes.append((role, process))
+            ready = await _event(process)
+            if ready.get("event") != "ready":
+                result["failed_side"] = role
+                report(role, "failed", "error")
+                fallback = "Выход не готов к проверке" if role == "exit" else "Вход не готов к проверке"
+                reason = ready.get("error")
+                result["error"] = REASONS.get(reason, fallback) if isinstance(reason, str) else fallback
+                if reason == LOCAL_IMAGE_MISSING:
+                    result["reason"] = LOCAL_IMAGE_MISSING
+                    diagnostics[role] = _diagnostic("checking_image", LOCAL_IMAGE_MISSING)
+                else:
+                    diagnostics[role] = _diagnostic("setup", "unknown")
+                return result
+            if role == "exit":
+                configs[1]["receiver_port"] = ready["receiver_port"]
+            elif transport == "vless":
+                prerequisite = ready.get("prerequisite_tcp")
+                if isinstance(prerequisite, dict) and type(prerequisite.get("ok")) is bool:
+                    ok = prerequisite["ok"]
+                    result["prerequisite_tcp"] = {
+                        "ok": ok, "error": "" if ok else "Не удалось подключиться к TCP-порту VLESS",
+                    }
+            diagnostics[role] = _diagnostic("ready", "ok")
+            report(role, "ready")
         report("exit", "transferring")
         report("entry", "transferring")
         transferring = True
-        exit_process.stdin.write("go\n")
-        entry_process.stdin.write("go\n")
-        sent, received = await asyncio.gather(_event(entry_process), _event(exit_process))
-        result.update(verdict(sent, received))
+        active = []
+        for role, process in processes:
+            try:
+                process.stdin.write("go\n")
+            except Exception as exc:
+                diagnostics[role] = _diagnostic("start_transfer", _event_failure(exc))
+            else:
+                active.append((role, process))
+        events = await asyncio.gather(*(_transfer_result(process, role) for role, process in active))
+        measurements = {}
+        for (role, _), (record, diagnostic) in zip(active, events):
+            diagnostics[role] = diagnostic
+            if record:
+                measurements[role] = record
+        if measurements:
+            result.update(verdict(measurements.get("entry", {}), measurements.get("exit", {})))
+        else:
+            result["error"] = "Не удалось получить результаты временной проверки"
         if transport == "vless": result.update(entry_port=entry_port, exit_port=exit_port)
     except CleanupError:
         cleanup_failed.append(starting_role)
+        diagnostics[starting_role] = _diagnostic(starting_stage, "unknown")
         result["error"] = CLEANUP_ERROR
     except PrerequisiteError as exc:
+        diagnostics[starting_role] = _diagnostic(starting_stage, "unknown")
         result["error"] = str(exc)
-    except (OSError, ValueError, RuntimeError, TimeoutError):
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        diagnostics[starting_role] = _diagnostic(starting_stage, _event_failure(exc))
         result["error"] = "Не удалось подготовить или завершить временную проверку"
     except asyncio.CancelledError:
         cancelled = True

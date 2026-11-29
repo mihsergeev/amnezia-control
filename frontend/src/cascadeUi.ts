@@ -1,4 +1,5 @@
 import type { Cascade, CascadeEncryption, CascadeImageTransport, CascadeProbeProgress, CascadeRoute, CascadeSideProgress, CascadeTransport, CascadeTransportProbe, Server } from './api'
+import type { TransportProbeReport } from './cascadeWizardDiagnostics'
 
 export const DEFAULT_CASCADE_TRANSPORT: CascadeTransport = 'awg'
 
@@ -79,6 +80,7 @@ export type TransportProbeRow = {
   state: 'idle' | 'queued' | 'running' | 'preparing' | 'done' | 'error' | 'unavailable'
   result: CascadeTransportProbe | null
   error: string
+  report?: TransportProbeReport
 }
 export type TransportProbeRows = Record<CascadeTransport, TransportProbeRow>
 
@@ -102,7 +104,7 @@ export function newerProbeProgress(current: CascadeProbeProgress | null, next: C
 }
 
 export function progressElapsed(side: CascadeSideProgress | undefined, now: number): number | null {
-  if (!side?.started_at) return null
+  if (!side?.started_at || side.status === 'pending') return null
   const start = Date.parse(side.started_at)
   const end = side.status === 'running' ? now : Date.parse(side.updated_at ?? '')
   return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.floor((end - start) / 1000)) : null
@@ -112,7 +114,7 @@ export function probeRowTone(row: TransportProbeRow): 'ok' | 'bad' | 'run' | 'mu
   if (row.state === 'running' || row.state === 'preparing') return 'run'
   if (row.state === 'unavailable' || row.state === 'queued' || row.state === 'idle') return 'muted'
   if (row.state === 'error') return 'bad'
-  return row.result?.status === 'ok' && row.result.ok === true ? 'ok' : 'bad'
+  return (row.report ? row.report.status === 'ok' : row.result?.status === 'ok' && row.result.ok === true) ? 'ok' : 'bad'
 }
 
 // Each response is committed before the next request starts. Aborted requests
@@ -124,6 +126,7 @@ export async function runTransportProbes(
   errorText: (error: unknown) => string,
   prepareTransport?: CascadeImageTransport,
   selectedTransport?: CascadeTransport,
+  expectedRunId?: string,
 ): Promise<void> {
   for (const transport of prepareTransport ? [prepareTransport] : selectedTransport ? [selectedTransport] : PROBE_TRANSPORTS) {
     if (signal.aborted) return
@@ -131,7 +134,9 @@ export async function runTransportProbes(
     try {
       const result = await request(transport, signal)
       if (signal.aborted) return
-      if (result.transport !== transport || result.measurement !== transport) {
+      if (result?.transport !== transport || result.measurement !== transport
+        || expectedRunId !== undefined && result.run_id !== expectedRunId
+        || !['ok', 'failed', 'unavailable'].includes(result.status)) {
         update(transport, { state: 'error', result: null, error: errorText(null) })
       } else {
         update(transport, { state: result.status === 'unavailable' ? 'unavailable' : 'done', result, error: '' })

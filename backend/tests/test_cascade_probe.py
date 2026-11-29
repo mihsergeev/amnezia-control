@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import socket
@@ -42,8 +43,85 @@ def test_transfer_confirms_receiver_bytes_and_digest_without_rounding():
     verdict = cascade_probe.verdict(sent, result)
     assert verdict["ok"] is True
     assert verdict["bytes"] == cascade_probe.PAYLOAD_BYTES
+    assert verdict["receiver_reported"] is True
+    assert verdict["sent_bytes"] == cascade_probe.PAYLOAD_BYTES
     assert verdict["secs"] == sent["secs"] > 0
+    assert verdict["receiver_secs"] == result["receiver_secs"] > 0
     assert verdict["mbps"] > 0
+    assert (result["stage"], result["outcome"]) == ("receive", "ok")
+    assert (sent["stage"], sent["outcome"]) == ("acknowledgement", "ok")
+
+
+@pytest.mark.parametrize("stop,expected", [
+    (b"", "eof"), (TimeoutError(), "timeout"), (OSError("private detail"), "unknown"),
+])
+def test_receiver_preserves_payload_already_read_before_socket_stops(stop, expected):
+    worker = worker_namespace()
+    parts = iter([b"token", b"part", stop])
+    replies = []
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def settimeout(self, _seconds): pass
+        def sendall(self, data): replies.append(data)
+
+        def recv(self, _size):
+            part = next(parts)
+            if isinstance(part, Exception):
+                raise part
+            return part
+
+    listener = SimpleNamespace(settimeout=lambda _: None, accept=lambda: (Connection(), None))
+    record = worker["receive"](listener, b"token", 20)
+    assert (record["stage"], record["outcome"]) == ("receive", expected)
+    assert record["bytes"] == 4
+    assert replies[0] == b"READY"
+    acknowledgement = json.loads(replies[1])
+    assert acknowledgement["bytes"] == record["bytes"]
+    assert acknowledgement["sha256"] == hashlib.sha256(b"part").hexdigest()
+    assert "private detail" not in str(record)
+
+
+@pytest.mark.parametrize("clock,stop,stage,outcome", [
+    ([0, 0, 16_000_000_000, 19_000_000_000], b"", "send", "transfer_window_elapsed"),
+    ([0, 0, 19_000_000_000], b"", "acknowledgement", "eof"),
+    ([0, 0, 19_000_000_000], TimeoutError(), "acknowledgement", "timeout"),
+    ([0, 0, 19_000_000_000], OSError("private detail"), "acknowledgement", "unknown"),
+    ([0, 0, 19_000_000_000], b'{"bytes":20}\n', "acknowledgement", "unknown"),
+    ([0, 0, 19_000_000_000], json.dumps({"bytes": 20, "sha256": "0" * 64}).encode() + b"\n",
+     "acknowledgement", "integrity_mismatch"),
+])
+def test_sender_distinguishes_payload_window_from_ack_failure(clock, stop, stage, outcome):
+    worker = worker_namespace()
+    parts = iter([b"READY", stop])
+    timestamps = iter(clock)
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def settimeout(self, _seconds): pass
+        def connect(self, _address): pass
+        def sendall(self, _data): pass
+        def shutdown(self, _direction): pass
+
+        def send(self, data):
+            return 4 if outcome == "transfer_window_elapsed" else len(data)
+
+        def recv(self, _size):
+            part = next(parts)
+            if isinstance(part, Exception):
+                raise part
+            return part
+
+    worker["socket"] = SimpleNamespace(socket=Connection, SHUT_WR=1)
+    worker["time"] = SimpleNamespace(monotonic_ns=lambda: next(timestamps))
+    record = worker["send"]("127.0.0.1", 1, b"token", 20)
+    assert (record["stage"], record["outcome"]) == (stage, outcome)
+    assert record["secs"] == 19
+    assert record["sent"] == (4 if outcome == "transfer_window_elapsed" else 20)
+    assert record["bytes"] == (20 if outcome == "integrity_mismatch" else None)
+    assert "private detail" not in str(record)
 
 
 @pytest.mark.parametrize("count", [0, 2 * 1024 * 1024, cascade_probe.PAYLOAD_BYTES - 1])
@@ -390,6 +468,43 @@ async def test_setup_unavailable_is_not_a_fake_transport_measurement(monkeypatch
     assert result["reason"] == "local_image_missing"
 
 
+@pytest.mark.parametrize("failed_side", ["entry", "exit"])
+async def test_vless_missing_local_image_reports_actual_role_and_readiness(
+    client, auth_headers, session_factory, monkeypatch, failed_side,
+):
+    entry, exit_ = await add_servers(session_factory)
+    mock_pair(monkeypatch)
+    workers = {
+        role: Process([{"event": "unavailable", "error": "local_image_missing"} if role == failed_side
+                       else {"event": "ready", "receiver_port": 43123}, {"event": "cleanup", "ok": True}])
+        for role in ("entry", "exit")
+    }
+    started = []
+
+    async def start(_conn, config):
+        started.append(config["role"])
+        return workers[config["role"]]
+
+    async def port(*args): return 43123
+
+    monkeypatch.setattr(cascade_probe, "_start", start)
+    monkeypatch.setattr(cascade_probe, "_port", port)
+    response = await client.post("/api/cascades/probe-transport", headers=auth_headers,
+                                 json={"entry_id": entry, "exit_id": exit_, "transport": "vless"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["reason"] == "local_image_missing" and result["failed_side"] == failed_side
+    assert result["status"] == "unavailable" and result["ok"] is None
+    assert result["bytes"] == 0 and result["sent_bytes"] is None and result["receiver_secs"] is None
+    assert result["receiver_reported"] is False
+    assert result["diagnostics"][failed_side] == {"stage": "checking_image", "outcome": "local_image_missing"}
+    expected = {"stage": "setup", "outcome": "not_started"} if failed_side == "exit" else {
+        "stage": "ready", "outcome": "ok"}
+    assert result["diagnostics"]["entry" if failed_side == "exit" else "exit"] == expected
+    assert started == (["exit"] if failed_side == "exit" else ["exit", "entry"])
+    assert all(not worker.started.is_set() for worker in workers.values())
+
+
 def test_docker_daemon_error_is_not_reported_as_missing_image():
     worker = worker_namespace()
     def command(args):
@@ -403,10 +518,12 @@ async def test_opt_in_prepares_both_nodes_before_starting_measurement(monkeypatc
     size = cascade_probe.PAYLOAD_BYTES
     nodes = [object(), object()]
     processes = iter([
-        Process([{"event": "ready", "receiver_port": 43123}, {"event": "result", "bytes": size},
+        Process([{"event": "ready", "receiver_port": 43123},
+                 {"event": "result", "bytes": size, "stage": "receive", "outcome": "ok"},
                  {"event": "cleanup", "ok": True}]),
         Process([{"event": "ready"}, {"event": "result", "bytes": size, "sent": size,
-                                      "secs": 0.2, "digest_matches": True}, {"event": "cleanup", "ok": True}]),
+                                      "secs": 0.2, "digest_matches": True, "stage": "acknowledgement", "outcome": "ok"},
+                 {"event": "cleanup", "ok": True}]),
     ])
     prepared = set()
     mirror = "registry.example.test/images/xray"
@@ -502,9 +619,10 @@ async def test_cancelling_preparation_closes_stdin_and_waits_for_worker():
 async def test_cleanup_failure_retains_full_measurement_and_identifies_side(monkeypatch):
     size = cascade_probe.PAYLOAD_BYTES
     exit_ = Process([{"event": "ready", "receiver_port": 43123},
-                     {"event": "result", "bytes": size}, {"event": "cleanup", "ok": False}])
+                     {"event": "result", "bytes": size, "stage": "receive", "outcome": "ok"},
+                     {"event": "cleanup", "ok": False}])
     entry = Process([{"event": "ready"}, {"event": "result", "bytes": size,
-                       "sent": size, "secs": 0.2, "digest_matches": True},
+                       "sent": size, "secs": 0.2, "digest_matches": True, "stage": "acknowledgement", "outcome": "ok"},
                      {"event": "cleanup", "ok": True}])
     writes = []
     for role, process in (("exit", exit_), ("entry", entry)):
@@ -607,6 +725,30 @@ async def test_transport_api_requires_jwt_and_rejects_unknown_transport(client, 
     body.update(transport="gre", prepare_missing_image=True)
     assert (await client.post("/api/cascades/probe-transport", json=body,
                               headers=auth_headers)).status_code == 422
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_probe_support_event_uses_observed_failure(client, auth_headers, session_factory, monkeypatch, missing):
+    entry, exit_ = await add_servers(session_factory)
+    mock_pair(monkeypatch)
+    transport = "vless" if missing else "awg"
+    result = measured(transport) | {"status": "failed", "ok": False, "bytes": 12345, "error": "synthetic detail"}
+    if missing:
+        result.update(status="unavailable", ok=None, bytes=0, failed_side="exit", reason="local_image_missing")
+
+    async def run(*args, **kwargs):
+        return result
+
+    monkeypatch.setattr(cascade_probe, "run", run)
+    response = await client.post("/api/cascades/probe-transport", headers=auth_headers,
+                                 json={"entry_id": entry, "exit_id": exit_, "transport": transport})
+    assert response.status_code == 200, response.text
+    events = (await client.get("/api/debug-logs", headers=auth_headers)).json()["events"]
+    code = "dependency_missing" if missing else "partial_transfer"
+    event, = [e for e in events if e["operation"] == "probe" and e["code"] == code]
+    assert event["server_id"] == (exit_ if missing else entry)
+    assert event["stage"] == ("prepare" if missing else "verify")
+    assert "synthetic detail" not in str(events)
 
 
 @pytest.mark.parametrize("prepare", [{}, {"prepare_missing_image": True}])
@@ -1334,6 +1476,58 @@ async def test_transfer_exception_does_not_report_successful_sides_after_cleanup
     assert all(process.started.is_set() for process in processes)
     assert all(side["status"] == "error" and side["stage"] == "failed"
                for side in snapshot["sides"].values())
+
+
+@pytest.mark.parametrize("missing_side,missing_outcome,acknowledged", [
+    ("entry", "timeout", None), ("exit", "eof", 4096), ("exit", "eof", None),
+])
+async def test_transfer_keeps_other_worker_observations_after_result_is_lost(
+    monkeypatch, missing_side, missing_outcome, acknowledged,
+):
+    workers = {
+        "entry": Process([{"event": "ready"}, {"event": "result", "stage": "acknowledgement",
+                          "outcome": "ok" if acknowledged is not None else "eof", "sent": 8192,
+                          "bytes": acknowledged, "secs": 19, "receiver_secs": 15 if acknowledged else None},
+                          {"event": "cleanup", "ok": True}]),
+        "exit": Process([{"event": "ready", "receiver_port": 43123}, {"event": "result", "stage": "receive",
+                         "outcome": "timeout", "bytes": 4096, "receiver_secs": 15}, {"event": "cleanup", "ok": True}]),
+    }
+    worker = workers[missing_side]
+
+    async def read_with_failure():
+        line = await worker.readline()
+        if json.loads(line).get("event") == "result":
+            if missing_outcome == "timeout":
+                raise TimeoutError("private detail")
+            return ""
+        return line
+
+    worker.stdout.readline = read_with_failure
+
+    async def start(_, config):
+        return workers[config["role"]]
+
+    monkeypatch.setattr(cascade_probe, "_start", start)
+    result = await cascade_probe.run(None, None, "203.0.113.10", "203.0.113.20", "gre")
+    observed = missing_side == "entry" or acknowledged is not None
+    assert result["diagnostics"][missing_side] == {"stage": "worker_result", "outcome": missing_outcome}
+    assert result["ok"] is False and result["status"] == "failed"
+    assert result["receiver_reported"] is observed
+    assert result["bytes"] == (4096 if observed else 0)
+    assert result["receiver_secs"] == (15 if observed else None)
+    assert result["sent_bytes"] == (8192 if missing_side == "exit" else None)
+    assert "cleanup_failed" not in result and "private detail" not in str(result)
+
+
+async def test_unknown_worker_diagnostic_cannot_pass_or_expose_untrusted_printed_fields():
+    size = cascade_probe.PAYLOAD_BYTES
+    process = Process([{"event": "result", "stage": "private stage", "outcome": "ok", "bytes": size,
+                       "sent": size, "digest_matches": True, "printed": "private log"}])
+    process.started.set()
+    record, diagnostic = await cascade_probe._transfer_result(process, "entry")
+    assert diagnostic == {"stage": "worker_result", "outcome": "unknown"}
+    assert "private" not in str((record, diagnostic))
+    assert cascade_probe.verdict(record, {"bytes": size, "outcome": "ok"})["ok"] is False
 
 
 @pytest.mark.parametrize("reserved_exit", [False, True])

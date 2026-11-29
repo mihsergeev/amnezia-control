@@ -48,6 +48,7 @@ SUMMARIES = {
     "conflict": "Обнаружен конфликт состояния",
     "permission": "Недостаточно прав для операции",
     "integrity": "Операция завершена не полностью или нарушена целостность",
+    "partial_transfer": "Выход получил только часть тестовых данных",
     "unexpected": "Непредвиденная ошибка операции",
 }
 # Classification is deliberately lossy. Matching text only selects a fixed code.

@@ -1065,6 +1065,13 @@ class CascadeTransportProgressOut(BaseModel):
     sides: dict[Literal["entry", "exit"], CascadeSideProgress]
 
 
+class CascadeTransportDiagnostic(BaseModel):
+    stage: Literal["checking_port", "preparing_image", "setup", "checking_image", "ready", "start_transfer",
+                   "connect", "accept", "handshake", "send", "receive", "acknowledgement", "worker_result"]
+    outcome: Literal["ok", "not_started", "local_image_missing", "timeout", "transfer_window_elapsed",
+                     "eof", "unknown", "integrity_mismatch"]
+
+
 class CascadeTransportProbeOut(BaseModel):
     address_family: Literal["ipv4", "ipv6"] = "ipv4"
     transport: Literal["awg", "vless", "gre"]
@@ -1078,6 +1085,10 @@ class CascadeTransportProbeOut(BaseModel):
     bytes: int = 0
     secs: float | None = None
     mbps: float | None = None
+    sent_bytes: int | None = None
+    receiver_secs: float | None = None
+    receiver_reported: bool | None = None
+    diagnostics: dict[Literal["entry", "exit"], CascadeTransportDiagnostic] = Field(default_factory=dict)
     error: str = ""
     reason: Literal["local_image_missing"] | None = None
     entry_ip: str
