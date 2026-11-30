@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.99] - 2026-11-30
+
+- List, issue, download, revoke, pause and resume AmneziaWG 3.0 and 3.1 clients through `/api/v1/servers/{server_id}/awg3/clients` with a server-scoped API key (#85).
+- Use the existing `/api/v1/servers/{server_id}/clients` path for AmneziaWG when both protocols run on the same server. The AWG3 path uses the panel's container detection.
+- Let the bundled reverse proxy wait for the AWG3 API operations to finish and forward each request without retrying it.
+
 ## [0.84.98] - 2026-11-29
 
 - Create a one-time diagnostic link and run a browser check from the VPN client's device within 60 seconds.

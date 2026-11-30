@@ -367,22 +367,53 @@ The `ACONTROL_PG_*` defaults suit a small cloud VM; raise them on a bigger host.
 ## Integration API
 
 Other systems (a billing panel, your own portal) can manage AmneziaWG clients over
-a versioned HTTP API at `/api/v1`. Interactive docs: **`/api/docs`** (set
-`ACONTROL_API_DOCS=0` in `.env` to turn off Swagger/OpenAPI; the API itself keeps working).
+a versioned HTTP API at `/api/v1`. Interactive docs are at **`/api/docs`** and the
+OpenAPI schema is at **`/api/openapi.json`**. Set `ACONTROL_API_DOCS=0` in `.env`
+to turn off Swagger/OpenAPI while keeping the API enabled.
 
-Create a key in the panel under **API keys**. It is shown once — store it right
-away, only a hash is kept. A key can read private client configs, so use
-**Edit** in the key list to limit it to the servers it needs and give it an expiry
-date; other servers return 404 for it. Send it in the `X-API-Key` header:
+Create a **Client operations** key (`clients` scope) in the panel under **API keys**.
+It is shown once and only a hash is kept. Use **Edit** to limit it to the servers
+it needs and give it an expiry date. Send it in the `X-API-Key` header.
+`GET /api/v1/servers` lists the available server IDs. Requests for servers
+outside the key's scope return `404`.
+
+Choose the client path for the protocol running on the server:
+
+- AmneziaWG (the existing integration path) uses `/api/v1/servers/{server_id}/clients`.
+- AmneziaWG 3 (3.0 and 3.1) uses `/api/v1/servers/{server_id}/awg3/clients`.
+
+Use the corresponding path when both protocols run on one server. AWG3 uses the
+same container detection as the panel. A standard `amnezia-awg3` container
+needs no renaming. Live AWG3 operations return `409` if the panel cannot detect
+a running AWG3 container.
+
+| Method | Path after the client path | Result |
+| --- | --- | --- |
+| `GET` | No suffix | `200` with active and paused clients. `has_config` indicates a stored profile. |
+| `POST` | No suffix | `201` with `client` (including `public_key`), `config` and `config_amnezia`. Send JSON with `name` and optional `expires_at` (an ISO 8601 timestamp). |
+| `GET` | `/config?public_key=…` | `200` with `name`, `config` and `config_amnezia`, or `404` if the panel has no stored profile. |
+| `DELETE` | `?public_key=…` | `204`, including on a repeated revocation. |
+| `POST` | `/pause?public_key=…` | `204`. |
+| `POST` | `/resume?public_key=…` | `204`. The previous profile works again. |
+
+URL-encode `public_key` (base64 can contain `/`, `+` and `=`). `config` is the
+`.conf` text and `config_amnezia` is the `vpn://` link. Both contain private
+client credentials. For AWG3, both responses include `Cache-Control: no-store`.
+
+To issue an AWG3 client, set `PANEL_URL` to the panel's HTTPS URL and set
+`SERVER_ID` and `API_KEY`. The example prints the response file's name only.
 
 ```bash
-curl -H "X-API-Key: ack_..." https://panel.example.com/api/v1/servers
-
-# issue a client -> returns the .conf text and a vpn:// link
-curl -X POST -H "X-API-Key: ack_..." -H "Content-Type: application/json"   -d '{"name": "alice"}'   https://panel.example.com/api/v1/servers/1/clients
-
-# revoke (public key is base64 -> url-encode it)
-curl -X DELETE -H "X-API-Key: ack_..."   "https://panel.example.com/api/v1/servers/1/clients?public_key=abc%2Fdef%3D"
+(
+  set +x
+  : "${PANEL_URL:?}" "${SERVER_ID:?}" "${API_KEY:?}"
+  umask 077
+  response_file=$(mktemp ./awg3-client.XXXXXX) || exit
+  printf 'X-API-Key: %s\n' "$API_KEY" | curl -q --fail --silent --show-error \
+    -H @- -H 'Content-Type: application/json' --data '{"name":"test-client"}' \
+    --output "$response_file" "${PANEL_URL%/}/api/v1/servers/$SERVER_ID/awg3/clients" &&
+    printf '%s\n' "$response_file"
+)
 ```
 
 A key's permissions are deliberately narrow: it may list servers and issue,

@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import pytest
 from sqlalchemy import select
 
@@ -41,7 +43,9 @@ async def test_awg_config_and_revoke_do_not_cross_protocols(
         return awg.AwgState(container="amnezia-awg2", interface="awg0", address="10.8.1.0/24",
                             listen_port=47180, server_public_key="", endpoint="", clients=[])
     monkeypatch.setattr(awg, "read_state", state)
-    if path == "awg3": monkeypatch.setattr(module, "_state", state)
+    if path == "awg3":
+        monkeypatch.setattr(module, "_state", state)
+        monkeypatch.setattr(awg, "client_changes", lambda *_: nullcontext())
     if path == "awg-legacy": monkeypatch.setattr(module, "_legacy_state", state)
     monkeypatch.setattr(awg, "revoke_client", done)
     r = await client.post(f"/api/servers/{sid}/{path}/revoke", headers=auth_headers,

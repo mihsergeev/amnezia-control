@@ -53,6 +53,8 @@ async def test_create_list_edit_clear_roundtrip_preserves_identity_and_config(
         monkeypatch.setattr(awg, "read_state", AsyncMock(return_value=state))
         monkeypatch.setattr(awg3, "_state", AsyncMock(return_value=state))
         monkeypatch.setattr(awg_legacy, "_legacy_state", AsyncMock(return_value=state))
+        if protocol == "awg3":
+            monkeypatch.setattr(awg, "client_changes", connection)
         issue = AsyncMock(return_value=(peer, profile))
         monkeypatch.setattr(awg, "create_client", issue)
     elif protocol in ("wireguard", "openvpn-native"):

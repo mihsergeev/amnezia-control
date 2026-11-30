@@ -13,10 +13,13 @@ API-ключ в заголовке `X-API-Key` (см. app/apikeys.py), НЕ по
 слэш из ключа развалил бы маршрут.
 """
 
-from fastapi import APIRouter, HTTPException, Query, status
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import delete, select
 
 from app import client_metadata, audit, awg, client_endpoint, limits, nodelock, pausestore
+from app.api import awg3
 from app.api.awg import (
     _amnezia_link,
     _connect,
@@ -59,11 +62,14 @@ async def list_servers(client: ApiClient, session: SessionDep) -> list[Server]:
     return [s for s in rows if client.allows(s.id)]
 
 
-async def _server(client, server_id: int, session) -> Server:
-    """Сервер по id, если ключу он разрешен. Чужой сервер для ключа - 404, как
-    несуществующий: ключ не должен узнавать, какие еще серверы есть в панели."""
+def _require_server_access(client, server_id: int) -> None:
+    """Одинаковый ответ 404 для недоступного и отсутствующего сервера."""
     if not client.allows(server_id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+
+
+async def _server(client, server_id: int, session) -> Server:
+    _require_server_access(client, server_id)
     return await _get_or_404(server_id, session)
 
 
@@ -272,3 +278,84 @@ async def resume_client(
     await pausestore.drop(session, server_id, "awg", public_key)
     await session.commit()
     await audit.record(session, _actor(client), "awg_resume", server.name, rec["name"])
+
+
+@asynccontextmanager
+async def _awg3_server(client, server_id: int, session):
+    _require_server_access(client, server_id)
+    async with nodelock.hold(awg3.PROTO, server_id):
+        yield await _get_or_404(server_id, session)
+
+
+@router.get(
+    "/servers/{server_id}/awg3/clients",
+    response_model=list[AwgClientOut],
+    summary="Список клиентов AmneziaWG 3.x",
+)
+async def list_awg3_clients(server_id: int, client: ApiClient, session: SessionDep) -> list[dict]:
+    """Живые пиры AmneziaWG 3.x и клиенты на паузе."""
+    async with _awg3_server(client, server_id, session) as server:
+        _, clients = await awg3.read_clients(server, session)
+    return clients
+
+
+@router.post(
+    "/servers/{server_id}/awg3/clients",
+    response_model=CreateClientResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Выдать клиента AmneziaWG 3.x",
+)
+async def issue_awg3_client(
+    server_id: int, body: CreateClientRequest, client: ApiClient, session: SessionDep, response: Response,
+) -> CreateClientResponse:
+    """Создаёт пира и возвращает .conf и ссылку `vpn://`. Конфиг хранится в панели."""
+    response.headers["Cache-Control"] = "no-store"
+    async with _awg3_server(client, server_id, session) as server:
+        return await awg3.issue_client(server, body, _actor(client), session)
+
+
+@router.get(
+    "/servers/{server_id}/awg3/clients/config",
+    response_model=ConfigTextResponse,
+    summary="Забрать выданный конфиг AmneziaWG 3.x",
+)
+async def get_awg3_config(
+    server_id: int, client: ApiClient, session: SessionDep, response: Response, public_key: str = _PK,
+) -> ConfigTextResponse:
+    """Возвращает сохранённый конфиг AmneziaWG 3.x. Если конфиг отсутствует, возвращает 404."""
+    response.headers["Cache-Control"] = "no-store"
+    async with _awg3_server(client, server_id, session) as server:
+        return await awg3.stored_config(server, public_key, session)
+
+
+@router.delete(
+    "/servers/{server_id}/awg3/clients",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Отозвать клиента AmneziaWG 3.x",
+)
+async def revoke_awg3_client(server_id: int, client: ApiClient, session: SessionDep, public_key: str = _PK) -> None:
+    """Снимает пира и удаляет сохранённый конфиг. Повторный вызов возвращает 204."""
+    async with _awg3_server(client, server_id, session) as server:
+        await awg3.revoke_peer(server, public_key, _actor(client), session)
+
+
+@router.post(
+    "/servers/{server_id}/awg3/clients/pause",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Приостановить клиента AmneziaWG 3.x",
+)
+async def pause_awg3_client(server_id: int, client: ApiClient, session: SessionDep, public_key: str = _PK) -> None:
+    """Снимает пира с ноды и сохраняет за ним конфиг и IP."""
+    async with _awg3_server(client, server_id, session) as server:
+        await awg3.pause_peer(server, public_key, _actor(client), session)
+
+
+@router.post(
+    "/servers/{server_id}/awg3/clients/resume",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Возобновить клиента AmneziaWG 3.x",
+)
+async def resume_awg3_client(server_id: int, client: ApiClient, session: SessionDep, public_key: str = _PK) -> None:
+    """Возвращает пира на ноду с прежними ключом и IP."""
+    async with _awg3_server(client, server_id, session) as server:
+        await awg3.resume_peer(server, public_key, _actor(client), session)

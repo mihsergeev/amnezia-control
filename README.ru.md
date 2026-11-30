@@ -305,23 +305,54 @@ docker network inspect caddy -f '{{(index .IPAM.Config 0).Gateway}}'
 ## Интеграционный API
 
 Внешние системы (биллинг, свой портал) могут управлять клиентами AmneziaWG через
-версионированный HTTP API `/api/v1`. Интерактивная документация: **`/api/docs`**
+версионированный HTTP API `/api/v1`. Интерактивная документация доступна по
+**`/api/docs`**, схема OpenAPI по **`/api/openapi.json`**
 (`ACONTROL_API_DOCS=0` в `.env` выключает Swagger/OpenAPI, сам API продолжает работать).
 
-Ключ создаётся в панели в разделе **API-ключи**. Он показывается один раз —
-сохраните сразу, в базе лежит только хэш. Ключ читает приватные конфиги
-клиентов, поэтому кнопкой **Изменить** в списке ограничьте его нужными серверами
-и задайте срок, остальные серверы для него отвечают 404. Передается в заголовке
-`X-API-Key`:
+В разделе **API-ключи** создайте ключ **Клиентские операции** (`clients`).
+Он показывается один раз, в базе хранится только хэш. Кнопкой **Изменить**
+ограничьте ключ нужными серверами и задайте срок действия. Передавайте его в
+заголовке `X-API-Key`. `GET /api/v1/servers` возвращает список доступных серверов
+с их ID. Серверы вне области действия ключа отвечают `404`.
+
+Выберите путь к клиентам для нужного протокола:
+
+- AmneziaWG (прежний путь интеграции) использует `/api/v1/servers/{server_id}/clients`.
+- AmneziaWG 3 (3.0 и 3.1) использует `/api/v1/servers/{server_id}/awg3/clients`.
+
+Если на сервере работают оба протокола, используйте путь нужного протокола.
+API использует тот же поиск контейнеров AWG3, что и панель. Штатный контейнер
+`amnezia-awg3` переименовывать не требуется. Если запущенный контейнер AWG3 не
+определился, операции на ноде возвращают `409`.
+
+| Метод | Дополнение к пути клиентов | Результат |
+| --- | --- | --- |
+| `GET` | Без дополнения | `200`, список активных и приостановленных клиентов. `has_config` показывает, сохранён ли профиль. |
+| `POST` | Без дополнения | `201`, поля `client` (с `public_key`), `config` и `config_amnezia`. В теле запроса JSON с `name` и необязательным `expires_at` (время в формате ISO 8601). |
+| `GET` | `/config?public_key=…` | `200`, поля `name`, `config` и `config_amnezia`. Если профиль не сохранён в панели, ответ `404`. |
+| `DELETE` | `?public_key=…` | `204`, в том числе при повторном отзыве. |
+| `POST` | `/pause?public_key=…` | `204`. |
+| `POST` | `/resume?public_key=…` | `204`. Выданный ранее профиль снова работает. |
+
+Параметр `public_key` должен быть в URL-кодировке (base64 может содержать `/`, `+`
+и `=`). В `config` возвращается текст `.conf`, в `config_amnezia` ссылка `vpn://`.
+Оба поля содержат приватные данные клиента. Ответы AWG3 с конфигом передают
+`Cache-Control: no-store`.
+
+Для выдачи клиента AWG3 укажите HTTPS-адрес панели в `PANEL_URL` и задайте
+`SERVER_ID` и `API_KEY`. Команда выведет только имя файла с ответом.
 
 ```bash
-curl -H "X-API-Key: ack_..." https://panel.example.com/api/v1/servers
-
-# выдать клиента -> вернёт текст .conf и ссылку vpn://
-curl -X POST -H "X-API-Key: ack_..." -H "Content-Type: application/json"   -d '{"name": "alice"}'   https://panel.example.com/api/v1/servers/1/clients
-
-# отозвать (public key — base64, его нужно url-кодировать)
-curl -X DELETE -H "X-API-Key: ack_..."   "https://panel.example.com/api/v1/servers/1/clients?public_key=abc%2Fdef%3D"
+(
+  set +x
+  : "${PANEL_URL:?}" "${SERVER_ID:?}" "${API_KEY:?}"
+  umask 077
+  response_file=$(mktemp ./awg3-client.XXXXXX) || exit
+  printf 'X-API-Key: %s\n' "$API_KEY" | curl -q --fail --silent --show-error \
+    -H @- -H 'Content-Type: application/json' --data '{"name":"test-client"}' \
+    --output "$response_file" "${PANEL_URL%/}/api/v1/servers/$SERVER_ID/awg3/clients" &&
+    printf '%s\n' "$response_file"
+)
 ```
 
 Права ключа намеренно узкие: список серверов и операции с клиентами (выдать,

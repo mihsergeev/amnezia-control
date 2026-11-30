@@ -16,6 +16,8 @@ async def set_limit(
     client_id: str,
     name: str,
     expires_at: datetime | None,
+    *,
+    commit: bool = True,
 ) -> None:
     """Устанавливает срок (None → снимает ограничение)."""
     async with nodelock.hold(protocol, server_id):
@@ -36,7 +38,8 @@ async def set_limit(
                     expires_at=expires_at,
                 )
             )
-        await session.commit()
+        if commit:
+            await session.commit()
 
 
 async def limits_map(

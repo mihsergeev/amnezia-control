@@ -10,9 +10,10 @@ from app.models import AwgNote
 
 
 async def set_note(
-    session: AsyncSession, server_id: int, protocol: str, client_id: str, note: str
+    session: AsyncSession, server_id: int, protocol: str, client_id: str, note: str,
+    *, commit: bool = True,
 ) -> None:
-    """Upsert заметки (пустая строка — удаляет). Коммитит сам."""
+    """Upsert заметки. Пустая строка удаляет заметку."""
     await session.execute(
         delete(AwgNote).where(
             AwgNote.server_id == server_id,
@@ -27,7 +28,8 @@ async def set_note(
                 public_key=client_id, note=note,
             )
         )
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 async def notes_map(

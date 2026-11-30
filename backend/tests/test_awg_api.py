@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 import httpx
@@ -213,6 +214,8 @@ async def test_reissue_paused_client_with_occupied_address(
         monkeypatch.setattr(module, read, lambda *_: _wrap(state))
     else:
         monkeypatch.setattr(awg, "read_state", lambda *_: _wrap(state))
+    if protocol == "awg3":
+        monkeypatch.setattr(awg, "client_changes", lambda *_: nullcontext())
 
     async def issue(conn, st, name, dns, fixed_ip=None, reserved=None):
         assert fixed_ip is None

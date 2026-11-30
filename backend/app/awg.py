@@ -8,6 +8,7 @@
 публичный ключ клиента — приватный кладётся лишь в скачиваемый конфиг.
 """
 
+import asyncio
 import base64
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import re
 import shlex
 import struct
 import zlib
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import asyncssh
@@ -258,9 +260,8 @@ async def read_awg_conf(
 ) -> str:
     """Читает текст awg0.conf из контейнера (для сборки full-access объекта)."""
     interface_name = _safe_interface(interface_name)
-    return await _run(
-        conn, _docker_exec(container, f"cat {AWG_DIR}/{interface_name}.conf")
-    )
+    command = _docker_exec(container, f"cat {AWG_DIR}/{interface_name}.conf")
+    return await _run(conn, command, sensitive_output=True)
 
 
 def _conf_header(line: str) -> str:
@@ -371,9 +372,17 @@ def _docker_exec(container: str, inner: str, interactive: bool = False) -> str:
     return _DOCKER + f"$DOCKER exec {flag}{shlex.quote(container)} sh -c {shlex.quote(inner)}"
 
 
-async def _run(conn: asyncssh.SSHClientConnection, cmd: str, *, stdin: str | None = None):
+async def _run(
+    conn: asyncssh.SSHClientConnection,
+    cmd: str,
+    *,
+    stdin: str | None = None,
+    sensitive_output: bool = False,
+):
     result = await conn.run(cmd, input=stdin, check=False)
     if result.exit_status != 0:
+        if sensitive_output:
+            raise AwgError(f"Не удалось прочитать данные AmneziaWG (код {result.exit_status})")
         err = (result.stderr or "").strip() or (result.stdout or "").strip()
         raise AwgError(err or f"команда завершилась с кодом {result.exit_status}")
     return result.stdout or ""
@@ -471,6 +480,7 @@ async def read_state(
             f"printf '\\n===TABLE===\\n'; cat {AWG_DIR}/clientsTable; "
             f"printf '\\n===DUMP===\\n'; wg show {interface_name} dump",
         ),
+        sensitive_output=True,
     )
     conf_text = _section(bundle, "CONF")
     server_pub = _section(bundle, "PUB").strip()
@@ -616,9 +626,8 @@ async def create_client(
 
     # Проверяем данные ноды до добавления пира: ошибка конфига не должна
     # оставлять на сервере клиента, который не получил свой приватный ключ.
-    psk = (await _run(conn, _docker_exec(
-        state.container, f"cat {AWG_DIR}/wireguard_psk.key"
-    ))).strip()
+    psk_command = _docker_exec(state.container, f"cat {AWG_DIR}/wireguard_psk.key")
+    psk = (await _run(conn, psk_command, sensitive_output=True)).strip()
     config = build_client_config(
         client_private=client_priv,
         address=ip,
@@ -630,16 +639,15 @@ async def create_client(
         server_subnet=state.address,
     )
 
-    # PSK читаем на ноде, чтобы не гонять секрет через панель
+    # Скрываем PSK от аргументов команды и вывода SSH.
     inner = (
         f'PSK=$(cat {AWG_DIR}/wireguard_psk.key); '
         f"wg set {state.interface} peer {shlex.quote(client_pub)} "
         f"preshared-key {AWG_DIR}/wireguard_psk.key allowed-ips {ip}/32 && "
         f"printf '\\n[Peer]\\nPublicKey = %s\\nPresharedKey = %s\\nAllowedIPs = %s/32\\n' "
-        f'{shlex.quote(client_pub)} "$PSK" {ip} >> {AWG_DIR}/{state.interface}.conf && '
-        f"printf '%s' \"$PSK\""
+        f'{shlex.quote(client_pub)} "$PSK" {ip} >> {AWG_DIR}/{state.interface}.conf'
     )
-    psk = (await _run(conn, _docker_exec(state.container, inner))).strip()
+    await _run(conn, _docker_exec(state.container, inner), sensitive_output=True)
 
     await _append_to_table(conn, state, client_pub, name, ip, table)
 
@@ -687,6 +695,92 @@ async def _write_table(conn, container, data: list) -> None:
     # завершающий \n обязателен: без него разбор секций при следующем чтении рвётся
     payload = json.dumps(data, indent=4, ensure_ascii=False) + "\n"
     await _write_file(conn, container, f"{AWG_DIR}/clientsTable", payload)
+
+
+async def _read_client_file(conn, container: str, path: str, *, optional: bool) -> str | None:
+    command = f"cat {path}"
+    if optional:
+        command = f"if [ -e {path} ]; then printf '1'; {command}; fi"
+    content = await _run(conn, _docker_exec(container, command))
+    if optional:
+        return content[1:] if content else None
+    return content
+
+
+def _restore_live_profile(before: str, after: str) -> str | None:
+    original_interface, original = parse_conf(before)
+    interface, current = parse_conf(after)
+    if not original_interface.get("PrivateKey") or original_interface != interface:
+        raise AwgError("Работающий интерфейс изменился во время операции")
+    current_peers = {p["PublicKey"]: p for p in current}
+    restored_peers = {p["PublicKey"]: p for p in original}
+    for key in restored_peers.keys() & current_peers.keys():
+        # A peer may have roamed while the operation was running.
+        peer = restored_peers[key]
+        peer.pop("Endpoint", None)
+        if "Endpoint" in current_peers[key]:
+            peer["Endpoint"] = current_peers[key]["Endpoint"]
+    if restored_peers == current_peers:
+        return None
+    sections = [("Interface", interface)]
+    sections.extend(("Peer", peer) for peer in restored_peers.values())
+    return "\n".join(
+        f"[{section}]\n" + "".join(f"{key} = {value}\n" for key, value in params.items())
+        for section, params in sections
+    )
+
+
+@asynccontextmanager
+async def client_changes(conn: asyncssh.SSHClientConnection, state: AwgState):
+    """Restore the AWG client files and live peers if the operation fails."""
+    container, interface = state.container, _safe_interface(state.interface)
+    files = ((f"{AWG_DIR}/{interface}.conf", False), (f"{AWG_DIR}/clientsTable", True))
+    show = _docker_exec(container, f"wg showconf {interface}")
+    try:
+        snapshots = [
+            await _read_client_file(conn, container, path, optional=optional)
+            for path, optional in files
+        ]
+        runtime = await _run(conn, show)
+        if not parse_conf(runtime)[0].get("PrivateKey"):
+            raise AwgError("Не удалось прочитать живой конфиг")
+    except Exception:
+        # A failed remote read can contain partial output with private keys.
+        raise AwgError("Не удалось сохранить исходное состояние клиентов AmneziaWG") from None
+    try:
+        yield
+    except BaseException:
+        try:
+            async with asyncio.timeout(15):
+                await _rollback_client_changes(conn, container, interface, files, snapshots, runtime, show)
+        except Exception:
+            raise AwgError("Не удалось подтвердить откат изменения клиента AmneziaWG") from None
+        raise
+
+
+async def _rollback_client_changes(conn, container, interface, files, snapshots, runtime, show):
+    # A failure restoring one file must not prevent restoring the other and live peers.
+    failed = False
+    for (path, optional), previous in zip(files, snapshots, strict=True):
+        try:
+            current = await _read_client_file(conn, container, path, optional=optional)
+            if current == previous:
+                continue
+            if previous is None:
+                await _run(conn, _docker_exec(container, f"rm -f {path}"))
+            else:
+                await _write_file(conn, container, path, previous)
+        except Exception:
+            failed = True
+    profile = _restore_live_profile(runtime, await _run(conn, show))
+    if profile is not None:
+        await _run(conn, _docker_exec(
+            container, f"wg syncconf {interface} /dev/stdin", interactive=True
+        ), stdin=profile)
+        if _restore_live_profile(runtime, await _run(conn, show)) is not None:
+            raise AwgError("Не удалось восстановить живой профиль AmneziaWG")
+    if failed:
+        raise AwgError("Не удалось восстановить файлы клиентов AmneziaWG")
 
 
 async def _append_to_table(conn, state, pub, name, ip, data: list | None = None) -> None:
@@ -769,7 +863,7 @@ async def revoke_client(
         _docker_exec(container, f"wg set {interface} peer {shlex.quote(public_key)} remove"),
     )
     # убираем из конфига
-    conf = await _run(conn, _docker_exec(container, f"cat {AWG_DIR}/{interface}.conf"))
+    conf = await read_awg_conf(conn, container, interface)
     new_conf = remove_peer_from_conf(conf, public_key)
     await _write_file(conn, container, f"{AWG_DIR}/{interface}.conf", new_conf)
     # убираем из clientsTable

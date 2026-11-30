@@ -176,7 +176,7 @@ def _amnezia_link(
     )
 
 
-async def build_client_list(session, server_id: int, state) -> list[dict]:
+async def build_client_list(session, server_id: int, state, protocol: str = "awg") -> list[dict]:
     """Живые пиры ноды + панельные данные (сохранён ли конфиг, заметка, срок) и
     клиенты на паузе. Общая сборка для UI-эндпойнта и интеграционного /api/v1 —
     чтобы оба показывали ровно один и тот же список."""
@@ -184,14 +184,14 @@ async def build_client_list(session, server_id: int, state) -> list[dict]:
         (
             await session.scalars(
                 select(AwgConfig.public_key).where(
-                    AwgConfig.server_id == server_id, AwgConfig.protocol == "awg"
+                    AwgConfig.server_id == server_id, AwgConfig.protocol == protocol
                 )
             )
         ).all()
     )
-    notes_by_pk = await _notes_map(session, server_id)
-    lim = await limits.limits_map(session, server_id, "awg")
-    paused = await pausestore.list_paused(session, server_id, "awg")
+    notes_by_pk = await notes.notes_map(session, server_id, protocol)
+    lim = await limits.limits_map(session, server_id, protocol)
+    paused = await pausestore.list_paused(session, server_id, protocol)
     clients = []
     for c in state.clients:
         clients.append(
@@ -206,7 +206,7 @@ async def build_client_list(session, server_id: int, state) -> list[dict]:
     # клиенты на паузе: их нет в живом конфиге — показываем из хранилища
     live = {c["public_key"] for c in clients}
     # с ноды клиент на паузе снят: трафик и подключение - из истории панели
-    last = await pausestore.paused_view(session, server_id, "awg", paused, set(paused) - live)
+    last = await pausestore.paused_view(session, server_id, protocol, paused, set(paused) - live)
     for cid, p in paused.items():
         if cid in live:
             continue
@@ -220,7 +220,7 @@ async def build_client_list(session, server_id: int, state) -> list[dict]:
             "has_config": cid in stored, "note": notes_by_pk.get(cid, ""),
             "expires_at": lim.get(cid), "paused": True,
         })
-    return await client_metadata.enrich(session, server_id, "awg", clients)
+    return await client_metadata.enrich(session, server_id, protocol, clients)
 
 
 @router.get("", response_model=AwgStateOut)

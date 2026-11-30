@@ -92,7 +92,7 @@ async def paused_ips(session: AsyncSession, server_id: int, protocol: str) -> se
 
 async def add(
     session: AsyncSession, server_id: int, protocol: str,
-    client_id: str, name: str, data: dict,
+    client_id: str, name: str, data: dict, *, commit: bool = True,
 ) -> None:
     await session.execute(
         delete(PausedClient).where(
@@ -107,7 +107,8 @@ async def add(
             name=name, data=json.dumps(data, ensure_ascii=False),
         )
     )
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 async def pop(
