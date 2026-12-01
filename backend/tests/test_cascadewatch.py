@@ -83,7 +83,7 @@ async def test_awg_watcher_rechecks_exit_after_independent_rollback(factory, mon
     exit_checks = {}
 
     @asynccontextmanager
-    async def connect(_family, server_id, _manager):
+    async def connect(_family, server_id, _manager, **_options):
         class Conn:
             async def run(self, command, *, check, timeout):
                 assert check and timeout == 25
@@ -486,3 +486,42 @@ def test_new_gateways_never_resolve_names_themselves() -> None:
         assert cfg["inbounds"][0]["sniffing"]["routeOnly"] is True
     assert "CASCADE_DNSSTRATEGY=" in cascade.build_check_command("ru")
     assert "config['routing']['domainStrategy'] = 'AsIs'" in cascade_routes._UPDATE
+
+
+async def test_awg_runtime_upgrade_does_not_wait_for_a_busy_exit(monkeypatch):
+    """An install on a shared exit holds its lock for many minutes. The helper
+    upgrade is postponed to the next check instead of stalling the check."""
+    import asyncio
+
+    from app import cascadejob, nodelock
+
+    def no_ssh(server, settings):
+        raise AssertionError("must not connect to a busy node")
+
+    monkeypatch.setattr(cascadejob, "connect", lambda server, settings: no_ssh_cm())
+
+    @asynccontextmanager
+    async def no_ssh_cm():
+        no_ssh(None, None)
+        yield
+
+    c = Cascade(id=5, entry_server_id=1, exit_server_id=2, transport="awg", status="ready",
+                params=json.dumps({"runtime_owner": "0" * 32}))
+    entry, exit_ = Server(id=1, host="192.0.2.1"), Server(id=2, host="192.0.2.2")
+    kv = {"encryption": "awg", "awgrev": "old"}
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def install_on_exit():
+        async with nodelock.hold("cascade", exit_.id):
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(install_on_exit())
+    await held.wait()
+    try:
+        async with asyncio.timeout(5):
+            assert await cascadewatch.ensure_awg_runtime(
+                c, entry, exit_, config.get_settings(), kv, manual=True) is False
+    finally:
+        release.set()
+        await holder

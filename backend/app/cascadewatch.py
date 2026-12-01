@@ -52,7 +52,10 @@ async def ensure_awg_runtime(c: Cascade, entry: Server, exit_: Server | None, se
             script = cascade_awg.upgrade_runtime(
                 c.id, owner, role, scoped_exit=role == "exit" and cascade_exit.scoped(params),
             )
-            async with nodelock.connect("cascade", server.id, cascadejob.connect(server, settings)) as conn:
+            # A busy node (an install on a shared exit holds it for many minutes)
+            # postpones this upgrade to the next check instead of stalling it.
+            async with nodelock.connect("cascade", server.id, cascadejob.connect(server, settings),
+                                        wait=1) as conn:
                 await conn.run(cascade_lock.wrap(c.id, script, owner, edit=True), check=True, timeout=25)
     except Exception as exc:  # noqa: BLE001 - retry on the next check
         log.warning("каскад %s: не удалось обновить восстановление AWG (%s)", c.id, type(exc).__name__)

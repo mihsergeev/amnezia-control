@@ -94,9 +94,9 @@ async def hold(kind: str, server_id: int, *, wait: float = WAIT_SECONDS):
 
 
 @asynccontextmanager
-async def connect(kind: str, server_id: int, conn_cm):
+async def connect(kind: str, server_id: int, conn_cm, *, wait: float = WAIT_SECONDS):
     """Блокировка ноды на все время SSH-сессии conn_cm (async context manager)."""
-    async with hold(kind, server_id):
+    async with hold(kind, server_id, wait=wait):
         limit = asyncio.timeout(OP_TIMEOUT)
         try:
             async with limit:
