@@ -4,6 +4,15 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.100] - 2026-12-01
+
+- The bundled reverse proxy now waits for every AmneziaWG client operation, including `POST /api/v1/servers/{server_id}/clients` and pause, resume, revoke and reissue in the panel. Before, a busy node could make the proxy answer 504 after 60 seconds while the operation still completed, and an integration that retried the request created a second client.
+- An automatic backup refused because a client operation was in progress is retried every 5 minutes for up to an hour instead of being skipped until the next day with a critical alert.
+- Panel updater: a new update removes earlier update attempts and keeps only the newest one as a manual rollback copy, and requires at least 1 GiB or 5% of the filesystem to stay free after the data copy.
+- Monitoring API keys no longer receive client notes as client names in top clients. Notes are free text and stay in the panel.
+- A cascade check no longer waits up to two minutes for a node busy with another operation (for example, an install on a shared exit) to upgrade the AmneziaWG link helper. The upgrade runs on a later check.
+- Cascade probes on nodes with Python older than 3.10 report a socket timeout as a timeout, not as an unknown failure.
+
 ## [0.84.99] - 2026-11-30
 
 - List, issue, download, revoke, pause and resume AmneziaWG 3.0 and 3.1 clients through `/api/v1/servers/{server_id}/awg3/clients` with a server-scoped API key (#85).
