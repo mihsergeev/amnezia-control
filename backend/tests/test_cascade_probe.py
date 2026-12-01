@@ -124,7 +124,7 @@ def test_sender_distinguishes_payload_window_from_ack_failure(clock, stop, stage
                 raise part
             return part
 
-    worker["socket"] = SimpleNamespace(socket=Connection, SHUT_WR=1)
+    worker["socket"] = SimpleNamespace(socket=Connection, SHUT_WR=1, timeout=socket.timeout)
     worker["time"] = SimpleNamespace(monotonic_ns=lambda: next(timestamps))
     record = worker["send"]("127.0.0.1", 1, b"token", 20)
     assert (record["stage"], record["outcome"]) == (stage, outcome)
