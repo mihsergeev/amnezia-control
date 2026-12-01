@@ -55,7 +55,7 @@ If the private preview fails, the updater restores the original datastore and pr
 
 ## Backups and recovery
 
-The hidden .acontrol-update-store directory contains a root-only journal and per-attempt copies. Keep enough free storage for a second copy of the panel data and new images. Keep rollback copies and their images until stability is confirmed. Include the independent backup location in your usual encrypted backup routine, and remove obsolete attempts while the worker is stopped after verifying another restore point. Retain the attempt referenced by state.json when recovery is required.
+The hidden .acontrol-update-store directory contains a root-only journal and per-attempt copies. Keep enough free storage for a second copy of the panel data and new images: an update is refused unless the copy leaves at least 1 GiB or 5% of the filesystem free. A new update removes earlier attempts and keeps only the newest one as a manual rollback copy, so at most two attempts are stored. Include the independent backup location in your usual encrypted backup routine. Retain the attempt referenced by state.json when recovery is required.
 
 Use journalctl -u acontrol-updater.service and the service status to diagnose failures. On “Recovery required”, stop the unit, address the underlying error, then run the same Python command as the unit with --recover and restart the unit after successful recovery. The backup and saved configuration remain available for manual recovery if Docker cannot start the previous stack.
 

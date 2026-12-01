@@ -273,7 +273,9 @@ class Panel:
     def check_space(self):
         self.check_data_paths()
         needed = int(run(["/usr/bin/du", "-sbx", str(self.data)], timeout=60).split()[0])
-        if shutil.disk_usage(self.store).free < needed + (128 << 20):
+        usage = shutil.disk_usage(self.store)
+        # The new release still has to run on this filesystem after the copy.
+        if usage.free < needed + max(1 << 30, usage.total // 20):
             raise Refused("backup_failed")
 
     def copy_data(self, destination):
@@ -318,6 +320,21 @@ class Panel:
             self.check_frontend(shadow=name)
         finally:
             self.remove_shadow(job)
+
+
+KEEP_ATTEMPTS = 1  # the newest earlier attempt stays as a manual rollback copy
+
+
+def prune_attempts(store, current):
+    """Each attempt keeps a full copy of the data. Only a new job calls this,
+    and no other job is active or needs its files for a rollback then."""
+    attempts = [path for path in store.iterdir()
+                if path.name != current and re.fullmatch(r"[a-f0-9]{32}", path.name)
+                and path.is_dir() and not path.is_symlink()]
+    attempts.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+    for old in attempts[KEEP_ATTEMPTS:]:
+        shutil.rmtree(old)
+        LOG.info("Removed old update attempt %s", old.name)
 
 
 class Updater:
@@ -378,6 +395,7 @@ class Updater:
                 raise Refused("incompatible")
 
             failure = "backup_failed"
+            prune_attempts(panel.store, job)
             panel.check_space()
             attempt.mkdir(mode=0o700)
             for item in (".env", *panel.source_files, OVERLAY, PINS):

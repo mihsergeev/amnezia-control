@@ -192,3 +192,21 @@ def test_recovery_can_be_retried_after_docker_error(updater):
     updater.restore("interrupted")
     assert updater.status()["phase"] == "rolled_back"
     assert panel.fixture.read_text() == "original"
+
+
+def test_new_update_keeps_only_the_newest_earlier_attempt(updater):
+    import os
+
+    panel = updater.panel
+    older, newest = "a" * 32, "b" * 32
+    for age, name in ((200, older), (100, newest)):
+        (panel.store / name / "data.previous").mkdir(parents=True)
+        stamp = os.stat(panel.store / name).st_mtime - age
+        os.utime(panel.store / name, (stamp, stamp))
+    (panel.store / "c").mkdir()  # not an attempt, left alone
+    install(updater)
+    assert updater.status()["phase"] == "succeeded"
+    assert not (panel.store / older).exists()
+    assert (panel.store / newest / "data.previous").is_dir()
+    assert (panel.store / JOB / "data.previous" / "fixture").read_text() == "original"
+    assert (panel.store / "c").is_dir()
