@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import update
 
 from app import apikeys
-from app.models import ApiKey, ClientTrafficSample, NodeMetric, NodeResourceSample, TrafficSample
+from app.models import ApiKey, AwgNote, ClientTrafficSample, NodeMetric, NodeResourceSample, TrafficSample
 
 
 async def _make_key(client: httpx.AsyncClient, headers: dict, name="integration") -> str:
@@ -66,6 +66,10 @@ async def test_v1_works_with_api_key(client, auth_headers):
     assert r.json() == []  # серверов ещё нет
 
 
+AWG_KEY = "fixture-awg-client"
+NOTE = "fixture note: call Alex"
+
+
 async def test_stats_key_is_read_only_and_server_scoped(client, auth_headers):
     first = await _server(client, auth_headers, "192.0.2.41")
     second = await _server(client, auth_headers, "192.0.2.42")
@@ -79,6 +83,10 @@ async def test_stats_key_is_read_only_and_server_scoped(client, auth_headers):
                 NodeMetric(server_id=sid, ts=now),
                 NodeResourceSample(server_id=sid, ts=now, cpu_pct=15, mem_pct=50, load1=0.2),
             ])
+        session.add_all([
+            ClientTrafficSample(server_id=first, protocol="awg", client_id=AWG_KEY, rx=400, ts=now),
+            AwgNote(server_id=first, protocol="awg", public_key=AWG_KEY, note=NOTE),
+        ])
         await session.commit()
 
     created = await client.post(
@@ -105,9 +113,11 @@ async def test_stats_key_is_read_only_and_server_scoped(client, auth_headers):
         items = response.json()
         if path == "node-history":
             items = items["servers"]
-        assert [row["server_id"] for row in items] == [first]
+        assert {row["server_id"] for row in items} == {first}
         if path == "top-clients":
             assert raw_id not in response.text and raw_id[:12] not in response.text
+            # free-text notes stay in the panel; the key sees pseudonyms only
+            assert NOTE not in response.text and AWG_KEY[:12] not in response.text
     for path in ("nodes", "node-history", "top-clients", "overview", "history"):
         response = await client.get(
             f"/api/stats/{path}?server_id={first}&server_id={second}", headers=headers
@@ -125,6 +135,7 @@ async def test_stats_key_is_read_only_and_server_scoped(client, auth_headers):
     legacy = await _make_key(client, auth_headers)
     assert (await client.get("/api/stats/nodes", headers={"X-API-Key": legacy})).status_code == 403
     assert (await client.get("/api/stats/nodes", headers=auth_headers)).status_code == 200
+    assert NOTE in (await client.get(f"/api/stats/top-clients?server_id={first}", headers=auth_headers)).text
 
     # Restoring an old backup without the scope must not promote a cached key.
     async with client.session_factory() as session:

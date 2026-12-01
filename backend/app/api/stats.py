@@ -131,7 +131,9 @@ async def top_clients(
         if cached:
             return cached
         if s.protocol == "awg":
-            return awg_names.get(key) or awg_notes.get(key) or s.client_id[:12]
+            # A note is free text (often a person's contacts): only for the panel UI.
+            note = awg_notes.get(key) if reader is None else None
+            return awg_names.get(key) or note or s.client_id[:12]
         if s.protocol == "openvpn":
             return ovpn_names.get(key) or s.client_id[:12]
         if s.protocol in ("wireguard", "openvpn-native"):
