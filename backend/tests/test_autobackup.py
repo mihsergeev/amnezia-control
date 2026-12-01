@@ -82,7 +82,7 @@ async def test_blocked_backup_alert_names_the_real_reason(tmp_path, monkeypatch)
 
     async def fake_sleep(seconds):
         sleeps.append(seconds)
-        if len(sleeps) > 1:
+        if seconds == 24 * 3600:
             raise asyncio.CancelledError
 
     settings = type("S", (), {"backup_interval_hours": 24, "data_dir": str(tmp_path)})()
@@ -94,7 +94,45 @@ async def test_blocked_backup_alert_names_the_real_reason(tmp_path, monkeypatch)
         await autobackup.backup_loop(None, settings)
     except asyncio.CancelledError:
         pass
+    # a refusal that lasts is retried for an hour, then reported once
+    assert sleeps.count(autobackup.BUSY_RETRY) == autobackup.BUSY_TRIES - 1
     assert len(cards) == 1
     rendered = cards[0].render()[0]
     assert "настройки SSH" in rendered and "место на диске" not in rendered
     assert "waiting for another operation" in cards[0].render(lang="en")[0]
+
+
+async def test_backup_refused_by_a_short_operation_is_retried_without_an_alert(tmp_path, monkeypatch):
+    """A client operation holds the backup guard for seconds: the backup waits a
+    few minutes and is written, instead of being skipped for the whole interval."""
+    import asyncio
+
+    from fastapi import HTTPException
+
+    calls, cards, sleeps = [], [], []
+
+    async def busy_once(session_factory, settings):
+        calls.append(1)
+        if len(calls) == 1:
+            raise HTTPException(409, "busy")
+        return "backup.tar.gz", []
+
+    async def capture(session_factory, settings, card):
+        cards.append(card)
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if seconds == 24 * 3600:
+            raise asyncio.CancelledError
+
+    settings = type("S", (), {"backup_interval_hours": 24, "data_dir": str(tmp_path)})()
+    monkeypatch.setattr(autobackup, "write_backup", busy_once)
+    monkeypatch.setattr(autobackup.alerts, "maybe_alert", capture)
+    monkeypatch.setattr(autobackup.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(autobackup, "_last_backup_ok", True)
+    try:
+        await autobackup.backup_loop(None, settings)
+    except asyncio.CancelledError:
+        pass
+    assert len(calls) == 2 and sleeps.count(autobackup.BUSY_RETRY) == 1
+    assert cards == []

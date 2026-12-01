@@ -155,6 +155,26 @@ def _until_due(data_dir: str, interval: float, now: datetime | None = None) -> f
     return interval - age if 0 <= age < interval else 0
 
 
+BUSY_RETRY = 300
+BUSY_TRIES = 12  # an hour of retries before a busy panel counts as a failed backup
+
+
+async def _write_when_idle(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings
+) -> tuple[str, list[str]]:
+    """A client operation in progress refuses a backup for seconds or minutes (409).
+    Retry soon instead of skipping the backup for a whole interval."""
+    for attempt in range(BUSY_TRIES):
+        try:
+            return await write_backup(session_factory, settings)
+        except HTTPException as exc:
+            if exc.status_code != 409 or attempt == BUSY_TRIES - 1:
+                raise
+            log.info("авто-бэкап ждет завершения операции (%s), повтор через %d с", exc.detail, BUSY_RETRY)
+            await asyncio.sleep(BUSY_RETRY)
+    raise AssertionError("unreachable")
+
+
 async def backup_loop(
     session_factory: async_sessionmaker[AsyncSession], settings: Settings
 ) -> None:
@@ -174,7 +194,7 @@ async def backup_loop(
         problems: list[str] = []
         exc: Exception | None = None
         try:
-            path, problems = await write_backup(session_factory, settings)
+            path, problems = await _write_when_idle(session_factory, settings)
         except Exception as e:  # noqa: BLE001 — цикл не должен падать
             exc = e
             log.exception("ошибка авто-бэкапа")
