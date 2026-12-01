@@ -92,7 +92,8 @@ class PeerEOF(OSError): pass
 TRANSFER_WINDOW_NS = 15_000_000_000
 
 def socket_outcome(exc):
-    if isinstance(exc, TimeoutError):
+    # Before Python 3.10 socket.timeout is not a TimeoutError (Ubuntu 20.04, Debian 11)
+    if isinstance(exc, (TimeoutError, socket.timeout)):
         return 'timeout'
     if isinstance(exc, PeerEOF):
         return 'eof'

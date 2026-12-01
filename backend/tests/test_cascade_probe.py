@@ -1745,3 +1745,19 @@ async def test_close_terminates_blocked_receiver_but_waits_for_confirmed_cleanup
     monkeypatch.setattr(cascade_probe, "_event", event)
     assert await cascade_probe._close(process) is True
     assert terminated == [True]
+
+
+def test_socket_timeout_of_old_python_on_a_node_counts_as_timeout() -> None:
+    import re
+    import types
+
+    source = re.search(r"^def socket_outcome\(exc\):\n(?:    .*\n)+", cascade_probe.WORKER, re.M).group(0)
+
+    class OldTimeout(OSError):  # socket.timeout before Python 3.10
+        pass
+
+    namespace = {"socket": types.SimpleNamespace(timeout=OldTimeout), "PeerEOF": type("PeerEOF", (OSError,), {})}
+    exec(source, namespace)
+    assert namespace["socket_outcome"](OldTimeout()) == "timeout"
+    assert namespace["socket_outcome"](TimeoutError()) == "timeout"
+    assert namespace["socket_outcome"](ConnectionResetError()) == "unknown"
