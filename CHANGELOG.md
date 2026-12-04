@@ -7,7 +7,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 ## [0.84.101] - 2026-12-04
 
 - Telegram alerts can go to a topic of a group with topics: set the optional Topic ID (`message_thread_id`) below Chat ID in the alert settings, or `VPNPANEL_ALERT_TELEGRAM_TOPIC` as the default. Empty sends to the main chat as before. The host watchdog (`ops/panel-watchdog.sh`) reads the topic from the heartbeat; a watchdog copy installed before this release keeps sending to the main chat until it is replaced (#93).
-- The backend image installs the Debian OpenSSL security update (CVE-2026-107494, CVE-2026-124709) that the pinned Python base image does not have yet.
+- The backend image installs the Debian OpenSSL security update (CVE-2026-107494, CVE-2026-124709) that the pinned Python base image does not have yet, and the frontend image the BusyBox update (CVE-2026-140044).
 
 ## [0.84.100] - 2026-12-01
 
