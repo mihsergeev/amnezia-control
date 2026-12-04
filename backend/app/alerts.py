@@ -201,6 +201,9 @@ async def send_alert(cfg: dict, text: str, *, html_text: str | None = None) -> l
                 }
                 if html_text:
                     payload["parse_mode"] = "HTML"
+                if (topic := str(cfg.get("telegram_topic") or "").strip()).isdigit():
+                    # a topic of a group with topics; without it the message lands in General
+                    payload["message_thread_id"] = int(topic)
                 r = await http.post(url, json=payload)
                 r.raise_for_status()
         except Exception as exc:  # noqa: BLE001 — алерт не должен ронять цикл
@@ -266,8 +269,11 @@ def _availability_channels(cfg: dict) -> dict[str, dict]:
     """Bind delivery receipts to their destination without storing credentials."""
     channels = {}
     for kind, identity, enabled, channel_cfg in (
+        # A topic joins the identity only when set: receipts of panels without
+        # topics keep matching after the upgrade.
         ("telegram", [cfg.get("telegram_token"), cfg.get("telegram_chat"),
-                      (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")],
+                      (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")]
+         + ([cfg["telegram_topic"]] if cfg.get("telegram_topic") else []),
          cfg.get("telegram_token") and cfg.get("telegram_chat"), {**cfg, "webhook": ""}),
         ("webhook", [cfg.get("webhook")], cfg.get("webhook"),
          {**cfg, "telegram_token": "", "telegram_chat": ""}),

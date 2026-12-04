@@ -692,3 +692,55 @@ async def test_first_seen_offline_then_online_is_silent(session, monkeypatch):
         session, settings, {1: True, 2: False}, names, now=LATER
     ) == [(2, False)]
     assert len(sent) == 1 and "недоступен" in sent[0]
+
+
+@pytest.mark.parametrize("topic, thread", [("", None), ("17", 17), (" 17 ", 17), ("abc", None)])
+async def test_telegram_topic_goes_to_message_thread(monkeypatch, topic, thread):
+    client = httpx.AsyncClient
+    payloads = []
+
+    def handler(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    cfg = {"telegram_token": "fixture-token", "telegram_chat": "-100123", "telegram_topic": topic}
+
+    assert await alerts.send_alert(cfg, "test") == []
+    assert payloads[0]["chat_id"] == "-100123"
+    assert payloads[0].get("message_thread_id") == thread
+
+
+def test_topic_keeps_delivery_identity_of_panels_without_topics():
+    base = {"telegram_token": "fixture-token", "telegram_chat": "42", "telegram_api": "", "webhook": ""}
+    without = alerts._availability_channels(base)
+    assert alerts._availability_channels({**base, "telegram_topic": ""}).keys() == without.keys()
+    assert alerts._availability_channels({**base, "telegram_topic": "7"}).keys() != without.keys()
+
+
+async def test_alert_settings_store_topic(client, auth_headers, monkeypatch):
+    settings = config.get_settings()
+    monkeypatch.setattr(settings, "alert_telegram_topic", "5")
+    monkeypatch.setattr(alerts, "send_card", AsyncMock(return_value=[]))
+
+    response = await client.get("/api/alerts", headers=auth_headers)
+    assert response.status_code == 200 and response.json()["telegram_topic"] == "5"
+
+    body = {"telegram_token": "fixture-token", "telegram_chat": "-100123", "password": "testpass"}
+    response = await client.put("/api/alerts", headers=auth_headers, json={**body, "telegram_topic": " 17 "})
+    assert response.status_code == 200 and response.json()["telegram_topic"] == "17"
+
+    # a client that does not send the field keeps the saved topic
+    response = await client.put("/api/alerts", headers=auth_headers, json=body)
+    assert response.status_code == 200 and response.json()["telegram_topic"] == "17"
+
+    response = await client.put("/api/alerts", headers=auth_headers, json={**body, "telegram_topic": "general"})
+    assert response.status_code == 422
+
+    # cleared in the form: the main chat, not the env default
+    response = await client.put("/api/alerts", headers=auth_headers, json={**body, "telegram_topic": ""})
+    assert response.status_code == 200 and response.json()["telegram_topic"] == ""
+    async with client.session_factory() as session:
+        cfg = await settings_store.get_alert_config(session, settings)
+        assert cfg["telegram_topic"] == ""

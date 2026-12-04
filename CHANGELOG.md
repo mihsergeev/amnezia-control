@@ -4,6 +4,10 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.101] - 2026-12-04
+
+- Telegram alerts can go to a topic of a group with topics: set the optional Topic ID (`message_thread_id`) below Chat ID in the alert settings, or `VPNPANEL_ALERT_TELEGRAM_TOPIC` as the default. Empty sends to the main chat as before. The host watchdog (`ops/panel-watchdog.sh`) reads the topic from the heartbeat; a watchdog copy installed before this release keeps sending to the main chat until it is replaced (#93).
+
 ## [0.84.100] - 2026-12-01
 
 - The bundled reverse proxy now waits for every AmneziaWG client operation, including `POST /api/v1/servers/{server_id}/clients` and pause, resume, revoke and reissue in the panel. Before, a busy node could make the proxy answer 504 after 60 seconds while the operation still completed, and an integration that retried the request created a second client.

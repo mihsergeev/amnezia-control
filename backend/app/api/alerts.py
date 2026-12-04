@@ -13,6 +13,7 @@ def _out(cfg: dict) -> AlertConfigOut:
     return AlertConfigOut(
         telegram_token_set=bool(cfg["telegram_token"]),
         telegram_chat=cfg["telegram_chat"],
+        telegram_topic=cfg["telegram_topic"],
         telegram_api=cfg["telegram_api"],
         webhook_set=bool(cfg["webhook"]),
         lang=cfg["lang"],
@@ -39,7 +40,7 @@ async def put_alerts(
         body.telegram_token,
         body.telegram_chat,
         body.webhook,
-        telegram_api=body.telegram_api, lang=body.lang,
+        telegram_api=body.telegram_api, lang=body.lang, telegram_topic=body.telegram_topic,
     )
     cfg = await settings_store.get_alert_config(session, get_settings())
     channels = []
@@ -53,7 +54,7 @@ async def put_alerts(
     )
     # алерт уходит в старые каналы: туда, где его увидит настоящий админ
     if alerts.alerts_enabled(old) and any(
-        old[k] != cfg[k] for k in ("telegram_token", "telegram_chat", "telegram_api", "webhook")
+        old[k] != cfg[k] for k in ("telegram_token", "telegram_chat", "telegram_topic", "telegram_api", "webhook")
     ):
         try:
             await alerts.send_card(

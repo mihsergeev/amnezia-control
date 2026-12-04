@@ -7,7 +7,7 @@ def test_heartbeat_write_format(tmp_path):
     p = str(tmp_path / "heartbeat")
     heartbeat._write(
         p,
-        {"telegram_token": "TOK", "telegram_chat": "CHAT", "telegram_api": "", "webhook": ""},
+        {"telegram_token": "TOK", "telegram_chat": "CHAT", "telegram_topic": "17", "telegram_api": "", "webhook": ""},
         True,
         "https://acontrol.example",
     )
@@ -15,6 +15,7 @@ def test_heartbeat_write_format(tmp_path):
     assert "\nalerts_ok=1\n" in content
     assert "\ntg_token=TOK\n" in content
     assert "\ntg_chat=CHAT\n" in content
+    assert "\ntg_topic=17\n" in content
     assert "\ntg_api=https://api.telegram.org\n" in content  # пустой → дефолт
     assert "\npanel=https://acontrol.example\n" in content  # watchdog назовёт эту панель
     assert content.startswith("ts=")

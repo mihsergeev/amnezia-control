@@ -44,6 +44,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
   const [token, setToken] = useState<string>()
   const [tokenSet, setTokenSet] = useState(false)
   const [chat, setChat] = useState('')
+  const [topic, setTopic] = useState('')
   const [apiUrl, setApiUrl] = useState('')
   const [webhook, setWebhook] = useState<string>()
   const [webhookSet, setWebhookSet] = useState(false)
@@ -68,12 +69,13 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
         if (cancelled) return
         setTokenSet(c.telegram_token_set)
         setChat(c.telegram_chat)
+        setTopic(c.telegram_topic)
         setApiUrl(c.telegram_api)
         setWebhookSet(c.webhook_set)
         // язык еще не выбирали: настроенные раньше алерты шли по-русски
         const l = c.lang || (c.enabled ? 'ru' : callbacks.current.lang)
         setAlertLang(l)
-        setSaved(JSON.stringify([undefined, c.telegram_chat, c.telegram_api, undefined, l]))
+        setSaved(JSON.stringify([undefined, c.telegram_chat, c.telegram_topic, c.telegram_api, undefined, l]))
       })
       .catch((err) => {
         if (cancelled) return
@@ -85,7 +87,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
     return () => { cancelled = true }
   }, [])
 
-  const current = JSON.stringify([token, chat, apiUrl, webhook, alertLang])
+  const current = JSON.stringify([token, chat, topic.trim(), apiUrl, webhook, alertLang])
   const dirty = current !== saved
 
   // ошибку пароля показывает окно подтверждения, остальное - само окно алертов
@@ -94,6 +96,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
       const cfg = await putAlerts({
         telegram_token: token,
         telegram_chat: chat,
+        telegram_topic: topic.trim(),
         telegram_api: apiUrl,
         webhook,
         lang: alertLang,
@@ -104,8 +107,9 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
       setTokenSet(cfg.telegram_token_set)
       setWebhookSet(cfg.webhook_set)
       setChat(cfg.telegram_chat)
+      setTopic(cfg.telegram_topic)
       setApiUrl(cfg.telegram_api)
-      setSaved(JSON.stringify([undefined, cfg.telegram_chat, cfg.telegram_api, undefined, alertLang]))
+      setSaved(JSON.stringify([undefined, cfg.telegram_chat, cfg.telegram_topic, cfg.telegram_api, undefined, alertLang]))
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized()
@@ -201,6 +205,21 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
                   onChange={(e) => setChat(e.target.value)}
                   placeholder="123456789"
                 />
+              </label>
+              <label className="field">
+                <span>{t('ID темы (необязательно)')}</span>
+                <input
+                  value={topic}
+                  onChange={(e) => setTopic(e.target.value)}
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  placeholder="42"
+                />
+                <span className="muted small">
+                  {t(
+                    'Для группы с темами: число из ссылки на сообщение в теме (t.me/c/…/ID_темы/…). Пусто - в общий чат.',
+                  )}
+                </span>
               </label>
               <label className="field">
                 <span>{t('Адрес Bot API')}</span>

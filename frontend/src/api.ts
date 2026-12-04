@@ -969,6 +969,8 @@ export type XrayVersion = {
 export type AlertConfig = {
   telegram_token_set: boolean
   telegram_chat: string
+  // group topic (message_thread_id); empty - the main chat
+  telegram_topic: string
   telegram_api: string
   webhook_set: boolean
   // язык алертов; пусто - не выбирали (панель шлет по-русски)
@@ -984,6 +986,7 @@ export function getAlerts(): Promise<AlertConfig> {
 export function putAlerts(cfg: {
   telegram_token?: string
   telegram_chat: string
+  telegram_topic: string
   telegram_api: string
   webhook?: string
   lang: 'ru' | 'en'

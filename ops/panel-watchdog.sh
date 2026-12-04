@@ -55,12 +55,15 @@ json_text(){
 }
 
 send(){
-  local msg="$1" token chat api hook
-  token=$(val tg_token); chat=$(val tg_chat); api=$(val tg_api); hook=$(val webhook)
+  local msg="$1" token chat topic api hook
+  token=$(val tg_token); chat=$(val tg_chat); topic=$(val tg_topic); api=$(val tg_api); hook=$(val webhook)
   [ -z "$api" ] && api="https://api.telegram.org"
   if [ -n "$token" ] && [ -n "$chat" ]; then
+    # topic of a group with topics, digits only; without it the message goes to General
+    local thread=()
+    case "$topic" in ''|*[!0-9]*) ;; *) thread=(--data-urlencode "message_thread_id=$topic") ;; esac
     curl -s --max-time 15 "$api/bot$token/sendMessage" \
-      --data-urlencode "chat_id=$chat" --data-urlencode "text=$msg" \
+      --data-urlencode "chat_id=$chat" ${thread[@]+"${thread[@]}"} --data-urlencode "text=$msg" \
       --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
   fi
   [ -n "$hook" ] && curl -s --max-time 15 -H 'Content-Type: application/json' \

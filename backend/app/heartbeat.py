@@ -57,6 +57,7 @@ def _write(path: str, cfg: dict, alerts_ok: bool, panel_url: str = "") -> None:
         f"tg_api={cfg.get('telegram_api') or 'https://api.telegram.org'}",
         f"tg_token={cfg.get('telegram_token') or ''}",
         f"tg_chat={cfg.get('telegram_chat') or ''}",
+        f"tg_topic={cfg.get('telegram_topic') or ''}",
         f"webhook={cfg.get('webhook') or ''}",
         f"panel={panel_url}",  # чтобы watchdog назвал КОНКРЕТНУЮ панель со ссылкой
         f"lang={cfg.get('lang') or 'ru'}",  # язык алертов сторожа

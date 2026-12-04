@@ -50,6 +50,10 @@ def alert_config_from_raw(raw: str | None, settings: Settings) -> dict:
         # адрес Telegram Bot API: пусто = дефолт api.telegram.org (см. alerts.py).
         # Можно указать зеркало/прокси для регионов, где телега заблокирована.
         "telegram_api": data.get("telegram_api") or "",
+        # topic of a group with topics (message_thread_id). Saved in the form once,
+        # then the form value wins over the env default, as the other fields do.
+        "telegram_topic": (data["telegram_topic"] if "telegram_topic" in data
+                           else getattr(settings, "alert_telegram_topic", "")) or "",
         # язык алертов; пусто - не выбирали, шлем по-русски, как раньше
         "lang": data.get("lang") or "",
     }
@@ -62,6 +66,7 @@ async def set_alert_config(
     webhook: str | None,
     telegram_api: str = "",
     lang: str = "",
+    telegram_topic: str | None = None,
 ) -> None:
     # The panel runs one uvicorn process, as do the existing node operations.
     # Hold through commit so another PUT merges the newly committed overrides.
@@ -92,6 +97,9 @@ async def set_alert_config(
             telegram_api=telegram_api.strip().rstrip("/"),
             lang=lang,
         )
+        # None: an older API client that does not know topics keeps the saved one
+        if telegram_topic is not None:
+            data["telegram_topic"] = telegram_topic.strip()
         await _set_raw(
             session,
             ALERTS_KEY,

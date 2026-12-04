@@ -737,6 +737,7 @@ class FullAccessRevokeOut(BaseModel):
 class AlertConfigOut(BaseModel):
     telegram_token_set: bool
     telegram_chat: str
+    telegram_topic: str = ""
     telegram_api: str = ""
     webhook_set: bool
     lang: Literal["", "ru", "en"] = ""  # пусто - не выбирали (алерты по-русски)
@@ -746,6 +747,8 @@ class AlertConfigOut(BaseModel):
 class AlertConfigIn(BaseModel):
     telegram_token: str | None = Field(default=None, max_length=256)
     telegram_chat: str = Field(default="", max_length=64)
+    # message_thread_id of a group topic; None keeps the saved value
+    telegram_topic: str | None = Field(default=None, max_length=20, pattern=r"^\s*[0-9]*\s*$")
     telegram_api: str = Field(default="", max_length=256)
     webhook: str | None = Field(default=None, max_length=512)
     lang: Literal["", "ru", "en"] = ""

@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VPNPANEL_", env_file=".env", hide_input_in_errors=True)
 
     app_name: str = "Amnezia Control"
-    version: str = "0.84.100"
+    version: str = "0.84.101"
     debug: bool = False
 
     # Swagger/OpenAPI на /api/docs. Включено: интеграции нужен читаемый контракт
@@ -116,6 +116,8 @@ class Settings(BaseSettings):
     # Алерты о падении серверов (Telegram / вебхук)
     alert_telegram_token: str = ""
     alert_telegram_chat: str = ""
+    # topic (message_thread_id) inside telegram_chat; empty = the main chat
+    alert_telegram_topic: str = ""
     alert_webhook: str = ""
 
     # Публичный URL панели — пишется в пульс, чтобы хостовый watchdog называл

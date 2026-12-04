@@ -1148,6 +1148,9 @@ const EN: Record<string, string> = {
     'The panel sends short alerts: a server went down or came back, a cascade stopped working, clients are gone, low disk space, security events.',
   'Создайте бота через @BotFather, вставьте его токен и chat_id (свой ID узнаете у @userinfobot).':
     'Create a bot via @BotFather, paste its token and chat_id (get your ID from @userinfobot).',
+  'ID темы (необязательно)': 'Topic ID (optional)',
+  'Для группы с темами: число из ссылки на сообщение в теме (t.me/c/…/ID_темы/…). Пусто - в общий чат.':
+    'For a group with topics: the number from a link to a message in the topic (t.me/c/…/topic_ID/…). Empty - the main chat.',
   'Токен бота': 'Bot token',
   'Значение сохранено': 'Value saved',
   'Отменить удаление': 'Undo removal',
