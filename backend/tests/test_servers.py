@@ -327,3 +327,18 @@ async def test_delete_key_removal_failure_still_deletes(
     assert response.json()["key_removed"] is False  # не вышло, но сервер удалён
     listing = await client.get("/api/servers", headers=auth_headers)
     assert all(s["id"] != sid for s in listing.json())
+
+
+async def test_delete_waits_for_a_running_cascade_job(client: httpx.AsyncClient, auth_headers, monkeypatch) -> None:
+    from app import cascadejob
+    from app.models import Cascade
+
+    sid = (await client.post("/api/servers", json=NEW_SERVER, headers=auth_headers)).json()["id"]
+    async with client.session_factory() as session:
+        session.add(Cascade(id=7, entry_server_id=sid, exit_server_id=sid + 100, transport="vless"))
+        await session.commit()
+    monkeypatch.setattr(cascadejob, "running", lambda cascade_id: cascade_id == 7)
+    response = await client.delete(f"/api/servers/{sid}", headers=auth_headers)
+    assert response.status_code == 409
+    monkeypatch.setattr(cascadejob, "running", lambda cascade_id: False)
+    assert (await client.delete(f"/api/servers/{sid}", headers=auth_headers)).status_code == 200

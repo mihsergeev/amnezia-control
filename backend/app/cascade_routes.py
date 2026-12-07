@@ -165,11 +165,17 @@ def temporary(data, parent=directory):
 
 def restart():
     run(['restart', gateway])
-    for _ in range(25):
+    # Xray with large geo files can need more than five seconds to listen; a
+    # short wait rolled back a valid route change. Restart, wait, rollback and
+    # second wait fit the caller's 125 s limit.
+    deadline = time.monotonic() + 20
+    while True:
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=1):
                 return
         except OSError:
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.2)
     raise RuntimeError('Gateway did not start')
 

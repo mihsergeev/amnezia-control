@@ -327,6 +327,13 @@ async def _delete_server(
     await ssh_access.require_idle(session, server.id, deleting=True)
     if await session.scalar(select(Server.id).where(Server.ssh_jump_server_id == server_id).limit(1)):
         raise HTTPException(409, "Сервер используется как промежуточная SSH-нода")
+    # A running cascade job keeps writing its row and both nodes. Deleting the
+    # server under it would let the job finish into a row created later with
+    # the same id.
+    cascade_ids = await session.scalars(select(Cascade.id).where(
+        (Cascade.entry_server_id == server_id) | (Cascade.exit_server_id == server_id)))
+    if any(cascadejob.running(cid) for cid in cascade_ids):
+        raise HTTPException(409, "На сервере идет установка каскада. Удалите сервер после ее завершения")
     from app.api.awg_settings import recover
     await recover(server, session)
     result = DeleteServerResult()

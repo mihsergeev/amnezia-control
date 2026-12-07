@@ -711,6 +711,8 @@ async def _store_node_metrics(
         cfg = await settings_store.get_alert_config(session, settings)
     if not alerts.alerts_enabled(cfg):
         return
+    channels = bool(cfg.get("telegram_token") and cfg.get("telegram_chat")) + bool(cfg.get("webhook"))
+    undelivered = []
     for sid, over, pct in disk_alerts:
         name = names.get(sid, str(sid))
         card = (
@@ -720,7 +722,17 @@ async def _store_node_metrics(
             else alerts.Card("ok", "💾", alerts.t("Место на диске снова есть"),
                              alerts.t("занято {pct}%", pct=pct), subject=name)
         )
-        await alerts.send_card(cfg, settings, card)
+        if len(await alerts.send_card(cfg, settings, card)) >= channels:
+            undelivered.append((sid, over))
+    if undelivered:
+        # No channel took it: the flag goes back so the next pass sends it again
+        # instead of the change being recorded as reported.
+        async with session_factory() as session:
+            for sid, over in undelivered:
+                row = await session.get(NodeMetric, sid)
+                if row is not None and row.disk_alerted == over:
+                    row.disk_alerted = not over
+            await session.commit()
 
 
 async def _prune(session_factory, settings: Settings) -> None:

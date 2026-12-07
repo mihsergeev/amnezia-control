@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.103] - 2026-12-07
+
+- A server cannot be deleted while a cascade with it is being installed. Before, the installer could finish into a cascade created later under the same id.
+- A route change on a cascade gateway waits up to 20 seconds for the gateway to listen again. A gateway with large geo files could need more than the previous five seconds, and a valid change was rolled back.
+- A disk space alert that no channel accepted is sent again on the next collection pass instead of being recorded as reported.
+
 ## [0.84.102] - 2026-12-07
 
 - Host watchdog (`ops/panel-watchdog.sh`): values read from the heartbeat file are checked before use. The timestamp must be a number, and the Bot API address and webhook must be plain http(s) URLs, so a value can no longer reach the root shell or `curl` as an option. Replace an installed copy with this one. The alert settings accept only such URLs and a Chat ID without spaces.

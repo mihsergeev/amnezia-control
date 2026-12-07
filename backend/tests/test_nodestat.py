@@ -154,3 +154,25 @@ async def test_store_keeps_cpu_counters(factory, monkeypatch):
         assert [(p.cpu_pct, p.mem_pct, p.load1) for p in history] == [
             (None, 100.0, 1.7), (25.0, 100.0, 1.7),
         ]
+
+
+async def test_undelivered_disk_alert_is_sent_again(factory, monkeypatch):
+    settings = config.get_settings()
+    async with factory() as s:
+        await settings_store.set_alert_config(s, "", "", "https://ex/hook")
+    sent: list[str] = []
+    down = True
+
+    async def fake_send(cfg, text, *, html_text=None):
+        sent.append(text)
+        return ["Webhook: HTTP 502"] if down else []
+
+    monkeypatch.setattr(alerts, "send_alert", fake_send)
+    await collector._store_node_metrics(factory, settings, [_sample(1, 95)], {1: "n1"})
+    async with factory() as s:
+        assert (await s.get(NodeMetric, 1)).disk_alerted is False
+    down = False
+    await collector._store_node_metrics(factory, settings, [_sample(1, 95)], {1: "n1"})
+    async with factory() as s:
+        assert (await s.get(NodeMetric, 1)).disk_alerted is True
+    assert len(sent) == 2 and all("Мало места" in text for text in sent)
