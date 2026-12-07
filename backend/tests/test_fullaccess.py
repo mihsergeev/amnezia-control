@@ -217,6 +217,24 @@ def test_revoke_removes_only_the_desktop_key_and_check_reports_it(tmp_path) -> N
     assert ak.read_text() == keep
 
 
+def test_install_replaces_only_the_desktop_key(tmp_path) -> None:
+    from app.fullaccess import DESKTOP_KEY_TAG, install_command
+
+    ssh = tmp_path / ".ssh"
+    ssh.mkdir()
+    ak = ssh / "authorized_keys"
+    keep = (
+        'from="192.0.2.1",restrict ssh-ed25519 AAA acontrol-panel\n'
+        "ssh-ed25519 BBB admin notes about acontrol-desktop keys\n"
+        "# acontrol-desktop was exported once\n"
+    )
+    ak.write_text(keep + f"ssh-rsa OLD {DESKTOP_KEY_TAG}\n")
+    result = _bash(install_command(f"ssh-rsa NEW {DESKTOP_KEY_TAG}"), tmp_path)
+    assert result.returncode == 0 and "KEY_OK" in result.stdout, result.stderr
+    assert ak.read_text() == keep + f"ssh-rsa NEW {DESKTOP_KEY_TAG}\n"
+    assert not [p.name for p in ssh.iterdir() if p.name.startswith(".acontrol-desktop")]
+
+
 async def test_revoke_endpoint_reports_and_audits(client, auth_headers, session_factory, monkeypatch) -> None:
     from app.api import fullaccess as api
 

@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address
 from typing import Annotated, Literal
 from uuid import UUID
@@ -16,6 +16,25 @@ from app.geo import country_override as validate_country_override, normalize_cou
 from app.metadata_schemas import ClientLabels
 from app.xray import STATS_API_PORT
 from app.ssh_policy import normalize_sources
+
+
+def _client_expiry(value: datetime | None) -> datetime | None:
+    """A client's term is stored in UTC and is never already over.
+
+    SQLite drops the offset, so 10:00+03:00 would be kept as 10:00 UTC, and a
+    past date would revoke the client on the next expiry pass.
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    value = value.astimezone(timezone.utc)
+    if value <= datetime.now(timezone.utc):
+        raise ValueError("срок действия уже прошел")
+    return value
+
+
+ClientExpiry = Annotated[datetime | None, AfterValidator(_client_expiry)]
 
 SshSources = Annotated[list[str], Field(max_length=32), AfterValidator(normalize_sources)]
 
@@ -321,7 +340,7 @@ class CreateClientRequest(ClientLabels):
     name: str = Field(min_length=1, max_length=128)
     dns: str | None = Field(default=None, max_length=200, pattern=_DNS_PATTERN)
     note: str = Field(default="", max_length=512)
-    expires_at: datetime | None = None
+    expires_at: ClientExpiry = None
 
 
 class NoteRequest(BaseModel):
@@ -575,7 +594,7 @@ class OvpnStateOut(BaseModel):
 
 class OvpnCreateRequest(ClientLabels):
     name: str = Field(min_length=1, max_length=128)
-    expires_at: datetime | None = None
+    expires_at: ClientExpiry = None
 
 
 class OvpnCreateResponse(BaseModel):
@@ -624,7 +643,7 @@ class XrayStateOut(BaseModel):
 
 class XrayCreateRequest(ClientLabels):
     name: str = Field(min_length=1, max_length=128)
-    expires_at: datetime | None = None
+    expires_at: ClientExpiry = None
 
 
 class XrayVariantOut(BaseModel):
@@ -757,6 +776,28 @@ class AlertConfigIn(BaseModel):
     password: str = Field(default="", max_length=128)
     otp: str | None = Field(default=None, max_length=16)
 
+    # The host watchdog (ops/panel-watchdog.sh) passes these values to curl as
+    # root: only a plain http(s) URL, the same form the watchdog accepts.
+    @field_validator("telegram_api", "webhook")
+    @classmethod
+    def _http_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return value
+        value = value.strip()
+        if not _ALERT_URL.fullmatch(value):
+            raise ValueError("нужен адрес вида https://host/…")
+        return value
+
+    @field_validator("telegram_chat")
+    @classmethod
+    def _chat(cls, value: str) -> str:
+        if any(ch.isspace() for ch in value.strip()):
+            raise ValueError("Chat ID без пробелов")
+        return value
+
+
+_ALERT_URL = re.compile(r"https?://[^\s\"'\\<>`/?#]+(?:[/?#][^\s\"'\\<>`]*)?")
+
 
 class AlertTestResult(BaseModel):
     sent: bool
@@ -767,7 +808,7 @@ class SetLimitRequest(BaseModel):
     protocol: str = Field(pattern="^(awg|awg3|awglegacy|openvpn|xray|wireguard|openvpn-native)$")
     client_id: str = Field(min_length=1)
     name: str = Field(default="", max_length=128)
-    expires_at: datetime | None = None
+    expires_at: ClientExpiry = None
 
 
 class AuditEntryOut(BaseModel):

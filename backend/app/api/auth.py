@@ -173,6 +173,16 @@ async def _report_failure(
     # логин из запроса чужой: длиннее колонки журнала он ронял бы запись
     shown = username[:64]
     await audit.record(session, shown, action, key)
+    # The password was right: whoever it is only lacks the code. Slow guessing
+    # stays below the lockout, so every such attempt is reported (throttled).
+    if action == "login_2fa_fail" and known_user and _alert_due(f"2fa:{shown}")[0]:
+        await alerts.security_alert(
+            session, settings,
+            alerts.Card(
+                "warn", "🔐", alerts.t("Неверный код 2FA у «{user}»", user=shown),
+                alerts.t("пароль введен верно, с {ip}. Если это не вы, смените пароль", ip=key),
+            ),
+        )
     if locked_now:
         await audit.record(
             session, shown, "login_lockout", key,

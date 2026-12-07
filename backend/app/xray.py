@@ -139,12 +139,22 @@ async def _write_server(conn, container, data: dict) -> None:
 
 
 async def _read_table(conn, container) -> list:
-    text = await _run(conn, _docker_exec(container, f"cat {CLIENTS_TABLE} 2>/dev/null"))
+    """Empty or missing table is []. A non-empty one that does not parse is an
+    error: [] here would make the next write keep one client and drop the
+    names of all others."""
+    text = await _run(conn, _docker_exec(
+        container, f"if [ -e {CLIENTS_TABLE} ]; then cat {CLIENTS_TABLE}; fi"
+    ))
+    if not text.strip():
+        return []
     try:
         data = json.loads(text)
-        return data if isinstance(data, list) else []
     except (json.JSONDecodeError, ValueError):
-        return []
+        data = None
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        raise XrayError("clientsTable на ноде не разбирается - запись отменена, "
+                        "чтобы не потерять имена клиентов")
+    return data
 
 
 async def _write_table(conn, container, data: list) -> None:

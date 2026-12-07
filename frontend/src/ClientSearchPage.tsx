@@ -141,7 +141,9 @@ export function ClientSearchPage({ onUnauthorized }: Props) {
       // перечитываем: успешно отозванные из выдачи исчезнут
       const found = await searchClients(shownQuery, pausedMode)
       setHits(found)
-      setPicked(pausedMode ? new Set() : new Set(found.map(hitKey)))
+      // only the clients that failed stay ticked: the ones the admin left
+      // unticked must not be revoked by the next click
+      setPicked(new Set(found.map(hitKey).filter((k) => picked.has(k))))
       setError(null)
     } catch (err) {
       handleError(err)

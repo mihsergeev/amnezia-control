@@ -17,8 +17,8 @@ from sqlalchemy import DateTime, Integer, delete, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app import (
-    alerts, audit, backup_files, bulk_issue_state, remembered_sessions,
-    ssh_access, ssh_archives, sshops, stepup, trusted_devices,
+    alerts, apikeys, audit, backup_files, bulk_issue_state, remembered_sessions,
+    settings_store, ssh_access, ssh_archives, sshops, stepup, trusted_devices,
 )
 from app.clientip import client_ip
 from app.config import get_settings
@@ -582,6 +582,11 @@ async def download_saved_backup(
 
 @router.post("/restore")
 @bulk_issue_state.guard(restore=True)
+def _channels(cfg: dict) -> tuple:
+    return tuple(cfg.get(k) or "" for k in (
+        "telegram_token", "telegram_chat", "telegram_topic", "telegram_api", "webhook"))
+
+
 async def restore_backup(
     request: Request, response: Response, user: CurrentUser, session: SessionDep,
 ) -> dict:
@@ -725,6 +730,10 @@ async def restore_backup(
         prepared[journal] = [_retired_issue(request_id) for request_id in sorted(ids)]
         if BulkClientIssue not in present:
             present.append(BulkClientIssue)
+    # The restore alert also goes to the channels set before it: a restored
+    # archive may bring other channels or none, and the owner would not learn
+    # that the panel was overwritten.
+    previous_alerts = await settings_store.get_alert_config(session, settings)
     # Старый архив не должен оживлять JWT или отозванные API-ключи.
     retired_keys = []
     if ApiKey in present:
@@ -780,6 +789,10 @@ async def restore_backup(
     await _reset_sequences(session, present)
     if retired_keys:
         await session.execute(insert(ApiKey), retired_keys)
+    if ApiKey in present:
+        # a key limited to a server missing from the archive would match a
+        # server added later under the same id
+        await apikeys.forget_servers(session, existing=set(await session.scalars(select(Server.id))))
     await _commit_restore(session, settings.data_dir, files, stale_ssh_keys, tar)
     remembered_sessions.clear_cookie(response)
     trusted_devices.clear_cookie(response)
@@ -788,11 +801,15 @@ async def restore_backup(
     await audit.record(
         session, user.username, "restore", "", f"строк: {sum(restored.values())}"
     )
-    await alerts.security_alert(
-        session, get_settings(),
-        alerts.Card("warn", "🗄", alerts.t("Панель восстановлена из бэкапа"),
-                    alerts.t("{user} с {ip}", user=user.username, ip=client_ip(request))),
-    )
+    card = alerts.Card("warn", "🗄", alerts.t("Панель восстановлена из бэкапа"),
+                       alerts.t("{user} с {ip}", user=user.username, ip=client_ip(request)))
+    await alerts.security_alert(session, get_settings(), card)
+    current = await settings_store.get_alert_config(session, get_settings())
+    if alerts.alerts_enabled(previous_alerts) and _channels(previous_alerts) != _channels(current):
+        try:
+            await alerts.send_card(previous_alerts, get_settings(), card)
+        except Exception:  # noqa: BLE001
+            log.warning("restore alert to the previous channels failed", exc_info=True)
     out: dict = {"restored": restored}
     if ssh_requires_prepare:
         out["ssh_requires_check"] = ssh_requires_prepare

@@ -106,38 +106,41 @@ async def _reissue_peer(session, server_id, protocol, conn, state, public_key, d
     fixed_ip = target.address.split("/")[0] if target and target.address else None
     reserved = await pausestore.paused_ips(session, server_id, protocol)
     await bulk_issue_state.request_cancel(session, server_id, protocol, [public_key])
-    client, config = await awg.create_client(
-        conn, state, name, dns, fixed_ip=fixed_ip, reserved=reserved
-    )
-    if target:
-        await awg.revoke_client(conn, state.container, state.interface, public_key)
+    # A failed commit restores the node too: the old peer was already removed
+    # and the client would be left with a config the panel does not know.
+    async with awg.client_changes(conn, state):
+        client, config = await awg.create_client(
+            conn, state, name, dns, fixed_ip=fixed_ip, reserved=reserved
+        )
+        if target:
+            await awg.revoke_client(conn, state.container, state.interface, public_key)
 
-    try:
-        await bulk_issue_state.cancel_clients(session, server_id, protocol, [public_key])
-        await session.execute(delete(AwgConfig).where(
-            AwgConfig.server_id == server_id,
-            AwgConfig.public_key == public_key,
-            AwgConfig.protocol == protocol,
-        ))
-        session.add(AwgConfig(
-            server_id=server_id, public_key=client.public_key, name=client.name,
-            config=config, protocol=protocol,
-        ))
-        for model, key in ((AwgNote, AwgNote.public_key),
-                           (ClientLimit, ClientLimit.client_id),
-                           (ClientName, ClientName.client_id)):
-            await session.execute(update(model).where(
-                model.server_id == server_id, model.protocol == protocol, key == public_key,
-            ).values({key: client.public_key}))
-        await client_metadata.move(session, server_id, protocol, public_key, client.public_key)
-        await pausestore.drop(session, server_id, protocol, public_key)
-        await session.commit()
-    except Exception:
-        await session.rollback()
-        if target is None:
-            # Старый клиент остается на паузе. Новый пир с отдельным IP можно снять.
-            await awg.revoke_client(conn, state.container, state.interface, client.public_key)
-        raise
+        try:
+            await bulk_issue_state.cancel_clients(session, server_id, protocol, [public_key])
+            await session.execute(delete(AwgConfig).where(
+                AwgConfig.server_id == server_id,
+                AwgConfig.public_key == public_key,
+                AwgConfig.protocol == protocol,
+            ))
+            session.add(AwgConfig(
+                server_id=server_id, public_key=client.public_key, name=client.name,
+                config=config, protocol=protocol,
+            ))
+            for model, key in ((AwgNote, AwgNote.public_key),
+                               (ClientLimit, ClientLimit.client_id),
+                               (ClientName, ClientName.client_id)):
+                await session.execute(update(model).where(
+                    model.server_id == server_id, model.protocol == protocol, key == public_key,
+                ).values({key: client.public_key}))
+            await client_metadata.move(session, server_id, protocol, public_key, client.public_key)
+            await pausestore.drop(session, server_id, protocol, public_key)
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            if target is None:
+                # Старый клиент остается на паузе. Новый пир с отдельным IP можно снять.
+                await awg.revoke_client(conn, state.container, state.interface, client.public_key)
+            raise
     return client, config
 
 

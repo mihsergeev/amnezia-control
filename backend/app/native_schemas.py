@@ -1,12 +1,12 @@
 """Native protocol requests; legacy Amnezia response contracts remain unchanged."""
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app import ssh_host
 from app.metadata_schemas import ClientLabels
+from app.schemas import ClientExpiry
 
 
 class NativeDeployRequest(BaseModel):
@@ -17,7 +17,7 @@ class NativeDeployRequest(BaseModel):
 class NativeCreateRequest(ClientLabels):
     name: str = Field(min_length=1, max_length=128)
     note: str = Field(default="", max_length=512)
-    expires_at: datetime | None = None
+    expires_at: ClientExpiry = None
     dns: str = ""
 
     @field_validator("dns")

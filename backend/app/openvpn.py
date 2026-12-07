@@ -7,6 +7,7 @@
 
 import base64
 import json
+import re
 import secrets
 import shlex
 import string
@@ -210,11 +211,21 @@ async def _write_file(conn, container: str, path: str, payload: str) -> None:
 
 
 async def _read_table(conn, container) -> list:
-    text = await _run(conn, _docker_exec(container, f"cat {OVPN_DIR}/clientsTable"))
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    """Empty or missing table is []. A non-empty one that does not parse is an
+    error: [] here would make the next write keep one client and drop the
+    names of all others."""
+    path = f"{OVPN_DIR}/clientsTable"
+    text = await _run(conn, _docker_exec(container, f"if [ -e {path} ]; then cat {path}; fi"))
+    if not text.strip():
         return []
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+        raise OpenVpnError("clientsTable на ноде не разбирается - запись отменена, "
+                           "чтобы не потерять имена клиентов")
+    return data
 
 
 async def _write_table(conn, container, data: list) -> None:
@@ -230,6 +241,47 @@ def _section(bundle: str, name: str) -> str:
     rest = bundle[start + len(marker):]
     nxt = rest.find("\n===")
     return (rest[:nxt] if nxt != -1 else rest).strip("\n")
+
+
+# CA, tls-auth key and the signed certificate come from node files and are
+# inlined into the client profile. Text around them would become profile
+# directives (script-security, up, route) on the user's device, so only the
+# parsed material goes in, never the node's text as is.
+_TA_KEY = re.compile(
+    r"-----BEGIN OpenVPN Static key V1-----\n(?:[0-9a-f]{32}\n){16}-----END OpenVPN Static key V1-----"
+)
+
+
+def node_ca(text: str) -> str:
+    try:
+        certs = x509.load_pem_x509_certificates(text.encode())
+    except ValueError:
+        certs = []
+    if not certs:
+        raise OpenVpnError("Недопустимый CA OpenVPN от ноды")
+    return "".join(c.public_bytes(serialization.Encoding.PEM).decode() for c in certs).strip()
+
+
+def node_ta(text: str) -> str:
+    match = _TA_KEY.search(text.replace("\r\n", "\n"))
+    if match is None:
+        raise OpenVpnError("Недопустимый ключ tls-auth OpenVPN от ноды")
+    return match.group(0)
+
+
+def node_certificate(text: str, csr_pem: str) -> str:
+    """The certificate easy-rsa signed for this CSR, re-encoded."""
+    try:
+        cert = x509.load_pem_x509_certificate(text.encode())
+        csr = x509.load_pem_x509_csr(csr_pem.encode())
+    except ValueError:
+        raise OpenVpnError("Недопустимый сертификат клиента OpenVPN от ноды") from None
+    raw = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    cn = NameOID.COMMON_NAME
+    if (cert.public_key().public_bytes(*raw) != csr.public_key().public_bytes(*raw)
+            or cert.subject.get_attributes_for_oid(cn) != csr.subject.get_attributes_for_oid(cn)):
+        raise OpenVpnError("Нода вернула чужой сертификат клиента OpenVPN")
+    return cert.public_bytes(serialization.Encoding.PEM).decode().strip()
 
 
 def _gen_key_csr(cid: str) -> tuple[str, str]:
@@ -270,7 +322,7 @@ async def _sign_csr(
     out = await _run(conn, _docker_exec_i(container, inner))
     if "SIGNED_OK" not in out:
         raise OpenVpnError("не удалось подписать сертификат easy-rsa")
-    return out.split("SIGNED_OK\n", 1)[1]
+    return node_certificate(out.split("SIGNED_OK\n", 1)[1], csr_pem)
 
 
 async def read_server_bits(
@@ -299,8 +351,8 @@ async def read_server_bits(
     except (json.JSONDecodeError, ValueError):
         ss = {}
     return {
-        "ca": _section(bundle, "CA"),
-        "ta": _section(bundle, "TA"),
+        "ca": node_ca(_section(bundle, "CA")),
+        "ta": node_ta(_section(bundle, "TA")),
         "cloak_pub": _section(bundle, "CKPUB").strip(),
         "cloak_uid": _section(bundle, "CKUID").strip(),
         "redir": ck.get("RedirAddr", "tile.openstreetmap.org"),

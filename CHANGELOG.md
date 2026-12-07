@@ -4,6 +4,21 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.102] - 2026-12-07
+
+- Host watchdog (`ops/panel-watchdog.sh`): values read from the heartbeat file are checked before use. The timestamp must be a number, and the Bot API address and webhook must be plain http(s) URLs, so a value can no longer reach the root shell or `curl` as an option. Replace an installed copy with this one. The alert settings accept only such URLs and a Chat ID without spaces.
+- OpenVPN profiles (Cloak and native) are built only from parsed node material: the CA and client certificate are decoded and re-encoded, the client certificate must match the request the panel signed, and `ta.key` must be a valid OpenVPN static key. Anything else in those node files no longer reaches the client profile.
+- XRay and OpenVPN refuse a client change when the node's `clientsTable` does not parse, as AmneziaWG already did. Before, the table was read as empty and the next write kept only the new client's name.
+- `POST /api/v1/servers/{server_id}/clients` creates the peer and its panel records together: if saving fails, the peer is removed from the node. Responses with a config are marked `Cache-Control: no-store`, a repeated pause returns 204, revoke also clears the client's note, and the API key's server access is checked before waiting for the node.
+- AmneziaWG reissue restores the node if saving the new config fails, instead of leaving the old peer removed.
+- A client term must be in the future and is stored in UTC. A custom date in the issue form can no longer be saved empty (which meant no term) or in the past.
+- A right password with a wrong 2FA code sends a security alert (at most one per user every 10 minutes).
+- Restoring a backup also reports the restore to the alert channels set before it, and drops API key limits that point to servers missing from the archive.
+- Revoking clients from search keeps only the clients that failed ticked, not every remaining result.
+- A change that the panel already applied is no longer reported as failed when the sign-in changed in another tab meanwhile.
+- The full-access key replaces only the line with its own tag in `authorized_keys`, under the same lock as other key changes.
+- The bundled reverse proxy waits for client operations of every protocol, bulk issue, export and revoke. `index.html` is revalidated on each load so a new release reaches browsers at once, and a missing bundle file returns 404.
+
 ## [0.84.101] - 2026-12-04
 
 - Telegram alerts can go to a topic of a group with topics: set the optional Topic ID (`message_thread_id`) below Chat ID in the alert settings, or `VPNPANEL_ALERT_TELEGRAM_TOPIC` as the default. Empty sends to the main chat as before. The host watchdog (`ops/panel-watchdog.sh`) reads the topic from the heartbeat; a watchdog copy installed before this release keeps sending to the main chat until it is replaced (#93).

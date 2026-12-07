@@ -237,10 +237,11 @@ async def issue(conn, protocol: str, name: str, host: str, dns: str, *, reserved
         raise NativeError("Не удалось подписать сертификат OpenVPN") from None
     raw = await run(conn, exec_command(spec.container,
         f"printf '===CA===\\n'; cat {spec.data_path}/ca.crt; printf '\\n===TA===\\n'; cat {spec.data_path}/ta.key"))
-    bits = {"ca": openvpn._section(raw, "CA"), "cert": certificate, "key": key,
-            "tls-auth": openvpn._section(raw, "TA")}
-    if not bits["ca"] or not bits["tls-auth"]:
-        raise NativeError("Неполная конфигурация сервера OpenVPN")
+    try:
+        bits = {"ca": openvpn.node_ca(openvpn._section(raw, "CA")), "cert": certificate, "key": key,
+                "tls-auth": openvpn.node_ta(openvpn._section(raw, "TA"))}
+    except openvpn.OpenVpnError:
+        raise NativeError("Неполная или недопустимая конфигурация сервера OpenVPN") from None
     config = ovpn_profile(host, listener["port"], listener["transport"], dns, bits)
     date = (await run(conn, 'date -u "+%Y-%m-%dT%H:%M:%SZ"')).strip()
     values.append({"clientId": cid, "userData": {"clientName": name, "creationDate": date}})

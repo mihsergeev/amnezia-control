@@ -341,3 +341,23 @@ def test_gateway_trust(monkeypatch, spec, bind, expected):
 def test_compose_passes_bind_to_proxy_trust_detection():
     compose = (Path(__file__).resolve().parents[2] / "compose.yml").read_text(encoding="utf-8")
     assert "VPNPANEL_PANEL_BIND: ${ACONTROL_BIND:-127.0.0.1:8080}" in compose
+
+
+async def test_right_password_wrong_2fa_code_is_reported(client, sent):
+    """Slow code guessing stays under the lockout: the right password with a
+    wrong code is reported anyway, once per ALERT_EVERY."""
+    from app import alerts
+    from app.api import auth
+
+    secret = await _enable_2fa(client)
+    wrong = str((int(_code(secret)) + 1) % 1_000_000).zfill(6)
+    for _ in range(2):
+        r = await client.post("/api/auth/login", json={"username": "admin", "password": PW, "otp": wrong})
+        assert r.status_code == 401 and r.json()["detail"] == "2fa_invalid"
+    titles = [alerts._text(c.title, "en") for c in sent]
+    assert titles == ['Wrong 2FA code for "admin"']
+    # a wrong password says nothing about 2FA
+    auth._alert_last.clear()
+    sent.clear()
+    await client.post("/api/auth/login", json={"username": "admin", "password": "bad"})
+    assert not sent

@@ -58,17 +58,27 @@ send(){
   local msg="$1" token chat topic api hook
   token=$(val tg_token); chat=$(val tg_chat); topic=$(val tg_topic); api=$(val tg_api); hook=$(val webhook)
   [ -z "$api" ] && api="https://api.telegram.org"
-  if [ -n "$token" ] && [ -n "$chat" ]; then
+  # The heartbeat is written from inside the container and this script runs as
+  # root: a value is only ever a URL for --url, never an argument curl could read
+  # as an option (-K file, -o file). Anything else is skipped.
+  web_url "$api" || api=""
+  web_url "$hook" || hook=""
+  [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || token=""
+  if [ -n "$api" ] && [ -n "$token" ] && [ -n "$chat" ]; then
     # topic of a group with topics, digits only; without it the message goes to General
     local thread=()
     case "$topic" in ''|*[!0-9]*) ;; *) thread=(--data-urlencode "message_thread_id=$topic") ;; esac
-    curl -s --max-time 15 "$api/bot$token/sendMessage" \
+    curl -q -s --max-time 15 --proto =https,http --url "$api/bot$token/sendMessage" \
       --data-urlencode "chat_id=$chat" ${thread[@]+"${thread[@]}"} --data-urlencode "text=$msg" \
       --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
   fi
-  [ -n "$hook" ] && curl -s --max-time 15 -H 'Content-Type: application/json' \
-    --data "$(json_text "$msg")" "$hook" >/dev/null 2>&1
+  [ -n "$hook" ] && curl -q -s --max-time 15 --proto =https,http -H 'Content-Type: application/json' \
+    --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1
 }
+
+# http(s) URL without spaces or quotes: the only form the panel accepts.
+WEB_URL_RE='^https?://[^[:space:]"'\''\\<>`]+$'
+web_url(){ [[ "$1" =~ $WEB_URL_RE ]]; }
 
 # язык алертов из пульса (настройка алертов панели), без пульса - русский
 lang=$(val lang)
@@ -79,7 +89,10 @@ problem=""
 if [ ! -f "$HB" ]; then
   problem="🔴|$(say 'Панель не пишет пульс' 'The panel writes no heartbeat')|$(say     'файла heartbeat нет, похоже, панель не запущена' 'no heartbeat file, the panel is probably not running')"
 else
-  ts=$(val ts); ok=$(val alerts_ok); age=$(( NOW - ${ts:-0} ))
+  ts=$(val ts); ok=$(val alerts_ok)
+  # digits only: bash arithmetic would run $(...) hidden in an array index
+  case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+  age=$(( NOW - ts ))
   if [ "${ts:-0}" -eq 0 ] || [ "$age" -gt "$MAX_AGE" ]; then
     problem="🔴|$(say "Панель молчит $(( age / 60 )) мин" "The panel is silent for $(( age / 60 )) min")|$(say       'контейнер или база упали либо зависли' 'the container or the database is down or stuck')"
   elif [ "$ok" = "0" ]; then

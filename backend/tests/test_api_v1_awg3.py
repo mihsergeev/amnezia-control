@@ -410,3 +410,49 @@ async def test_awg3_failed_revoke_preserves_config_and_pause_for_retry(client, a
         actions = (await session.scalars(select(AuditLog.action)
                                          .where(AuditLog.username == "apikey:integration"))).all()
         assert actions == ["awg3_revoke"]
+
+
+async def test_awg2_v1_failed_issue_commit_removes_the_peer(client, auth_headers, node, monkeypatch):
+    sid = await _server(client, auth_headers)
+    _, headers = await _api_key(client, auth_headers)
+    state = node[deploy.CONTAINER]
+    path = f"/api/v1/servers/{sid}/clients"
+
+    async def create(conn, target, name, dns, reserved):
+        assert target is state
+        peer = awg.AwgClient(name=name, public_key=PUBLIC_KEY, address="10.8.1.2/32")
+        target.clients.append(peer)
+        return peer, "[Interface]\nAddress = 10.8.1.2/32\n"
+
+    commit = AsyncSession.commit
+
+    async def failed_commit(session):
+        if any(isinstance(row, AuditLog) and row.action == "awg_issue" for row in session.new):
+            raise SQLAlchemyError("commit unavailable")
+        await commit(session)
+
+    monkeypatch.setattr(awg, "create_client", create)
+    body = {"name": "phone", "note": "office phone", "expires_at": EXPIRY}
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", failed_commit)
+        failed = await client.post(path, headers=headers, json=body)
+        assert failed.status_code == 500, failed.text
+    assert not state.clients
+    async with client.session_factory() as session:
+        assert PUBLIC_KEY not in await notes.notes_map(session, sid, "awg")
+        assert PUBLIC_KEY not in await limits.limits_map(session, sid, "awg")
+
+    issued = await client.post(path, headers=headers, json=body)
+    assert issued.status_code == 201, issued.text
+    assert issued.headers["cache-control"] == "no-store"
+    saved = await client.get(path + "/config", headers=headers, params=PARAMS)
+    assert saved.status_code == 200 and saved.headers["cache-control"] == "no-store"
+
+    # a repeated pause is a no-op, revoke clears the note with the client
+    for _ in range(2):
+        assert (await client.post(path + "/pause", headers=headers, params=PARAMS)).status_code == 204
+    assert not state.clients
+    assert (await client.delete(path, headers=headers, params=PARAMS)).status_code == 204
+    async with client.session_factory() as session:
+        assert PUBLIC_KEY not in await notes.notes_map(session, sid, "awg")
+        assert PUBLIC_KEY not in await pausestore.list_paused(session, sid, "awg")

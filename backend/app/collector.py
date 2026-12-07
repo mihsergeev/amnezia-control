@@ -160,7 +160,10 @@ async def _awg_part(conn, host) -> tuple[dict, list[dict]]:
 async def _openvpn_part(conn, host) -> tuple[dict, list[dict]]:
     # total — из clientsTable; online + трафик — из openvpn-status.log (v1, CSV)
     container = await openvpn.detect_container(conn)
-    table = await openvpn._read_table(conn, container)
+    try:
+        table = await openvpn._read_table(conn, container)
+    except openvpn.OpenVpnError:
+        table = []  # metrics only read it: a broken table must not stop them
     total = len(table)
     ovpn_names = {
         e.get("clientId"): (e.get("userData", {}) or {}).get("clientName", "")

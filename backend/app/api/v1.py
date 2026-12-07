@@ -17,21 +17,20 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
-from app import client_metadata, audit, awg, client_endpoint, limits, nodelock, pausestore
+from app import client_metadata, audit, awg, client_endpoint, limits, nodelock, notes, pausestore
 from app.api import awg3
 from app.api.awg import (
     _amnezia_link,
     _connect,
     _get_or_404,
-    _set_note,
     _ssh_error,
-    _store_config,
     build_client_list,
 )
 from app.config import get_settings
 from app.deps import ApiClient, SessionDep
-from app.models import AwgConfig, Server
+from app.models import AuditLog, AwgConfig, Server
 from app.schemas import (
     AwgClientOut,
     ConfigTextResponse,
@@ -73,6 +72,14 @@ async def _server(client, server_id: int, session) -> Server:
     return await _get_or_404(server_id, session)
 
 
+@asynccontextmanager
+async def _awg_server(client, server_id: int, session):
+    """Check the key's access before waiting for the node lock."""
+    _require_server_access(client, server_id)
+    async with nodelock.hold("awg", server_id):
+        yield await _get_or_404(server_id, session)
+
+
 @router.get(
     "/servers/{server_id}/clients",
     response_model=list[AwgClientOut],
@@ -98,37 +105,61 @@ async def list_clients(
     status_code=status.HTTP_201_CREATED,
     summary="Выдать клиента (создать конфиг)",
 )
-@nodelock.operation("awg")
 async def issue_client(
     server_id: int,
     body: CreateClientRequest,
     client: ApiClient,
     session: SessionDep,
+    response: Response,
 ) -> CreateClientResponse:
     """Создаёт пира на ноде и возвращает конфиг: `config` — текст .conf,
     `config_amnezia` — ссылка `vpn://` для приложения AmneziaVPN. Конфиг
     сохраняется в панели, поэтому его можно забрать повторно."""
-    server = await _server(client, server_id, session)
-    await client_endpoint.require_resolvable(server.client_endpoint)
-    dns = body.dns or get_settings().awg_client_dns
-    reserved = await pausestore.paused_ips(session, server_id, "awg")
-    try:
-        async with _connect(server) as conn:
-            state = await awg.read_state(conn, server.host)
-            created, config = await awg.create_client(
-                conn, state, body.name, dns, reserved=reserved
-            )
-    except Exception as exc:  # noqa: BLE001
-        raise _ssh_error(exc) from exc
-    await _store_config(session, server_id, created.public_key, created.name, config)
-    if body.note:
-        await _set_note(session, server_id, created.public_key, body.note)
-    if body.expires_at:
-        await limits.set_limit(
-            session, server_id, "awg", created.public_key, created.name, body.expires_at
-        )
-    await client_metadata.set_labels(session, server_id, "awg", created.public_key, body.group_name, body.device_name)
-    await audit.record(session, _actor(client), "awg_issue", server.name, body.name)
+    response.headers["Cache-Control"] = "no-store"
+    async with _awg_server(client, server_id, session) as server:
+        await client_endpoint.require_resolvable(server.client_endpoint)
+        dns = body.dns or get_settings().awg_client_dns
+        reserved = await pausestore.paused_ips(session, server_id, "awg")
+        try:
+            async with _connect(server) as conn:
+                state = await awg.read_state(conn, server.host)
+                # The peer and the panel records land together: a failed commit
+                # removes the peer, otherwise it would work with no config saved.
+                async with awg.client_changes(conn, state):
+                    try:
+                        created, config = await awg.create_client(
+                            conn, state, body.name, dns, reserved=reserved
+                        )
+                        session.add(AwgConfig(
+                            server_id=server_id, public_key=created.public_key,
+                            name=created.name, config=config, protocol="awg",
+                        ))
+                        if body.note:
+                            await notes.set_note(
+                                session, server_id, "awg", created.public_key, body.note, commit=False
+                            )
+                        if body.expires_at:
+                            await limits.set_limit(
+                                session, server_id, "awg", created.public_key, created.name,
+                                body.expires_at, commit=False,
+                            )
+                        await client_metadata.set_labels(
+                            session, server_id, "awg", created.public_key, body.group_name, body.device_name
+                        )
+                        session.add(AuditLog(
+                            username=_actor(client)[:64], action="awg_issue",
+                            target=server.name[:255], detail=body.name[:2000],
+                        ))
+                        await session.commit()
+                    except BaseException:
+                        await session.rollback()
+                        raise
+        except HTTPException:
+            raise
+        except SQLAlchemyError as exc:
+            raise HTTPException(500, "Ошибка базы данных при выдаче клиента AmneziaWG") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise _ssh_error(exc) from exc
     config = client_endpoint.peer_config(config, server.client_endpoint)
     return CreateClientResponse(
         client=created.__dict__
@@ -143,15 +174,16 @@ async def issue_client(
     response_model=ConfigTextResponse,
     summary="Забрать выданный конфиг",
 )
-@nodelock.operation("awg")
 async def get_config(
     server_id: int,
     client: ApiClient,
     session: SessionDep,
+    response: Response,
     public_key: str = _PK,
 ) -> ConfigTextResponse:
     """404, если конфиг в панели не сохранён (клиент заведён мимо неё) — тогда
     его текст восстановить нельзя, нужен перевыпуск."""
+    response.headers["Cache-Control"] = "no-store"
     server = await _server(client, server_id, session)
     row = await session.scalar(
         select(AwgConfig).where(
@@ -178,7 +210,6 @@ async def get_config(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Отозвать клиента",
 )
-@nodelock.operation("awg")
 async def revoke_client(
     server_id: int,
     client: ApiClient,
@@ -187,7 +218,12 @@ async def revoke_client(
 ) -> None:
     """Снимает пира с ноды и чистит его данные в панели. Идемпотентно: повторный
     вызов на уже отозванном клиенте тоже вернёт 204."""
-    server = await _server(client, server_id, session)
+    async with _awg_server(client, server_id, session) as server:
+        await _revoke(server, client, session, public_key)
+
+
+async def _revoke(server, client, session, public_key) -> None:
+    server_id = server.id
     # клиент на паузе снят с сервера, но пира снимаем все равно (это
     # идемпотентно): после отката снимка он мог ожить, и отзыв по одной
     # записи о паузе оставлял его работать. При ошибке ноды сохраняем метаданные,
@@ -208,7 +244,7 @@ async def revoke_client(
             AwgConfig.protocol == "awg",
         )
     )
-    await client_metadata.clear(session, server_id, "awg", public_key)
+    await notes.clear_note(session, server_id, "awg", public_key)
     await limits.drop_limit(session, server_id, "awg", public_key)
     await session.commit()
 
@@ -218,7 +254,6 @@ async def revoke_client(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Приостановить клиента",
 )
-@nodelock.operation("awg")
 async def pause_client(
     server_id: int,
     client: ApiClient,
@@ -226,8 +261,16 @@ async def pause_client(
     public_key: str = _PK,
 ) -> None:
     """Снимает пира с ноды, запомнив его IP: подключиться он не сможет, но
-    возобновляется тем же ключом без перевыпуска конфига."""
-    server = await _server(client, server_id, session)
+    возобновляется тем же ключом без перевыпуска конфига. Повторный вызов для
+    клиента на паузе тоже вернёт 204."""
+    async with _awg_server(client, server_id, session) as server:
+        await _pause(server, client, session, public_key)
+
+
+async def _pause(server, client, session, public_key) -> None:
+    server_id = server.id
+    if public_key in await pausestore.list_paused(session, server_id, "awg"):
+        return
     try:
         async with _connect(server) as conn:
             state = await awg.read_state(conn, server.host)
@@ -253,7 +296,6 @@ async def pause_client(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Возобновить клиента",
 )
-@nodelock.operation("awg")
 async def resume_client(
     server_id: int,
     client: ApiClient,
@@ -262,7 +304,12 @@ async def resume_client(
 ) -> None:
     """Возвращает пира на ноду с прежними ключом и IP — выданный ранее конфиг
     продолжает работать."""
-    server = await _server(client, server_id, session)
+    async with _awg_server(client, server_id, session) as server:
+        await _resume(server, client, session, public_key)
+
+
+async def _resume(server, client, session, public_key) -> None:
+    server_id = server.id
     paused = await pausestore.list_paused(session, server_id, "awg")
     rec = paused.get(public_key)
     if rec is None:

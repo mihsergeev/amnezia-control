@@ -42,24 +42,29 @@ def generate_keypair() -> tuple[str, str]:
     return priv, f"{pub} {DESKTOP_KEY_TAG}"
 
 
+def install_command(pubkey: str) -> str:
+    # Новый файл собираем целиком во временном и подменяем через mv только при
+    # успехе каждого шага: на полном диске authorized_keys иначе становился 0 байт
+    # и админ терял вход. Заменяется только строка с комментарием ровно метки
+    # desktop-ключа (как в REVOKE_COMMAND), под тем же flock, что и смена ключа
+    # панели: grep -v по подстроке снимал и чужие ключи с этим словом.
+    return (
+        'D="$HOME/.ssh"; f="$D/authorized_keys"; '
+        'mkdir -p "$D" && chmod 700 "$D" && touch "$f" || exit 1; '
+        'if command -v flock >/dev/null 2>&1; then L="$D/.acontrol-key.lock"; [ ! -L "$L" ] || exit 1; '
+        'exec 9>"$L"; flock -w 5 9 || { echo "Другая операция меняет SSH-ключ" >&2; exit 1; }; fi; '
+        't=$(mktemp "$D/.acontrol-desktop.XXXXXX") || exit 1; '
+        f'if awk \'$NF != "{DESKTOP_KEY_TAG}"\' "$f" > "$t" && '
+        f"printf '%s\\n' {shlex.quote(pubkey)} >> \"$t\" && "
+        'chmod 600 "$t" && mv -f "$t" "$f"; then echo KEY_OK; else rm -f "$t"; exit 1; fi'
+    )
+
+
 async def install_desktop_key(
     conn: asyncssh.SSHClientConnection, pubkey: str
 ) -> None:
     """Кладёт desktop-ключ в authorized_keys ssh_user, заменяя прошлый."""
-    # Новый файл собираем целиком во временном и подменяем через mv только при
-    # успехе каждого шага: на полном диске authorized_keys иначе становился 0 байт
-    # и админ терял вход. grep -v: 1 = строк не осталось (норма), 2 = ошибка;
-    # [ -f ] ловит несозданный временный файл (тогда и grep не запускался).
-    inner = (
-        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && "
-        "rm -f ~/.ssh/ak.tmp && "
-        f"{{ grep -v {DESKTOP_KEY_TAG} ~/.ssh/authorized_keys > ~/.ssh/ak.tmp 2>/dev/null; "
-        "[ $? -le 1 ] && [ -f ~/.ssh/ak.tmp ]; } && "
-        f"printf '%s\\n' {shlex.quote(pubkey)} >> ~/.ssh/ak.tmp && "
-        "chmod 600 ~/.ssh/ak.tmp && mv -f ~/.ssh/ak.tmp ~/.ssh/authorized_keys && "
-        "echo KEY_OK || rm -f ~/.ssh/ak.tmp"
-    )
-    result = await conn.run(inner, check=False)
+    result = await conn.run(install_command(pubkey), check=False)
     if "KEY_OK" not in (result.stdout or ""):
         err = (result.stderr or "").strip() or "не удалось установить ключ"
         raise FullAccessError(err)

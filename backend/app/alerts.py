@@ -70,6 +70,9 @@ EN = {
     "Подбор пароля к «{user}»": "Password guessing for \"{user}\"",
     "{n} неудачных входов с разных адресов, логин временно заблокирован":
         "{n} failed logins from different addresses, the login is blocked for a while",
+    "Неверный код 2FA у «{user}»": "Wrong 2FA code for \"{user}\"",
+    "пароль введен верно, с {ip}. Если это не вы, смените пароль":
+        "the password was right, from {ip}. If it was not you, change the password",
     "Сменен пароль «{user}»": "Password changed for \"{user}\"",
     "Включена 2FA у «{user}»": "2FA enabled for \"{user}\"",
     "Отключена 2FA у «{user}»": "2FA disabled for \"{user}\"",

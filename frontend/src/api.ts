@@ -106,7 +106,10 @@ async function authorizedFetch(path: string, init: RequestInit = {}, allowRefres
     if (token) headers.set('Authorization', `Bearer ${token}`)
     return fetch(path, { ...init, headers })
   }
-  const checkGeneration = () => {
+  const checkGeneration = (done?: Response) => {
+    // A change that already went through is reported as done: an error here
+    // would make the admin repeat it (a second client, a second revoke).
+    if (done && !safeToReplay && done.ok) return
     if (generation !== getSessionGeneration() && getToken()) throw signInChanged()
   }
 
@@ -117,7 +120,7 @@ async function authorizedFetch(path: string, init: RequestInit = {}, allowRefres
   if (document.hidden && safeToReplay) {
     if (!token) throw refreshUnavailable()
     const res = await send(token)
-    checkGeneration()
+    checkGeneration(res)
     if (res.status === 401 && hasRememberedLogin()) throw refreshUnavailable()
     return res
   }
@@ -131,7 +134,7 @@ async function authorizedFetch(path: string, init: RequestInit = {}, allowRefres
   checkGeneration()
   if (!token) throw new ApiError(translate('Войдите в панель снова'), 401)
   const response = await send(token)
-  checkGeneration()
+  checkGeneration(response)
   if (response.status !== 401 || !hasRememberedLogin()) return response
   if (refreshFailed) throw refreshUnavailable()
 
@@ -149,7 +152,7 @@ async function authorizedFetch(path: string, init: RequestInit = {}, allowRefres
     throw new ApiError(translate('Вход обновлён. Повторите действие.'), 409)
   }
   const retried = await send(fresh)
-  checkGeneration()
+  checkGeneration(retried)
   return retried
 }
 
