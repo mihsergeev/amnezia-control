@@ -580,13 +580,13 @@ async def download_saved_backup(
     )
 
 
-@router.post("/restore")
-@bulk_issue_state.guard(restore=True)
 def _channels(cfg: dict) -> tuple:
     return tuple(cfg.get(k) or "" for k in (
         "telegram_token", "telegram_chat", "telegram_topic", "telegram_api", "webhook"))
 
 
+@router.post("/restore")
+@bulk_issue_state.guard(restore=True)
 async def restore_backup(
     request: Request, response: Response, user: CurrentUser, session: SessionDep,
 ) -> dict:
