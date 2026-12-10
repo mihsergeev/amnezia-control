@@ -105,6 +105,15 @@ EN = {
     "Клиент истекает через {days} дн.": "Client expires in {days} d",
     "{client}, {at} UTC. Не продлить - отключится сам":
         "{client}, {at} UTC. Extend it or it is revoked automatically",
+    "Интерфейс AmneziaWG не работает": "AmneziaWG interface is down",
+    "{proto}: клиенты не могут подключиться, автоподъем не помог":
+        "{proto}: clients cannot connect, the automatic restart did not help",
+    "Интерфейс AmneziaWG снова работает": "AmneziaWG interface works again",
+    "Интерфейс AmneziaWG падал и поднят автоматически": "AmneziaWG interface went down and was restarted automatically",
+    "{proto}: восстановлений с прошлой проверки {n}, всего {total}":
+        "{proto}: {n} restarts since the previous check, {total} in total",
+    "Интерфейс AmneziaWG не удалось поднять": "AmneziaWG interface could not be restarted",
+    "{proto}: автоподъем не помог, нужна проверка ноды": "{proto}: the automatic restart did not help, check the node",
     "Тестовый алерт": "Test alert",
     "канал работает": "the channel works",
 }

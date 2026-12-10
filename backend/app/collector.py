@@ -9,7 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import (
-    alerts, audit, awg, deploy, geo, native_vpn, nodestat, onlinedrop, openvpn, server_ops,
+    alerts, audit, awg, awg_heal, deploy, geo, native_vpn, nodestat, onlinedrop, openvpn, server_ops,
     settings_store, sshops, torrent, xray,
 )
 from app.config import Settings
@@ -512,6 +512,10 @@ async def collect_once(
                 await session.commit()
         except Exception:  # noqa: BLE001 — статус карточки не критичен
             log.exception("ошибка обновления статуса серверов")
+    try:
+        await _awg_interface_alerts(session_factory, settings, check_map, names, enabled_server_ids)
+    except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик
+        log.exception("ошибка алертов интерфейса AWG")
     if online_map:
         try:
             async with session_factory() as session:
@@ -533,6 +537,23 @@ async def collect_once(
     except Exception:  # noqa: BLE001
         log.exception("ошибка обработки смены host-ключей")
     return len(samples)
+
+
+async def _awg_interface_alerts(session_factory, settings: Settings, check_map: dict[int, dict],
+                                names: dict[int, str], enabled_server_ids: set[int]) -> None:
+    """Dead AWG interface on a node (the engine died, the container is Up)."""
+    cards = []
+    for sid, info in check_map.items():
+        found = awg_heal.alert_cards(sid, names.get(sid, str(sid)), info)
+        if sid in enabled_server_ids:
+            cards += found
+    if not cards:
+        return
+    async with session_factory() as session:
+        cfg = await settings_store.get_alert_config(session, settings)
+    if alerts.alerts_enabled(cfg):
+        for card in cards:
+            await alerts.send_card(cfg, settings, card)
 
 
 async def _handle_hostkey_alerts(

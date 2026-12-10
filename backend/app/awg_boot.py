@@ -1,12 +1,13 @@
-"""Update the panel's legacy AWG 3 boot unit without restarting the VPN."""
+"""Maintain the boot units of client AWG protocols without restarting the VPN:
+update the legacy AWG 3 boot unit and install the interface healer (awg_heal)."""
 
 import asyncio
 import logging
 import shlex
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
-from app import cascadejob, deploy, nodelock
+from app import awg_heal, cascadejob, deploy, nodelock
 from app.models import Server
 
 
@@ -108,18 +109,35 @@ async def upgrade_node(server: Server, settings) -> None:
                     log.info("AWG 3 boot unit updated on node %s", server.id)
 
 
+async def heal_node(server: Server, settings) -> None:
+    """Install or refresh the interface healer; it only adds a root timer."""
+    async with asyncio.timeout(55):
+        async with cascadejob.connect(server, settings) as conn:
+            out = await awg_heal.install_node(conn)
+            if "AWG_HEAL_UPDATED" in out:
+                log.info("AWG healer installed on node %s", server.id)
+
+
 async def watch_loop(session_factory, settings) -> None:
     await asyncio.sleep(30)
     while True:
         try:
             async with session_factory() as session:
-                known = select(Server).where(Server.last_check_info.contains(deploy.CONTAINER_V3))
+                known = select(Server).where(or_(
+                    Server.last_check_info.contains(deploy.CONTAINER_V3),
+                    Server.last_check_info.contains(deploy.CONTAINER),
+                ))
                 servers = list(await session.scalars(known))
             for server in servers:
+                if deploy.CONTAINER_V3 in (server.last_check_info or ""):
+                    try:
+                        await upgrade_node(server, settings)
+                    except Exception as exc:  # noqa: BLE001 - retry without affecting VPN or monitoring
+                        log.info("AWG 3 boot unit on node %s: %s", server.id, type(exc).__name__)
                 try:
-                    await upgrade_node(server, settings)
-                except Exception as exc:  # noqa: BLE001 - retry without affecting VPN or monitoring
-                    log.info("AWG 3 boot unit on node %s: %s", server.id, type(exc).__name__)
+                    await heal_node(server, settings)
+                except Exception as exc:  # noqa: BLE001 - the next pass retries
+                    log.info("AWG healer on node %s: %s", server.id, type(exc).__name__)
         except Exception:  # noqa: BLE001
             log.exception("AWG boot maintenance failed")
         await asyncio.sleep(CHECK_EVERY)

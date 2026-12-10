@@ -538,6 +538,35 @@ export type CheckInfo = {
   // Optional runtime proof from the latest SSH check, never inferred from a DB label.
   cascade_link?: { transport: 'awg'; encrypted: boolean; healthy?: boolean; tunnel: string; public_remote: string; handshake_age: number | null }
   manual_cascade?: { transport: 'vless'; security?: string; network?: string; exit_host: string; exit_port?: number; exit_name?: string; exit_country?: string }
+  // AWG containers whose interface is not up (amneziawg-go died)
+  awg_down?: string[]
+  // repairs by the node's healer, per instance (awg2 = amnezia-awg2, awg3 = amnezia-awg3)
+  awg_heal?: Record<string, { count: number; failed: number; at: number; ok: boolean }>
+}
+
+// protocol tab key (see protocolsFromContainers) of an AWG container
+function awgKeyOf(container: string, containers: string[]): string | null {
+  if (/^amnezia-awg3/.test(container)) return 'awg3'
+  if (container === 'amnezia-awg' && containers.some((c) => /^amnezia-awg2/.test(c))) return 'awglegacy'
+  if (/^amnezia-awg/.test(container)) return 'awg'
+  return null
+}
+
+// protocol keys whose AWG interface is down at the latest check
+export function awgDownKeys(info: CheckInfo | null): Set<string> {
+  const containers = info?.amnezia_containers ?? []
+  const keys = new Set<string>()
+  for (const c of info?.awg_down ?? []) {
+    const key = awgKeyOf(c, containers)
+    if (key) keys.add(key)
+  }
+  return keys
+}
+
+// healer statistics for a protocol tab key
+export function awgHealOf(info: CheckInfo | null, key: string) {
+  const inst = key === 'awg3' ? 'awg3' : key === 'awg' ? 'awg2' : ''
+  return inst ? info?.awg_heal?.[inst] : undefined
 }
 
 export function parseCheckInfo(server: Server): CheckInfo | null {

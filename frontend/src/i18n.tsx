@@ -1091,6 +1091,9 @@ const EN: Record<string, string> = {
   'выход в интернет': 'internet exit',
   'выход в интернет, {org}': 'internet exit, {org}',
   'Протоколы': 'Protocols',
+  'Автоподъем интерфейса: {n} раз, последний {time}': 'Interface restarted automatically: {n} times, last {time}',
+  'Интерфейс не поднят: клиенты не могут подключиться': 'The interface is down: clients cannot connect',
+  'интерфейс не работает': 'interface is down',
   'Протоколы появятся после успешной проверки сервера.':
     'Protocols appear after a successful server check.',
   'Docker на сервере недоступен.': 'Docker is not available on the server.',

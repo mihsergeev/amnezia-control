@@ -59,11 +59,34 @@ _PROTO_PROBE = (
     'if printf "%s" "$cfg" | grep -qiE "^(RandomTrailers|DisableCookies)"; then k=awg31; '
     'elif printf "%s" "$cfg" | grep -qi "^HeaderProtectionKey"; then k=awg3; '
     'elif printf "%s" "$cfg" | grep -qE "^#? *I1"; then k=awg2; '
-    "else k=awg1; fi; fi ;; "
+    "else k=awg1; fi; "
+    # amneziawg-go may die while the container stays Up: then there is no
+    # interface and every client just looks offline. Same test as the boot unit.
+    'i=${f##*/}; i=${i%.conf}; '
+    "$D exec \"$c\" sh -c 'p=$(awg show \"$0\" listen-port 2>/dev/null || wg show \"$0\" listen-port 2>/dev/null); "
+    "[ \"${p:-0}\" -gt 0 ] 2>/dev/null && ip -4 addr show dev \"$0\" 2>/dev/null | grep -q inet' \"$i\" "
+    ">/dev/null 2>&1 || echo \"AWGDOWN=$c\"; "
+    "fi ;; "
     "esac; "
     'echo "PROTO=$c|$k"; '
     "done"
 )
+
+# Repairs done by the node's AWG healer (awg_heal): "<count> <failed> <epoch> <ok>".
+AWG_HEAL_STATE_DIR = "/var/lib/acontrol-awg-heal"
+_AWG_HEAL_PROBE = (
+    f"for f in {AWG_HEAL_STATE_DIR}/awg2 {AWG_HEAL_STATE_DIR}/awg3; do "
+    '[ -r "$f" ] && echo "AWGHEAL=${f##*/}|$(head -c 80 "$f")"; done; true'
+)
+_AWG_HEAL_LINE = re.compile(r"(awg2|awg3)\|(\d{1,9}) (\d{1,9}) (\d{1,12}) ([01])")
+
+
+def parse_awg_heal(value: str) -> tuple[str, dict] | None:
+    m = _AWG_HEAL_LINE.fullmatch(value.strip())
+    if not m:
+        return None
+    name, count, failed, at, ok = m.groups()
+    return name, {"count": int(count), "failed": int(failed), "at": int(at), "ok": ok == "1"}
 
 _NATIVE_PROTO_PROBE = (
     "for pair in wireguard:acontrol-wireguard openvpn-native:acontrol-openvpn-native; do "
@@ -90,7 +113,8 @@ CHECK_COMMAND = (
     "if docker ps --format '{{.Names}}' 2>/dev/null; then D=docker; "
     "elif sudo -n docker ps --format '{{.Names}}' 2>/dev/null; then D='sudo -n docker'; "
     "else echo DOCKER_UNAVAILABLE; D=''; fi; "
-    '[ -n "$D" ] && { ' + _PROTO_PROBE + "; " + _NATIVE_PROTO_PROBE + "; } || true"
+    '[ -n "$D" ] && { ' + _PROTO_PROBE + "; " + _NATIVE_PROTO_PROBE + "; } || true; "
+    + _AWG_HEAL_PROBE
 )
 
 
@@ -184,6 +208,10 @@ class CheckResult:
     # Public live evidence for a previously configured GRE-over-AWG underlay.
     cascade_link: dict = field(default_factory=dict)
     manual_cascade: dict = field(default_factory=dict)
+    # AWG containers whose interface is not up (the engine died)
+    awg_down: list[str] = field(default_factory=list)
+    # repairs by the node's healer: {"awg3": {"count", "failed", "at", "ok"}}
+    awg_heal: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -198,6 +226,8 @@ class CheckResult:
             "tunnels": self.tunnels,
             "cascade_link": self.cascade_link,
             "manual_cascade": self.manual_cascade,
+            "awg_down": self.awg_down,
+            "awg_heal": self.awg_heal,
         }
 
 
@@ -244,6 +274,14 @@ def _parse_check_output(output: str) -> CheckResult:
             result.cascade_link = cascade_underlay.parse_probe(line.removeprefix("AWGUNDERLAY="))
         elif line.startswith("MANUAL_CASCADE="):
             result.manual_cascade = cascade_manual.parse_probe(line.removeprefix("MANUAL_CASCADE="))
+        elif line.startswith("AWGDOWN="):
+            name = line.removeprefix("AWGDOWN=")
+            if name and name not in result.awg_down:
+                result.awg_down.append(name)
+        elif line.startswith("AWGHEAL="):
+            heal = parse_awg_heal(line.removeprefix("AWGHEAL="))
+            if heal:
+                result.awg_heal[heal[0]] = heal[1]
         elif line.startswith("PROTO="):
             name, _, kind = line.removeprefix("PROTO=").partition("|")
             if name and kind:

@@ -3694,6 +3694,16 @@ button.srv-hop-selected {
   font-size: 0.8rem;
 }
 
+.proto-badge.proto-badge-down {
+  background: rgba(231, 76, 60, 0.16);
+  color: #ff7b6e;
+}
+
+.proto-down-note {
+  color: #ff7b6e;
+  font-size: 0.78rem;
+}
+
 .srv-proto-row button {
   margin-left: auto;
   padding: 0.3rem 0.8rem;
@@ -4492,6 +4502,11 @@ tr.row-link:hover td {
 
 :root[data-theme='light'] .proto-badge {
   color: #15803d;
+}
+
+:root[data-theme='light'] .proto-badge.proto-badge-down,
+:root[data-theme='light'] .proto-down-note {
+  color: #c0392b;
 }
 
 :root[data-theme='light'] .group-sum-bad,

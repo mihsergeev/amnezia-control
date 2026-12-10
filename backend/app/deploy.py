@@ -678,6 +678,7 @@ def build_script(
         f'sudo docker exec $CONT sh -c {_shell_quote(_BRINGUP)}',
         f'echo {_b64(_systemd_unit())} | base64 -d | sudo tee /etc/systemd/system/awg-up.service >/dev/null',
         "sudo systemctl daemon-reload && sudo systemctl enable awg-up.service >/dev/null 2>&1",
+        *_heal_lines("awg2"),
         # READBACK-проверка: убеждаемся, что интерфейс РЕАЛЬНО поднялся и слушает,
         # а не молча провалился (awg-quick up мог упасть — напр. новый базовый образ
         # сменил поведение). Раньше здесь стоял `|| true` и DEPLOY_DONE печатался
@@ -804,6 +805,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         f'echo {_b64(_systemd_unit_v3())} | base64 -d | sudo tee '
         "/etc/systemd/system/awg3-up.service >/dev/null",
         "sudo systemctl daemon-reload && sudo systemctl enable awg3-up.service >/dev/null 2>&1",
+        *_heal_lines("awg3"),
         # readback: убеждаемся, что интерфейс реально поднялся (иначе битую ноду
         # пометили бы «готова» — та же защита, что у 2.0)
         # В образе 3.0 (собран из исходников amneziawg-tools) бинарь называется
@@ -818,6 +820,12 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         "echo DEPLOY_DONE",
     ]
     return "\n".join(parts) + "\n"
+
+
+def _heal_lines(instance: str) -> list[str]:
+    from app import awg_heal  # awg_heal imports this module
+
+    return awg_heal.deploy_lines(instance)
 
 
 def _shell_quote(s: str) -> str:

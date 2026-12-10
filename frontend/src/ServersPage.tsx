@@ -10,6 +10,8 @@ import {
 import {
   api,
   ApiError,
+  awgDownKeys,
+  awgHealOf,
   deleteCascade,
   listCascades,
   parseCheckInfo,
@@ -298,6 +300,7 @@ function pctLevel(p: number, warn: number): string {
 
 function isProblem(s: Server, m: NodeMetric | undefined): boolean {
   if (s.last_check_ok === false) return true
+  if (s.last_check_ok === true && (parseCheckInfo(s)?.awg_down?.length ?? 0) > 0) return true
   if (!m) return false
   return (
     cpuLevel(m) === 'res-crit' ||
@@ -373,6 +376,26 @@ function ServerDetail({
     info?.protocols ?? {},
   )
   const online = server.last_check_ok === true
+  const down = awgDownKeys(info)
+  // badge of a protocol: red when its AWG interface is down, the title tells
+  // how often the node's healer brought it back
+  function protoBadge(p: Protocol) {
+    const heal = awgHealOf(info, p.key)
+    const healed = heal && heal.count > 0
+      ? t('Автоподъем интерфейса: {n} раз, последний {time}', {
+          n: heal.count,
+          time: new Date(heal.at * 1000).toLocaleString(lang === 'en' ? 'en-GB' : 'ru-RU'),
+        })
+      : ''
+    const isDown = online && down.has(p.key)
+    const title = [isDown ? t('Интерфейс не поднят: клиенты не могут подключиться') : '', healed].filter(Boolean).join('. ')
+    return (
+      <>
+        <span className={`proto-badge${isDown ? ' proto-badge-down' : ''}`} title={title || undefined}>{p.label}</span>
+        {isDown && <span className="proto-down-note">{t('интерфейс не работает')}</span>}
+      </>
+    )
+  }
   const memPct = m ? pct(m.mem_used, m.mem_total) : 0
   const diskPct = m ? pct(m.disk_used, m.disk_total) : 0
   const cpuPct = m?.cpu_pct != null ? Math.round(m.cpu_pct) : null
@@ -579,7 +602,7 @@ function ServerDetail({
                   }
                 }}
               >
-                <span className="proto-badge">{p.label}</span>
+                {protoBadge(p)}
                 <button
                   className="primary-ghost"
                   tabIndex={-1}
@@ -593,7 +616,7 @@ function ServerDetail({
               </div>
             ) : (
               <div className="srv-proto-row" key={p.key}>
-                <span className="proto-badge">{p.label}</span>
+                {protoBadge(p)}
               </div>
             ),
           )

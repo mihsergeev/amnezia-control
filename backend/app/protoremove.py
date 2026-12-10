@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import awg, deploy, native_vpn, openvpn, xray
+from app import awg, awg_heal, deploy, native_vpn, openvpn, xray
 from app import bulk_issue_state
 from app.models import (
     AwgConfig,
@@ -129,6 +129,10 @@ async def remove(conn, protocol: str) -> RemoveResult:
     if "REMOVED" not in lines:
         raise RemoveError(f"Контейнер {container} не удалился: {(out.stderr or '').strip()}")
     res = RemoveResult(container=container, kind=kind, snapshot=snap)
+    if any(line.startswith("UNIT ") for line in lines):
+        # the boot unit is gone, its healer goes with it (best-effort: the
+        # healer does nothing without the unit anyway)
+        await conn.run("sudo -n sh -c " + shlex.quote(awg_heal.remove_script()), check=False)
     for line in lines:
         if line.startswith("MOVED "):
             res.moved.append(line.removeprefix("MOVED "))
