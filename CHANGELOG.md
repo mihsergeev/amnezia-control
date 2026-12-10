@@ -9,6 +9,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 - AmneziaWG client protocols restart their interface by themselves. When `amneziawg-go` dies inside a running container (for example, killed by the OOM-killer on a small node), `awg0` disappears while the container stays up, and nothing brought it back until the next reboot. A root timer on the node (`acontrol-awg-heal@awg2`, `@awg3`) checks the interface every minute and reruns the node's own boot unit when it is down. A live interface is never reloaded. The timer does nothing while the protocol is being deployed, when its container is stopped, or after the protocol is removed. It also lowers the OOM priority of `amneziawg-go`.
 - New AWG deployments install the timer. The panel adds it to existing nodes in the background without restarting the VPN, and removes it with the protocol.
 - The server check tells a dead interface from a protocol without online clients: the protocol is shown in red, the server appears under Problems, and alerts report an interface that stays down, comes back, or was restarted automatically.
+- The backend image installs the Debian glibc security update (CVE-2026-136270).
 
 ## [0.84.103] - 2026-12-07
 
