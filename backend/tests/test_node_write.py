@@ -36,8 +36,9 @@ async def test_write_file_ok(mod):
 class _OvpnConn:
     """Нода OpenVPN: отвечает на revoke, clientsTable, статус-лог и рестарт."""
 
-    def __init__(self, online: str):
+    def __init__(self, online: str, crl_live: bool = True):
         self.online = online
+        self.crl_live = crl_live
         self.cmds: list[str] = []
 
     async def run(self, cmd, input=None, check=False):  # noqa: A002
@@ -45,6 +46,8 @@ class _OvpnConn:
         out = ""
         if "easyrsa revoke" in cmd:
             out = "REVOKED_OK\n"
+        elif "CRL_LIVE" in cmd:
+            out = "CRL_LIVE\n" if self.crl_live else ""
         elif "openvpn-status.log" in cmd:
             out = (
                 "OpenVPN CLIENT LIST\nCommon Name,Real Address,Bytes Received,"
@@ -58,9 +61,13 @@ class _OvpnConn:
         return type("R", (), {"exit_status": 0, "stdout": out, "stderr": ""})()
 
 
-@pytest.mark.parametrize(("online", "restarted"), [("cid1", True), ("other", False)])
-async def test_openvpn_revoke_drops_live_session(online, restarted):
+@pytest.mark.parametrize(("online", "crl_live", "restarted"), [
+    ("cid1", True, True), ("other", True, False),
+    # openvpn started without the readable CRL copy cannot reload it
+    ("other", False, True),
+])
+async def test_openvpn_revoke_drops_live_session(online, crl_live, restarted):
     # CRL не рвет открытую сессию: подключенного отозванного рвем рестартом
-    conn = _OvpnConn(online)
+    conn = _OvpnConn(online, crl_live)
     await openvpn.revoke_client(conn, "amnezia-openvpn", "cid1")
     assert any(" restart " in c for c in conn.cmds) is restarted
