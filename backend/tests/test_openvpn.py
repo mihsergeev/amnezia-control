@@ -65,8 +65,9 @@ def test_deploy_script_preserves_live_pki_before_guard() -> None:
     хост ДО guard `test -f ca.crt`, иначе guard сгенерил бы новый CA и все
     клиентские сертификаты стали бы невалидны (класс инцидента de-hz)."""
     s = openvpn.build_deploy_script(8443, "tile.openstreetmap.org", "203.0.113.9")
-    assert "-s 10.8.0.0/24 ! -o tun0 -j MASQUERADE" in s
-    assert "-s 10.8.0.0/24 -o eth0 -j MASQUERADE" not in s
+    # the subnet comes from server.conf when the container starts
+    assert '-s "$NET" ! -o tun0 -j MASQUERADE' in openvpn._OVPN_START
+    assert "-o eth0 -j MASQUERADE" not in openvpn._OVPN_START
     assert 'grep -Fxq "$C"' in s
     assert 'SRC="$C"' in s
     # перенос конфига из контейнера на хост

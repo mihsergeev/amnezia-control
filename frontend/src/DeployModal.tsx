@@ -13,6 +13,8 @@ type Props = {
   serverName: string
   mode: 'deploy' | 'update' | 'adopt' | 'upgrade31'
   protocol?: DeployProtocol
+  // update with new settings (OpenVPN over Cloak: subnet and ports)
+  updateBody?: Record<string, unknown>
   onClose: () => void
   onDone: () => void
   onUnauthorized: () => void
@@ -23,6 +25,7 @@ export function DeployModal({
   serverName,
   mode,
   protocol = 'awg',
+  updateBody,
   onClose,
   onDone,
   onUnauthorized,
@@ -32,7 +35,8 @@ export function DeployModal({
   const nativeProtocol = protocol === 'wireguard' || protocol === 'openvpn-native'
   const xraySetup = protocol === 'xray' && mode === 'deploy'
   const awgSetup = (protocol === 'awg' || protocol === 'awg3') && mode === 'deploy'
-  const needsSetup = xraySetup || awgSetup || (nativeProtocol && mode === 'deploy')
+  const cloakSetup = protocol === 'openvpn' && mode === 'deploy'
+  const needsSetup = xraySetup || awgSetup || cloakSetup || (nativeProtocol && mode === 'deploy')
   const label =
     protocol === 'xray'
       ? 'XRay'
@@ -54,6 +58,7 @@ export function DeployModal({
   const [autoPort, setAutoPort] = useState(true)
   const [subnet, setSubnet] = useState('')
   const [serverAddress, setServerAddress] = useState('')
+  const [ovpnPort, setOvpnPort] = useState('')
   const [awgParams, setAwgParams] = useState<AwgParameters | null>(null)
   const [transport, setTransport] = useState<'udp' | 'tcp'>('udp')
   const [site, setSite] = useState('')
@@ -169,13 +174,14 @@ export function DeployModal({
           body: mode === 'deploy' ? JSON.stringify({
             port: awgSetup && autoPort ? null : p,
             ...(awgSetup ? { subnet: subnet.trim() || null, server_address: serverAddress.trim() || null, params: awgParams } : {}),
+            ...(cloakSetup ? { subnet: subnet.trim() || null, ovpn_port: Number(ovpnPort) || null } : {}),
             ...(nativeProtocol ? { transport: protocol === 'wireguard' ? 'udp' : transport } : {}),
             ...(xraySetup ? { site: site.trim(), dest: dest.trim() } : {}),
-          }) : undefined,
+          }) : mode === 'update' && updateBody ? JSON.stringify(updateBody) : undefined,
         })
       } catch (err) {
         handleError(err)
-        if ((xraySetup || awgSetup) && err instanceof ApiError && [409, 422].includes(err.status)) {
+        if ((xraySetup || awgSetup || cloakSetup) && err instanceof ApiError && [409, 422].includes(err.status)) {
           setConfigured(false)
         }
         return
@@ -183,7 +189,7 @@ export function DeployModal({
       schedule(2500)
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [serverId, mode, protocol, nativeProtocol, transport, xraySetup, awgSetup, autoPort, subnet, serverAddress, awgParams, site, dest, handleError],
+    [serverId, mode, protocol, nativeProtocol, transport, xraySetup, awgSetup, cloakSetup, autoPort, subnet, serverAddress, ovpnPort, awgParams, site, dest, updateBody, handleError],
   )
 
   // установка запускается один раз за жизнь окна; остановка опроса - только
@@ -238,7 +244,9 @@ export function DeployModal({
             ? t('Контейнер amnezia-awg2 обновляется до протокола 3.1 на месте: порт, ключ сервера и подсеть сохраняются, к конфигу добавляются параметры третьей версии. Клиенты 2.0 после этого не подключатся — их нужно перевыпустить. Перед обновлением снят снимок для отката.')
             : mode === 'adopt'
             ? t('Панель перечитывает конфиг из текущего контейнера, сохраняет его порт и ключи и заменяет его своим образом. Клиенты остаются — туннель кратко перезапустится. Перед этим снят снимок для отката.')
-            : mode === 'update'
+            : mode === 'update' && updateBody
+            ? t('Контейнер пересобирается с новыми настройками. Сертификаты, ключи Cloak и клиенты сохраняются.')
+          : mode === 'update'
             ? t('Сервер тянет свежий базовый образ и пересобирает контейнер. Клиенты и ключи сохраняются.')
             : protocol === 'wireguard'
               ? t('Отдельный обычный WireGuard по UDP. Клиентам выдаются стандартные .conf, без параметров AmneziaWG.')
@@ -279,6 +287,13 @@ export function DeployModal({
                 <label>{t('IPv4-адрес интерфейса')}<input value={serverAddress} onChange={e => setServerAddress(e.target.value)} placeholder={t('Первый адрес подсети')} maxLength={32} /></label>
               </div>
               <AwgAdvanced params={awgParams} onChange={setAwgParams} loadDefaults={() => api(`/api/servers/${serverId}/${protocol}/settings/defaults`)} />
+            </>}
+            {cloakSetup && <>
+              <p className="muted small">{t('Подсеть и порт OpenVPN можно не менять: по умолчанию 10.8.0.0/24 и 1194. Подсеть проверяется на пересечение с сетями сервера, Docker и других VPN. Внешний порт ниже — TCP-порт Cloak, к нему подключаются клиенты.')}</p>
+              <div className="awg-settings-fields">
+                <label>{t('Подсеть OpenVPN (CIDR)')}<input value={subnet} onChange={e => setSubnet(e.target.value)} placeholder="10.8.0.0/24" maxLength={32} spellCheck={false} /></label>
+                <label>{t('Порт OpenVPN внутри контейнера')}<input type="number" min={1} max={65535} value={ovpnPort} onChange={e => setOvpnPort(e.target.value)} placeholder="1194" /></label>
+              </div>
             </>}
             {xraySetup && <div className="reality-setup">
               <label>

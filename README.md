@@ -60,6 +60,7 @@ The [AmneziaVPN desktop client](https://amnezia.org) is great for personal use â
 - Add servers with one-command onboarding (auto-setup over SSH password, or a copy-paste root script)
 - Import already-deployed servers from an AmneziaVPN "full access" `vpn://` link or a bulk host list
 - Deploy AmneziaWG / AmneziaWG 3.1 / XRay / OpenVPN-over-Cloak to a clean server (build-on-target, config-preserving); a busy port is caught before the install starts, and the install window offers another one
+- **OpenVPN over Cloak settings**: subnet, the OpenVPN and Cloak ports, a client profile (DNS, cipher, routes, extra directives) without reissuing certificates, router files (`.ovpn` + `ck-client.json`) for Keenetic/Entware and built-in diagnostics
 - **AmneziaWG 3.1** as a separate protocol next to 2.0 and legacy: own container, port and subnet, so both versions run on one node. The AmneziaVPN app labels these connections "version 3.1"
 - **In-place upgrade from 2.0 to 3.1** ("Upgrade to 3.1" on the 2.0 tab): same container, port, server key and subnet, with a snapshot taken first for rollback. 2.0 clients stop connecting afterwards and have to be reissued. Nodes installed back on 3.0 move to 3.1 with **Rebuild**
 - AmneziaWG 3.1 is built from source at pinned tags and installs on old Docker too (19.03 and early 20.10)

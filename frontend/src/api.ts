@@ -919,6 +919,40 @@ export type OvpnConfig = {
   name: string
 }
 
+export type OvpnClientProfile = {
+  dns1: string
+  dns2: string
+  cipher: string
+  full_tunnel: boolean
+  routes: string[]
+  extra: string
+  local_port: number
+}
+
+export type OvpnCloakSettings = {
+  subnet: string
+  ovpn_port: number
+  port: number
+  ciphers: string[]
+  auth: string
+  proxybook_port: number | null
+  ss_port: number | null
+  redir: string
+  profile: OvpnClientProfile
+  dns_default: string[]
+}
+
+export type OvpnServerSettings = { subnet?: string; ovpn_port?: number; port?: number }
+
+export type OvpnCheck = { id: string; ok: boolean | null; detail: string; optional?: boolean }
+
+export type OvpnDiagnostics = { ok: boolean; checks: OvpnCheck[] }
+
+// Separate client files for a router: <name>.ovpn + ck-client.json + README in one zip.
+export async function downloadOvpnRouterFiles(serverId: number, clientId: string): Promise<void> {
+  await downloadPost(`/api/servers/${serverId}/openvpn/router-files`, { client_id: clientId }, 'openvpn-cloak.zip')
+}
+
 export type XrayClient = {
   group_name?: string
   device_name?: string

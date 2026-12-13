@@ -13,6 +13,7 @@ import {
   type Server,
   type VersionInfo,
   type DeployProtocol,
+  type OvpnServerSettings,
   type NativeCreatedClient,
   type NativeClientConfig,
 } from './api'
@@ -47,7 +48,7 @@ type Props = {
   onClose: () => void
   onUnauthorized: () => void
   // без него кнопок обновления протокола нет (окно открыто из поиска)
-  onRequestUpdate?: (protocol: DeployProtocol) => void
+  onRequestUpdate?: (protocol: DeployProtocol, settings?: OvpnServerSettings) => void
   onRequestUpgrade31?: () => void
   onRequestAdopt?: () => void
   // вкладка, открытая сразу; без нее - первая (самый новый протокол)
@@ -595,7 +596,7 @@ export function ClientsModal({
             protocol={proto}
             groupName={server.group_name}
             onUnauthorized={onUnauthorized}
-            onRequestUpdate={onRequestUpdate && (() => onRequestUpdate(proto))}
+            onRequestUpdate={onRequestUpdate && ((settings) => onRequestUpdate(proto, settings))}
             focusClient={focus}
           />
         )}

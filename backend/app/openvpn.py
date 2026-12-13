@@ -6,6 +6,7 @@
 """
 
 import base64
+import ipaddress
 import json
 import re
 import secrets
@@ -28,6 +29,9 @@ SS_DIR = "/opt/amnezia/shadowsocks"
 PKI = f"{OVPN_DIR}/pki"
 EASYRSA = "/usr/share/easy-rsa"
 CONTAINER_NAME = "amnezia-openvpn-cloak"
+# Client profile of the panel (DNS, routes, extra directives) lives next to the
+# OpenVPN config, so updates, reinstalls and config snapshots keep it.
+CLIENT_PROFILE = f"{OVPN_DIR}/acontrol-client.json"
 _DOCKER = 'DOCKER=$({ [ -w /var/run/docker.sock ] || [ -w /run/docker.sock ]; } && echo docker || echo "sudo -n docker"); '
 
 # Шаблон .ovpn (формат «Для приложения AmneziaVPN»): DNS шаблонизирован,
@@ -75,6 +79,43 @@ remote 127.0.0.1 1194
 
 </tls-auth>
 """
+
+
+def render_ovpn(
+    *, host: str, ca: str, cert: str, key: str, ta: str, cipher: str = "",
+    auth: str = "SHA512", routes=None, dns=None, windows_dns: bool = True,
+    remote_port: int = 1194, extra=(),
+) -> str:
+    """Client .ovpn. The defaults give exactly OVPN_TEMPLATE.
+
+    routes=None is the full tunnel, otherwise a list of IPv4Network to route.
+    dns=None keeps the $PRIMARY_DNS placeholders the AmneziaVPN app fills in;
+    a list writes the addresses (a profile for a stock OpenVPN client)."""
+    lines = ["client", "dev tun", "proto tcp", "resolv-retry infinite", "nobind",
+             "persist-key", "persist-tun", "", f"cipher {cipher or 'AES-256-GCM'}"]
+    if cipher:
+        lines.append(f"data-ciphers {cipher}")
+    lines += [f"auth {auth}", "verb 3", "tls-client", "tls-version-min 1.2",
+              "key-direction 1", "remote-cert-tls server"]
+    if routes is None:
+        lines.append("redirect-gateway def1 bypass-dhcp")
+    else:
+        lines += [f"route {net.network_address} {net.netmask}" for net in routes]
+    lines.append("")
+    if dns is None:
+        lines += ["dhcp-option DNS $PRIMARY_DNS", "dhcp-option DNS $SECONDARY_DNS"]
+    else:
+        lines += [f"dhcp-option DNS {address}" for address in dns]
+    if windows_dns:
+        lines.append("block-outside-dns")
+    lines += ["", f"route {host} 255.255.255.255 net_gateway", f"remote 127.0.0.1 {int(remote_port)}"]
+    lines += list(extra)
+    lines += ["", "", ""]
+    blocks = "".join(
+        f"<{tag}>\n{value.strip()}\n\n</{tag}>\n"
+        for tag, value in (("ca", ca), ("cert", cert), ("key", key), ("tls-auth", ta))
+    )
+    return "\n".join(lines) + "\n" + blocks
 
 
 def _new_client_id() -> str:
@@ -339,7 +380,9 @@ async def read_server_bits(
         f"echo ===CKPUB===; cat {CLOAK_DIR}/cloak_public.key; "
         f"echo ===CKUID===; cat {CLOAK_DIR}/cloak_bypass_uid.key; "
         f"echo ===CKCFG===; cat {CLOAK_DIR}/ck-config.json; "
-        f"echo ===SSCFG===; cat {SS_DIR}/ss-config.json 2>/dev/null; echo ===END==="
+        f"echo ===SSCFG===; cat {SS_DIR}/ss-config.json 2>/dev/null; "
+        f"echo ===CONF===; cat {OVPN_DIR}/server.conf 2>/dev/null; "
+        f"echo ===PROFILE===; cat {CLIENT_PROFILE} 2>/dev/null; echo ===END==="
     )
     bundle = await _run(conn, _docker_exec(container, inner))
     try:
@@ -360,6 +403,9 @@ async def read_server_bits(
         "ss_method": ss.get("method", "chacha20-ietf-poly1305"),
         "ss_password": ss.get("password", ""),
         "ss_server_port": str(ss.get("server_port", "6789")),
+        "cloak_config": ck,
+        "server_conf": _section(bundle, "CONF"),
+        "profile": _section(bundle, "PROFILE"),
     }
 
 
@@ -381,13 +427,11 @@ async def issue_client(
     key_pem, csr_pem = _gen_key_csr(cid)
     cert = await _sign_csr(conn, container, cid, csr_pem)
     bits = await read_server_bits(conn, container)
-    link = assemble_ovpn_link(
-        host=host, description=description, dns1=dns1, dns2=dns2,
-        client_id=cid, ca=bits["ca"], cert=cert, key=key_pem, ta=bits["ta"],
-        cloak_pub=bits["cloak_pub"], cloak_uid=bits["cloak_uid"],
-        redir=bits["redir"], cloak_port=bits["cloak_port"],
-        ss_method=bits["ss_method"], ss_password=bits["ss_password"],
-        ss_server_port=bits["ss_server_port"],
+    from app import openvpn_settings  # noqa: PLC0415 - the module builds on this one
+
+    link = openvpn_settings.render_link(
+        {"client_id": cid, "ca": bits["ca"], "cert": cert, "key": key_pem, "ta": bits["ta"]},
+        host=host, description=description, bits=bits, dns_default=(dns1, dns2),
     )
     date = (await _run(conn, 'date "+%a %b %e %H:%M:%S %Y"')).strip()
     data = await _read_table(conn, container)
@@ -513,7 +557,7 @@ async def resume_client(conn, container, client_id: str) -> None:
 _OVPN_DOCKERFILE = """FROM alpine:3.20
 LABEL maintainer="AmneziaVPN"
 RUN apk add --no-cache openvpn easy-rsa iptables ip6tables net-tools psmisc \\
-  dumb-init shadowsocks-rust openssl bash curl ca-certificates
+  dumb-init shadowsocks-rust openssl bash curl ca-certificates jq
 RUN curl -fsSL -o /usr/local/bin/ck-server \\
   https://github.com/cbeuw/Cloak/releases/download/v2.12.0/ck-server-linux-amd64-v2.12.0 \\
   && echo 'f2bea92c99195ac26cd5749e80d07339d5582c103f73934b414150c6070dae4e  /usr/local/bin/ck-server' | sha256sum -c - \\
@@ -614,11 +658,94 @@ echo GEN_OK
 """
 
 
+# Ciphers the server accepts. AES-256-GCM stays first: old clients without
+# cipher negotiation keep it, and the client profile may pick any of them.
+SERVER_CIPHERS = ("AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305")
+
+# Server settings run INSIDE the image (jq is there), with /opt/amnezia mounted,
+# before the container is recreated. Empty OVPN_PORT/OVPN_NET keep the current
+# values. ProxyBook always follows the OpenVPN port, so Cloak and OpenVPN cannot
+# drift apart. Other keys of the files are kept as they are.
+_OVPN_SETTINGS = """#!/bin/sh
+set -e
+O=/opt/amnezia/openvpn
+K=/opt/amnezia/cloak
+S=/opt/amnezia/shadowsocks
+C="$O/server.conf"
+[ -s "$C" ] || { echo "SETTINGS_ERROR no server.conf"; exit 1; }
+T=$(mktemp)
+if [ -n "$OVPN_PORT" ]; then
+  if grep -q '^port ' "$C"; then sed "s/^port .*/port $OVPN_PORT/" "$C" > "$T"
+  else { echo "port $OVPN_PORT"; cat "$C"; } > "$T"; fi
+  cat "$T" > "$C"
+fi
+P=$(awk '$1 == "port" {print $2; exit}' "$C"); P=${P:-1194}
+SSP=""
+[ -f "$S/ss-config.json" ] && SSP=$(jq -r '.server_port // empty' "$S/ss-config.json")
+if [ "$P" = 443 ] || [ "$P" = "$SSP" ]; then echo "SETTINGS_ERROR port $P is taken in the container"; exit 1; fi
+if [ -n "$OVPN_NET" ]; then
+  grep -q '^server ' "$C" || { echo "SETTINGS_ERROR no server line"; exit 1; }
+  sed "s/^server .*/server $OVPN_NET/" "$C" > "$T" && cat "$T" > "$C"
+fi
+if [ -n "$CIPHERS" ]; then
+  if grep -q '^data-ciphers ' "$C"; then sed "s/^data-ciphers .*/data-ciphers $CIPHERS/" "$C" > "$T"
+  else { cat "$C"; echo "data-ciphers $CIPHERS"; } > "$T"; fi
+  cat "$T" > "$C"
+fi
+rm -f "$T"
+if [ -f "$K/ck-config.json" ]; then
+  jq --arg p "localhost:$P" '.ProxyBook.openvpn = ["tcp", $p]' "$K/ck-config.json" > "$K/ck-config.json.new"
+  mv -f "$K/ck-config.json.new" "$K/ck-config.json"
+fi
+echo "SETTINGS_OK port=$P $(awk '$1 == "server" {print $2"/"$3; exit}' "$C")"
+"""
+
+# start.sh reads the subnet from server.conf on every start, so a new subnet
+# needs no new script. Rules live in own chains that are flushed first: a
+# repeated start replaces them instead of adding duplicates, and the jumps are
+# appended once (the torrent block keeps its place before them).
+_OVPN_START = """#!/bin/bash
+echo "Container startup"
+SRVIP=@SRVIP@
+[ -n "$SRVIP" ] && ifconfig eth0:0 "$SRVIP" netmask 255.255.255.255 up
+if [ ! -c /dev/net/tun ]; then mkdir -p /dev/net; mknod /dev/net/tun c 10 200; fi
+CONF=/opt/amnezia/openvpn/server.conf
+NET=$(awk '$1 == "server" {print $2"/"$3; exit}' "$CONF" 2>/dev/null)
+NET=${NET:-10.8.0.0/255.255.255.0}
+chain() {
+  iptables -t "$1" -N "$2" 2>/dev/null || iptables -t "$1" -F "$2"
+  iptables -t "$1" -C "$3" -j "$2" 2>/dev/null || iptables -t "$1" -A "$3" -j "$2"
+}
+chain filter ACONTROL_OVPN_IN INPUT
+chain filter ACONTROL_OVPN_OUT OUTPUT
+chain filter ACONTROL_OVPN_FWD FORWARD
+chain nat ACONTROL_OVPN_NAT POSTROUTING
+iptables -A ACONTROL_OVPN_IN -i tun0 -j ACCEPT
+iptables -A ACONTROL_OVPN_OUT -o tun0 -j ACCEPT
+iptables -A ACONTROL_OVPN_FWD -i tun0 -j ACCEPT
+iptables -A ACONTROL_OVPN_FWD -m state --state ESTABLISHED,RELATED -j ACCEPT
+# The Docker uplink name changes with several networks, so match "not tun0".
+iptables -t nat -A ACONTROL_OVPN_NAT -s "$NET" ! -o tun0 -j MASQUERADE
+killall -KILL openvpn 2>/dev/null
+killall -KILL ck-server 2>/dev/null
+killall -KILL ssserver 2>/dev/null
+# without the ccd directory openvpn with client-config-dir does not start
+mkdir -p /opt/amnezia/openvpn/ccd
+if [ -f /opt/amnezia/openvpn/ca.crt ]; then (openvpn --config "$CONF" --daemon); fi
+if [ -f /opt/amnezia/shadowsocks/ss-config.json ]; then (ssserver -c /opt/amnezia/shadowsocks/ss-config.json &); fi
+if [ -f /opt/amnezia/cloak/ck-config.json ]; then (ck-server -c /opt/amnezia/cloak/ck-config.json &); fi
+tail -f /dev/null
+"""
+
+
 def _b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
 
 
-def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bool = False) -> str:
+def build_deploy_script(
+    port: int, site: str, server_ip: str = "", *, update: bool = False,
+    subnet: str | None = None, ovpn_port: int | None = None, new_port: int | None = None,
+) -> str:
     """Скрипт build-on-target для OpenVPN/Cloak: собирает образ, генерит PKI +
     Cloak + shadowsocks, поднимает контейнер. Запускается от ssh_user через sudo,
     файлы в /opt пишутся через `base64 -d | sudo tee`. Маркеры DEPLOY_DONE /
@@ -626,14 +753,25 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
 
     server_ip — публичный IP ноды для `ifconfig eth0:0` внутри контейнера; если
     пусто или это хостнейм, определяется на ноде (`ip route get`).
+
+    subnet/ovpn_port: new OpenVPN subnet (CIDR) and port inside the container;
+    None keeps the current ones. new_port: new published Cloak port for an
+    update (by default an update keeps the port of the live container).
     """
     port = int(port)
+    ovpn_net = ""
+    if subnet:
+        net = ipaddress.IPv4Network(subnet, strict=True)
+        ovpn_net = f"{net.network_address} {net.netmask}"
+    ovpn_port_value = str(int(ovpn_port)) if ovpn_port else ""
     if not site or any(ch in site for ch in " \t\n'\"$`\\;&|<>()"):
         site = "tile.openstreetmap.org"
     if any(ch in server_ip for ch in " \t\n'\"$`\\;&|<>()"):
         server_ip = ""
     df_b64 = _b64(_OVPN_DOCKERFILE)
     gen_b64 = _b64(_OVPN_GEN)
+    settings_b64 = _b64(_OVPN_SETTINGS)
+    start_b64 = _b64(_OVPN_START)
     lines = [
         "set +e",
         'fail(){ echo "DEPLOY_ERROR: $1"; exit 1; }',
@@ -645,6 +783,9 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
         "case \"$SRVIP\" in \"\"|*[!0-9.]*) "
         "SRVIP=$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \\([0-9.]*\\).*/\\1/p' | head -1) ;; esac",
         "IMG=amnezia-openvpn-cloak",
+        f"OVPN_PORT={ovpn_port_value}",
+        f"OVPN_NET='{ovpn_net}'",
+        f"CIPHERS={':'.join(SERVER_CIPHERS)}",
         f"C={CONTAINER_NAME}",
         "BUILD=/opt/amnezia-build/ovpn",
         "D=/opt/amnezia",
@@ -665,6 +806,7 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
         'sudo mkdir -p "$BUILD" "$D" || fail mkdir',
         f'echo {df_b64} | base64 -d | sudo tee "$BUILD/Dockerfile" >/dev/null || fail dockerfile',
         f'echo {gen_b64} | base64 -d | sudo tee "$BUILD/gen.sh" >/dev/null || fail genwrite',
+        f'echo {settings_b64} | base64 -d | sudo tee "$BUILD/settings.sh" >/dev/null || fail settingswrite',
         "",
         'log "[3/6] docker build"',
         # `| tail` маскирует код build → проверяем PIPESTATUS, иначе битая сборка
@@ -690,6 +832,7 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
         '  DPORT=$(sudo docker inspect "$SRC" --format '
         '"{{range \\$p,\\$c := .NetworkSettings.Ports}}{{range \\$c}}{{.HostPort}} {{end}}{{end}}" '
         '2>/dev/null | grep -o "[0-9]*" | head -1 || true); [ -n "$DPORT" ] && PORT=$DPORT;',
+        *([f"  PORT={int(new_port)}"] if new_port else []),
         '  log "порт контейнера: $PORT"',
         'fi',
         'if ! sudo test -f "$D/openvpn/ca.crt"; then',
@@ -701,32 +844,14 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
         '  log "конфиг уже есть — сохранён, клиенты не тронуты"',
         "fi",
         "",
-        'log "[5/6] start.sh + фаервол"',
-        'sudo tee "$D/start.sh" >/dev/null <<EOF',
-        "#!/bin/bash",
-        'echo "Container startup"',
-        "ifconfig eth0:0 $SRVIP netmask 255.255.255.255 up",
-        "if [ ! -c /dev/net/tun ]; then mkdir -p /dev/net; mknod /dev/net/tun c 10 200; fi",
-        "iptables -A INPUT -i tun0 -j ACCEPT",
-        "iptables -A FORWARD -i tun0 -j ACCEPT",
-        "iptables -A OUTPUT -o tun0 -j ACCEPT",
-        "iptables -A FORWARD -i tun0 -o eth0 -s 10.8.0.0/24 -j ACCEPT",
-        "iptables -A FORWARD -m state --state ESTABLISHED,RELATED -j ACCEPT",
-        # Номер выходного интерфейса Docker меняется при нескольких сетях.
-        "iptables -t nat -A POSTROUTING -s 10.8.0.0/24 ! -o tun0 -j MASQUERADE",
-        "killall -KILL openvpn 2>/dev/null",
-        "killall -KILL ck-server 2>/dev/null",
-        "killall -KILL ssserver 2>/dev/null",
-        # ccd-каталог обязан существовать, иначе openvpn с client-config-dir не стартует
-        "mkdir -p /opt/amnezia/openvpn/ccd",
-        "if [ -f /opt/amnezia/openvpn/ca.crt ]; then "
-        "(openvpn --config /opt/amnezia/openvpn/server.conf --daemon); fi",
-        "if [ -f /opt/amnezia/shadowsocks/ss-config.json ]; then "
-        "(ssserver -c /opt/amnezia/shadowsocks/ss-config.json &); fi",
-        "if [ -f /opt/amnezia/cloak/ck-config.json ]; then "
-        "(ck-server -c /opt/amnezia/cloak/ck-config.json &); fi",
-        "tail -f /dev/null",
-        "EOF",
+        'log "[5/6] настройки, start.sh, фаервол"',
+        # same validation as on the panel: only digits and dots reach the script
+        'case "$SRVIP" in *[!0-9.]*) SRVIP="" ;; esac',
+        'sudo docker run --rm -e OVPN_PORT="$OVPN_PORT" -e OVPN_NET="$OVPN_NET" -e CIPHERS="$CIPHERS" '
+        '-v "$D":/opt/amnezia -v "$BUILD/settings.sh":/settings.sh --entrypoint sh "$IMG" /settings.sh '
+        '2>&1 | sudo tee "$BUILD/settings.out" | tail -2',
+        'sudo grep -q "^SETTINGS_OK" "$BUILD/settings.out" || fail "OpenVPN settings"',
+        f'echo {start_b64} | base64 -d | sed "s/@SRVIP@/$SRVIP/" | sudo tee "$D/start.sh" >/dev/null || fail startwrite',
         'sudo chmod +x "$D/start.sh"',
         # Cloak слушает TCP → открываем PORT/tcp наружу (Docker публикует, но
         # ufw/firewalld могут блокировать)
@@ -758,11 +883,13 @@ def build_deploy_script(port: int, site: str, server_ip: str = "", *, update: bo
 def assemble_ovpn_link(
     *, host, description, dns1, dns2, client_id, ca, cert, key, ta,
     cloak_pub, cloak_uid, redir, cloak_port, ss_method, ss_password, ss_server_port,
+    ovpn_config: str | None = None,
 ) -> str:
     """Чистая сборка vpn:// из готовых материалов (тестируется без SSH)."""
-    ovpn_config = OVPN_TEMPLATE.format(
-        host=host, ca=ca.strip(), cert=cert.strip(), key=key.strip(), ta=ta.strip()
-    )
+    if ovpn_config is None:
+        ovpn_config = OVPN_TEMPLATE.format(
+            host=host, ca=ca.strip(), cert=cert.strip(), key=key.strip(), ta=ta.strip()
+        )
 
     def dump(obj: dict) -> str:
         return json.dumps(obj, indent=4, ensure_ascii=False, sort_keys=True) + "\n"

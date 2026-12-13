@@ -24,17 +24,19 @@ _MAX_POLLS = 18  # ~6 минут — с запасом на сборку обр�
 
 async def _watch(
     host: str, port: int, user: str, tag: str, label: str,
-    server_id: int, session_factory, settings, diagnostic_store=None,
+    server_id: int, session_factory, settings, diagnostic_store=None, after_done=None,
 ) -> None:
     with debug_context.bind(store=diagnostic_store, operation="deploy", protocol=tag, server_id=server_id):
         try:
-            await _watch_job(host, port, user, tag, label, server_id, session_factory, settings)
+            await _watch_job(host, port, user, tag, label, server_id, session_factory, settings,
+                             after_done)
         except Exception as exc:
             await debug_context.arecord(exc=exc, stage="verify")
             raise
 
 
-async def _watch_job(host, port, user, tag, label, server_id, session_factory, settings) -> None:
+async def _watch_job(host, port, user, tag, label, server_id, session_factory, settings,
+                     after_done=None) -> None:
     async def report(**fields):
         await debug_context.arecord(**fields)
 
@@ -77,6 +79,12 @@ async def _watch_job(host, port, user, tag, label, server_id, session_factory, s
                     "post-deploy re-check failed for server %s", server_id,
                     exc_info=True,
                 )
+            if after_done is not None:
+                try:
+                    await after_done(session_factory, settings, server_id)
+                except Exception as exc:  # noqa: BLE001 - best-effort, the deploy succeeded
+                    await report(level="warning", exc=exc, stage="verify")
+                    log.warning("post-deploy step failed for server %s", server_id, exc_info=True)
             return
         if state == "error":
             await report(text=st.get("log", ""), stage="install")
@@ -91,8 +99,9 @@ async def _watch_job(host, port, user, tag, label, server_id, session_factory, s
     await report(code="timeout", stage="verify")
 
 
-def spawn(app, server, tag: str) -> None:
-    """Запускает фоновую слежку за деплоем (best-effort, не блокирует ответ)."""
+def spawn(app, server, tag: str, after_done=None) -> None:
+    """Запускает фоновую слежку за деплоем (best-effort, не блокирует ответ).
+    after_done(session_factory, settings, server_id) runs after a successful one."""
     factory = getattr(app.state, "session_factory", None)
     if factory is None:
         return
@@ -100,6 +109,7 @@ def spawn(app, server, tag: str) -> None:
         _watch(
             server.host, server.ssh_port, server.ssh_user, tag, server.name,
             server.id, factory, get_settings(), getattr(app.state, "debug_logs", None),
+            after_done,
         )
     )
     _tasks.add(task)

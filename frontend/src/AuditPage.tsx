@@ -63,6 +63,8 @@ const LABELS: Record<string, string> = {
   openvpn_reissue: 'Перевыпущен OpenVPN',
   openvpn_deploy: 'Развёрнут OpenVPN/Cloak',
   openvpn_update: 'Пересобран OpenVPN/Cloak',
+  openvpn_client_profile: 'Изменён клиентский профиль OpenVPN/Cloak',
+  openvpn_router_files: 'Выгружены файлы OpenVPN/Cloak для роутера',
   openvpn_pause: 'OpenVPN на паузе',
   openvpn_resume: 'OpenVPN возобновлён',
   openvpn_config_restore: 'Откат конфига OpenVPN',

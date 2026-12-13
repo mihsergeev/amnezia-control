@@ -3,6 +3,7 @@ import { AmneziaQr } from './AmneziaQr'
 import {
   api,
   ApiError,
+  downloadOvpnRouterFiles,
   pauseClient,
   renameClient,
   setClientLimit,
@@ -12,7 +13,9 @@ import {
   type OvpnState,
   type NativeClientConfig,
   type NativeCreatedClient,
+  type OvpnServerSettings,
 } from './api'
+import { OpenVpnCloakSettings } from './OpenVpnCloakSettings'
 import { ExpiryCell } from './Expiry'
 import { QuickIssueForm } from './QuickIssueForm'
 import { groupClients, clientGroupNames, clientGroupHeader } from './clientGrouping'
@@ -40,7 +43,8 @@ type Props = {
   protocol?: 'openvpn' | 'openvpn-native'
   groupName?: string
   onUnauthorized: () => void
-  onRequestUpdate?: () => void
+  // settings: new subnet/ports of OpenVPN over Cloak, applied by the update
+  onRequestUpdate?: (settings?: OvpnServerSettings) => void
   // карточка одного клиента (открыт из поиска)
   focusClient?: string | null
 }
@@ -99,6 +103,7 @@ export function OpenVpnClients({
     null,
   )
   const [diagnosticFor, setDiagnosticFor] = useState<OvpnClient | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [copied, setCopied] = useState(false)
 
   const handleError = useCallback(
@@ -217,6 +222,18 @@ export function OpenVpnClients({
       if (generation === configGeneration.current) handleError(err)
     } finally {
       if (generation === configGeneration.current) setBusy(null)
+    }
+  }
+
+  async function routerFiles(clientId: string) {
+    setBusy(clientId)
+    setError(null)
+    try {
+      await downloadOvpnRouterFiles(serverId, clientId)
+    } catch (err) {
+      handleError(err)
+    } finally {
+      setBusy(null)
     }
   }
 
@@ -451,6 +468,12 @@ export function OpenVpnClients({
                 {t('+ Выдать конфиг')}
               </button>
               <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 8 }}>
+                {!native && (
+                  <button className="ghost" onClick={() => setSettingsOpen(true)}
+                    title={t('Подсеть, порты, клиентский профиль и диагностика OpenVPN + Cloak')}>
+                    {t('Настройки Cloak')}
+                  </button>
+                )}
                 {(!native || state.capabilities?.config_restore === true) && <RollbackMenu
                   serverId={serverId}
                   serverName={serverName}
@@ -461,7 +484,7 @@ export function OpenVpnClients({
                 {onRequestUpdate && (!native || state.capabilities?.update === true) && (
                   <button
                     className="ghost"
-                    onClick={onRequestUpdate}
+                    onClick={() => onRequestUpdate()}
                     title={native ? t('Обновить контейнер OpenVPN с сохранением порта, сертификатов и клиентов') : t('Пересобрать образ (свежий alpine + cloak); клиенты и PKI сохраняются)')}
                   >
                     {t('Переустановить')}
@@ -605,6 +628,12 @@ export function OpenVpnClients({
                                           onClick: () =>
                                             reissue(c.client_id, c.name),
                                         },
+                                        ...(!native
+                                          ? [{
+                                              label: t('Файлы для роутера (.ovpn + Cloak)'),
+                                              onClick: () => void routerFiles(c.client_id),
+                                            }]
+                                          : []),
                                       ]
                                     : []),
                                   {
@@ -644,6 +673,18 @@ export function OpenVpnClients({
         </>
       )}
 
+      {settingsOpen && (
+        <OpenVpnCloakSettings
+          serverId={serverId}
+          serverName={serverName}
+          onClose={() => setSettingsOpen(false)}
+          onUnauthorized={onUnauthorized}
+          onApplyServer={onRequestUpdate && ((settings) => {
+            setSettingsOpen(false)
+            onRequestUpdate(settings)
+          })}
+        />
+      )}
       {diagnosticFor && <ClientDiagnosticModal
         serverId={serverId}
         protocol={protocol}

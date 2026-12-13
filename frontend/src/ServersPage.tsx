@@ -677,6 +677,7 @@ export function ServersPage({ onUnauthorized }: Props) {
     server: Server
     mode: 'deploy' | 'update' | 'adopt' | 'upgrade31'
     protocol: DeployProtocol
+    body?: Record<string, unknown>
   } | null>(null)
   const [fullAccess, setFullAccess] = useState<{
     server: Server
@@ -2031,9 +2032,15 @@ export function ServersPage({ onUnauthorized }: Props) {
           )}
           onClose={() => setClientsFor(null)}
           onUnauthorized={onUnauthorized}
-          onRequestUpdate={(protocol) => {
+          onRequestUpdate={(protocol, settings) => {
             const srv = clientsFor
             if (!srv) return
+            // the settings window of OpenVPN over Cloak has its own confirmation
+            if (settings) {
+              setClientsFor(null)
+              setDeployFor({ server: srv, mode: 'update', protocol, body: settings })
+              return
+            }
             // на ноде с AmneziaWG 3.0 пересборка мигрирует конфиг до 3.1, и старые
             // клиентские конфиги перестают работать
             const migrates30 = protocol === 'awg3' && isAwg30Node(parseCheckInfo(srv))
@@ -2117,6 +2124,7 @@ export function ServersPage({ onUnauthorized }: Props) {
           serverName={deployFor.server.name}
           mode={deployFor.mode}
           protocol={deployFor.protocol}
+          updateBody={deployFor.body}
           onClose={() => setDeployFor(null)}
           onDone={() => check(deployFor.server)}
           onUnauthorized={onUnauthorized}

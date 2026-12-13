@@ -4781,3 +4781,35 @@ tr.row-link:hover td {
 }
 .awg-settings-fields label { min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .awg-settings-fields input, .awg-settings-fields select { width: 100%; min-width: 0; }
+
+/* OpenVPN + Cloak settings */
+.ovpn-settings-section {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding-top: 10px;
+}
+.ovpn-settings-section h4 {
+  margin: 0 0 8px;
+}
+.ovpn-settings-section textarea {
+  width: 100%;
+  font-family: var(--mono, ui-monospace, monospace);
+}
+.ovpn-checks {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+.ovpn-checks li {
+  padding: 3px 0;
+}
+.ovpn-check-mark {
+  display: inline-block;
+  width: 1.4em;
+}
+.ovpn-checks li.check-fail {
+  color: #e74c3c;
+}
+.ovpn-checks li.check-warn {
+  color: #c99700;
+}

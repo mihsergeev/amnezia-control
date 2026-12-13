@@ -1,10 +1,10 @@
 import asyncssh
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Body, HTTPException, Request, Response, status
 from sqlalchemy import delete, select
 
 from app import (
-    audit, client_metadata, awg, deploy, deploywatch, limits, nodelock, notes, openvpn, pausestore, sshops,
-    torrent,
+    audit, client_metadata, awg, deploy, deploywatch, limits, nodelock, notes, openvpn,
+    openvpn_settings, pausestore, sshops, torrent,
 )
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -17,8 +17,13 @@ from app.schemas import (
     OvpnConfigResponse,
     OvpnCreateRequest,
     OvpnCreateResponse,
+    OvpnClientProfile,
     OvpnDeployRequest,
+    OvpnDiagnosticsOut,
+    OvpnProfileSaved,
     OvpnReissueRequest,
+    OvpnSettingsOut,
+    OvpnUpdateRequest,
     OvpnRevokeRequest,
     OvpnStateOut,
     SnapshotOut,
@@ -364,10 +369,13 @@ async def deploy_openvpn(
     request: Request,
 ) -> dict:
     server = await _get_or_404(server_id, session)
-    script = openvpn.build_deploy_script(body.port, body.site, server.host)
     try:
         async with _connect(server) as conn:
             await deploy.ensure_idle(conn, tag="openvpn")
+            subnet, ovpn_port = await openvpn_settings.check_server_settings(
+                conn, {"ss_port": 6789}, subnet=body.subnet, ovpn_port=body.ovpn_port)
+            script = openvpn.build_deploy_script(
+                body.port, body.site, server.host, subnet=subnet, ovpn_port=ovpn_port)
             # порт проверяем до сборки: иначе упираемся в него только на docker run
             owner = await deploy.port_owner(
                 conn, body.port, "tcp", own=openvpn.CONTAINER_NAME
@@ -384,33 +392,151 @@ async def deploy_openvpn(
     except Exception as exc:  # noqa: BLE001
         raise _ovpn_error(exc) from exc
     deploywatch.spawn(request.app, server, "openvpn")
-    await audit.record(
-        session, user.username, "openvpn_deploy", server.name, f"port {body.port}"
-    )
+    details = f"port {body.port}"
+    if subnet or ovpn_port:
+        details += f", subnet {subnet or openvpn_settings.DEFAULT_SUBNET}, openvpn {ovpn_port or 1194}"
+    await audit.record(session, user.username, "openvpn_deploy", server.name, details)
     return {"started": True}
+
+
+async def _refresh_after_deploy(session_factory, settings, server_id: int) -> None:
+    """After an update the published Cloak port may differ: rebuild stored links."""
+    async with session_factory() as session:
+        server = await session.get(Server, server_id)
+        if server is None:
+            return
+        key_path, _pub = key_paths(settings.data_dir)
+        async with sshops.connect(
+            server.host, server.ssh_port, server.ssh_user, key_path,
+            settings.ssh_connect_timeout, **sshops.route_options(server),
+        ) as conn:
+            container = await openvpn.detect_container(conn)
+            await openvpn_settings.refresh_links(
+                session, conn, container, server, awg.dns_pair(settings.awg_client_dns))
 
 
 @router.post("/update", status_code=status.HTTP_202_ACCEPTED)
 async def update_openvpn(
-    server_id: int, user: CurrentUser, session: SessionDep, request: Request
+    server_id: int, user: CurrentUser, session: SessionDep, request: Request,
+    body: OvpnUpdateRequest | None = Body(default=None),
 ) -> dict:
     """Пересборка образа OpenVPN/Cloak (свежий alpine + cloak). Порт и весь конфиг
     (PKI/cloak/ss) сохраняются — build-скрипт перечитывает их из живого контейнера
-    и берёт его реальный порт, так что клиенты не рвутся."""
+    и берёт его реальный порт, так что клиенты не рвутся. With a body it also
+    changes the subnet, the OpenVPN port in the container or the Cloak port."""
     server = await _get_or_404(server_id, session)
-    # порт/сайт тут неважны: конфиг существует → gen пропускается, порт
-    # детектится из живого контейнера
-    script = openvpn.build_deploy_script(8443, "tile.openstreetmap.org", server.host, update=True)
+    body = body or OvpnUpdateRequest()
+    subnet = ovpn_port = new_port = None
     try:
         async with _connect(server) as conn:
             await deploy.ensure_idle(conn, tag="openvpn")
+            if body.subnet or body.ovpn_port or body.port:
+                container = await openvpn.detect_container(conn)
+                current = await openvpn_settings.read_settings(conn, container)
+                subnet, ovpn_port = await openvpn_settings.check_server_settings(
+                    conn, current, subnet=body.subnet, ovpn_port=body.ovpn_port)
+                if body.port and body.port != current["port"]:
+                    owner = await deploy.port_owner(conn, body.port, "tcp", own=openvpn.CONTAINER_NAME)
+                    if owner:
+                        raise HTTPException(
+                            status.HTTP_409_CONFLICT,
+                            deploy.port_busy_detail(body.port, "tcp", owner, "OpenVPN/Cloak"),
+                        )
+                    new_port = body.port
+            # порт/сайт тут неважны: конфиг существует → gen пропускается, порт
+            # детектится из живого контейнера (или берется new_port)
+            script = openvpn.build_deploy_script(
+                8443, "tile.openstreetmap.org", server.host, update=True,
+                subnet=subnet, ovpn_port=ovpn_port, new_port=new_port)
             await deploy.snapshot_config(conn, "openvpn")
             await deploy.launch(conn, script, tag="openvpn")
     except Exception as exc:  # noqa: BLE001
         raise _ovpn_error(exc) from exc
-    deploywatch.spawn(request.app, server, "openvpn")
-    await audit.record(session, user.username, "openvpn_update", server.name)
+    deploywatch.spawn(request.app, server, "openvpn", after_done=_refresh_after_deploy)
+    changes = ", ".join(
+        f"{name} {value}" for name, value in
+        (("subnet", subnet), ("openvpn", ovpn_port), ("port", new_port)) if value
+    )
+    await audit.record(session, user.username, "openvpn_update", server.name, changes)
     return {"started": True}
+
+
+@router.get("/cloak-settings", response_model=OvpnSettingsOut)
+async def get_settings_openvpn(server_id: int, _: CurrentUser, session: SessionDep) -> OvpnSettingsOut:
+    server = await _get_or_404(server_id, session)
+    try:
+        async with _connect(server) as conn:
+            container = await openvpn.detect_container(conn)
+            current = await openvpn_settings.read_settings(conn, container)
+    except Exception as exc:  # noqa: BLE001
+        raise _ovpn_error(exc) from exc
+    current.pop("bits", None)
+    return OvpnSettingsOut(**current, dns_default=list(_dns_pair()))
+
+
+@router.post("/client-profile", response_model=OvpnProfileSaved)
+async def save_client_profile(
+    server_id: int, body: OvpnClientProfile, user: CurrentUser, session: SessionDep,
+) -> OvpnProfileSaved:
+    """Client settings only: no certificate, Cloak key or server change. Stored
+    configs are rebuilt from the saved keys."""
+    server = await _get_or_404(server_id, session)
+    try:
+        async with _connect(server) as conn:
+            await deploy.ensure_idle(conn, tag="openvpn")
+            container = await openvpn.detect_container(conn)
+            current = await openvpn_settings.read_settings(conn, container)
+            profile = openvpn_settings.normalize_profile(
+                body.model_dump(), strict=True, ciphers=current["ciphers"])
+            await openvpn_settings.write_profile(conn, container, profile)
+            updated = await openvpn_settings.refresh_links(session, conn, container, server, _dns_pair())
+    except Exception as exc:  # noqa: BLE001
+        raise _ovpn_error(exc) from exc
+    await audit.record(session, user.username, "openvpn_client_profile", server.name,
+                       f"configs {updated}")
+    return OvpnProfileSaved(profile=OvpnClientProfile(**profile), updated=updated)
+
+
+@router.post("/router-files")
+async def router_files(
+    server_id: int, body: OvpnConfigRequest, user: CurrentUser, session: SessionDep,
+) -> Response:
+    """Separate client files for a router: .ovpn to 127.0.0.1 and ck-client.json."""
+    server = await _get_or_404(server_id, session)
+    row = await session.scalar(select(OvpnConfig).where(
+        OvpnConfig.server_id == server_id, OvpnConfig.client_id == body.client_id))
+    if row is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "Конфиг не сохранён в панели (клиент создан не через неё) — перевыпустите",
+        )
+    try:
+        async with _connect(server) as conn:
+            container = await openvpn.detect_container(conn)
+            bits = await openvpn.read_server_bits(conn, container)
+        filename, data = openvpn_settings.router_bundle(
+            row.config_amnezia, name=row.name, host=server.host, bits=bits, dns_default=_dns_pair())
+    except (ValueError, KeyError, StopIteration) as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Сохранённый конфиг не разбирается — перевыпустите") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _ovpn_error(exc) from exc
+    await audit.record(session, user.username, "openvpn_router_files", server.name, row.name)
+    return Response(
+        data, media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/diagnostics", response_model=OvpnDiagnosticsOut)
+async def diagnostics(server_id: int, _: CurrentUser, session: SessionDep) -> OvpnDiagnosticsOut:
+    server = await _get_or_404(server_id, session)
+    try:
+        async with _connect(server) as conn:
+            container = await openvpn.detect_container(conn)
+            result = await openvpn_settings.diagnose(conn, container, server.host)
+    except Exception as exc:  # noqa: BLE001
+        raise _ovpn_error(exc) from exc
+    return OvpnDiagnosticsOut(**result)
 
 
 @router.get("/deploy/status", response_model=DeployStatusOut)

@@ -622,6 +622,56 @@ class OvpnRevokeRequest(BaseModel):
 class OvpnDeployRequest(BaseModel):
     port: int = Field(default=8443, ge=1, le=65535)
     site: str = Field(default="tile.openstreetmap.org", max_length=253)
+    # OpenVPN subnet (CIDR) and port inside the container; empty = defaults
+    subnet: str | None = Field(default=None, max_length=32)
+    ovpn_port: int | None = Field(default=None, ge=1, le=65535)
+
+
+class OvpnUpdateRequest(BaseModel):
+    """Update with new server settings; empty fields keep the current ones."""
+    port: int | None = Field(default=None, ge=1, le=65535)
+    subnet: str | None = Field(default=None, max_length=32)
+    ovpn_port: int | None = Field(default=None, ge=1, le=65535)
+
+
+class OvpnClientProfile(BaseModel):
+    dns1: str = Field(default="", max_length=64)
+    dns2: str = Field(default="", max_length=64)
+    cipher: str = Field(default="", max_length=32)
+    full_tunnel: bool = True
+    routes: list[str] = Field(default_factory=list, max_length=64)
+    extra: str = Field(default="", max_length=4000)
+    local_port: int = Field(default=1194, ge=1, le=65535)
+
+
+class OvpnSettingsOut(BaseModel):
+    subnet: str
+    ovpn_port: int
+    port: int
+    ciphers: list[str]
+    auth: str
+    proxybook_port: int | None = None
+    ss_port: int | None = None
+    redir: str
+    profile: OvpnClientProfile
+    dns_default: list[str]
+
+
+class OvpnProfileSaved(BaseModel):
+    profile: OvpnClientProfile
+    updated: int
+
+
+class OvpnCheckOut(BaseModel):
+    id: str
+    ok: bool | None = None
+    detail: str = ""
+    optional: bool = False
+
+
+class OvpnDiagnosticsOut(BaseModel):
+    ok: bool
+    checks: list[OvpnCheckOut]
 
 
 class XrayClientOut(ClientLabels):

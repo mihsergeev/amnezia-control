@@ -4,6 +4,15 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.105] - 2026-12-13
+
+- OpenVPN over Cloak gets a settings window (**Cloak settings** on the protocol tab). Server part: the OpenVPN subnet, the OpenVPN port inside the container and the public Cloak TCP port. The change is applied by rebuilding the container: certificates, Cloak keys, clients and the client profile are kept, Cloak's ProxyBook follows the OpenVPN port, and stored client configs are rebuilt with the new public port. A subnet that overlaps the networks of the server, Docker or another VPN, a busy public port and an OpenVPN port taken by Cloak or Shadowsocks are refused before anything changes. The same subnet and port can be set when the protocol is deployed.
+- Client profile of OpenVPN over Cloak: DNS, the data cipher (one the server accepts), full tunnel or a list of routed networks, and extra OpenVPN directives such as `remap-usr1 SIGTERM`. Saving the profile rebuilds the configs stored in the panel without reissuing certificates or touching Cloak keys. Directives that run programs or replace the server, keys or management (`up`, `script-security`, `remote`, `ca`, `management` and similar) are refused. The profile is kept on the node, so it survives a rebuild and an update of the panel.
+- **Router files (.ovpn + Cloak)** in a client's menu: a zip with a plain `.ovpn` that connects to a local Cloak client (127.0.0.1, port from the profile, 1194 by default), `ck-client.json` for Cloak 2.x and a short README with the `ck-client` command. Meant for routers such as Keenetic with Entware, where the AmneziaVPN app is not available.
+- Container NAT and forwarding rules of OpenVPN over Cloak live in their own chains and are recreated on every start, so restarts no longer add duplicates. Removing the protocol does not touch other protocols.
+- **Diagnostics** in the settings window checks the OpenVPN, Cloak and Shadowsocks processes, listening ports, ProxyBook, the published port, `tun0`, NAT, forwarding, internet access from the container and a TLS handshake with the Cloak port from the panel.
+- Updating the container allows the ciphers AES-256-GCM, AES-128-GCM and CHACHA20-POLY1305 on the server (`data-ciphers`). Existing client configs keep working.
+
 ## [0.84.104] - 2026-12-10
 
 - AmneziaWG client protocols restart their interface by themselves. When `amneziawg-go` dies inside a running container (for example, killed by the OOM-killer on a small node), `awg0` disappears while the container stays up, and nothing brought it back until the next reboot. A root timer on the node (`acontrol-awg-heal@awg2`, `@awg3`) checks the interface every minute and reruns the node's own boot unit when it is down. A live interface is never reloaded. The timer does nothing while the protocol is being deployed, when its container is stopped, or after the protocol is removed. It also lowers the OOM priority of `amneziawg-go`.
