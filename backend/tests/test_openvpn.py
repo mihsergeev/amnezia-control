@@ -129,12 +129,28 @@ async def test_revoke_requires_success_or_an_already_revoked_certificate(tmp_pat
     monkeypatch.setattr(openvpn, "read_status_map", AsyncMock(return_value={}))
     active_crl = tmp_path / "crl.pem"
     active_crl.write_text("old", encoding="utf-8")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.setattr(openvpn, "OVPN_RUN", run_dir.as_posix())
+    monkeypatch.setattr(openvpn, "CRL_RUN", (run_dir / "crl.pem").as_posix())
+    # the running openvpn reloads the readable CRL copy: no restart for an offline client
+    monkeypatch.setattr(openvpn, "_CRL_CHECK", "echo CRL_LIVE")
+    restart = AsyncMock()
+    monkeypatch.setattr(openvpn, "_restart_ovpn", restart)
 
     if already_revoked:
         await openvpn.revoke_client(None, "fixture", "fixture")
         write_table.assert_awaited_once_with(None, "fixture", [])
         assert active_crl.read_text(encoding="utf-8").strip() == "updated"
+        assert (run_dir / "crl.pem").read_text(encoding="utf-8").strip() == "updated"
+        assert oct((run_dir / "crl.pem").stat().st_mode & 0o777) == "0o644"
         assert not cert.exists()
+        restart.assert_not_awaited()
+        # a container started without the copy cannot reload the CRL: restart it
+        cert.touch()
+        monkeypatch.setattr(openvpn, "_CRL_CHECK", "true")
+        await openvpn.revoke_client(None, "fixture", "fixture")
+        restart.assert_awaited_once()
     else:
         with pytest.raises(openvpn.OpenVpnError):
             await openvpn.revoke_client(None, "fixture", "fixture")

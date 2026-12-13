@@ -271,8 +271,15 @@ def test_start_script_rules_do_not_duplicate(tmp_path) -> None:
     stubs = tmp_path / "bin"
     stubs.mkdir()
     (stubs / "iptables").write_text(FAKE_IPTABLES)
-    for name in ("ifconfig", "killall", "openvpn", "ssserver", "ck-server", "mknod", "tail"):
+    for name in ("ifconfig", "killall", "ssserver", "ck-server", "mknod", "tail"):
         (stubs / name).write_text("#!/bin/sh\nexit 0\n")
+    (stubs / "openvpn").write_text(f'#!/bin/sh\necho "$*" > {tmp_path}/openvpn.args\n')
+    (root / "openvpn" / "ccd").mkdir(parents=True, exist_ok=True)
+    (root / "openvpn" / "ccd" / "CID").write_text("disable\n")
+    (root / "openvpn" / "ca.crt").write_text("x")
+    (root / "openvpn" / "crl.pem").write_text("CRL")
+    (root / "openvpn" / "crl.pem").chmod(0o600)
+    run = tmp_path / "run"
     for item in stubs.iterdir():
         item.chmod(0o755)
     ipt = tmp_path / "ipt"
@@ -281,7 +288,8 @@ def test_start_script_rules_do_not_duplicate(tmp_path) -> None:
         (ipt / chain).write_text("")
     (ipt / "filter.FORWARD").write_text("! -i eth0 -j ACONTROL_TORRENT\n")
     start = tmp_path / "start.sh"
-    start.write_text(openvpn._OVPN_START.replace("@SRVIP@", "203.0.113.9").replace("/opt/amnezia", str(root)))
+    start.write_text(openvpn._OVPN_START.replace("@SRVIP@", "203.0.113.9")
+                     .replace("/opt/amnezia", str(root)).replace(openvpn.OVPN_RUN, str(run)))
     env = {"PATH": f"{stubs}:/usr/bin:/bin", "IPT": str(ipt)}
     snapshots = []
     for _ in range(2):
@@ -295,6 +303,41 @@ def test_start_script_rules_do_not_duplicate(tmp_path) -> None:
     # the torrent block stays in front of the VPN accept rules
     assert rules["filter.FORWARD"] == "! -i eth0 -j ACONTROL_TORRENT\n-j ACONTROL_OVPN_FWD\n"
     assert rules["filter.ACONTROL_OVPN_FWD"].count("-i tun0 -j ACCEPT") == 1
+    # pause files and the CRL reach openvpn through copies it can read as nobody
+    assert (run / "ccd" / "CID").read_text() == "disable\n"
+    assert oct((run / "ccd" / "CID").stat().st_mode & 0o777) == "0o644"
+    assert oct((run / "crl.pem").stat().st_mode & 0o777) == "0o644"
+    args = (tmp_path / "openvpn.args").read_text()
+    assert f"--client-config-dir {run}/ccd" in args
+    assert f"--crl-verify {run}/crl.pem" in args
+    assert "--status /openvpn-status.log 10" in args
+
+
+class _CcdConn:
+    def __init__(self, check_output):
+        self.check_output = check_output
+        self.commands = []
+
+    async def run(self, cmd, check=False, input=None):  # noqa: A002
+        self.commands.append(cmd)
+        if "CCD_BLOCKED" in cmd:
+            return _Result(self.check_output)
+        if "cat " in cmd and "server.conf" in cmd:
+            return _Result("client-config-dir /opt/amnezia/openvpn/ccd\n")
+        return _Result("amnezia-openvpn-cloak\n")
+
+
+async def test_pause_refuses_a_container_that_cannot_read_pause_files() -> None:
+    conn = _CcdConn("CCD_BLOCKED\n")
+    with pytest.raises(openvpn.OpenVpnNeedsUpdate):
+        await openvpn.pause_client(conn, "amnezia-openvpn-cloak", "CID")
+    # nothing written, nothing restarted
+    assert not any("disable" in c for c in conn.commands)
+    assert not any(" restart " in c for c in conn.commands)
+    conn = _CcdConn("CCD_OK\n")
+    await openvpn.pause_client(conn, "amnezia-openvpn-cloak", "CID")
+    assert any("disable" in c for c in conn.commands)
+    assert any(" restart " in c for c in conn.commands)
 
 
 # ---------- node checks ----------

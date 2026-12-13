@@ -61,7 +61,7 @@ def _ovpn_error(exc: Exception) -> HTTPException:
         return exc
     if isinstance(exc, deploy.DeployBusy):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
-    if isinstance(exc, openvpn.OpenVpnNotDeployed):
+    if isinstance(exc, (openvpn.OpenVpnNotDeployed, openvpn.OpenVpnNeedsUpdate)):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
     if isinstance(exc, openvpn.OpenVpnError):
         return HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))

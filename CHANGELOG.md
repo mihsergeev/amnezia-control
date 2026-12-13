@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.106] - 2026-12-13
+
+- OpenVPN over Cloak: a revoked client could connect again until the container restarted. The server drops its privileges after start and could not reread the updated CRL, because the panel's data directory on the node is closed to other users. Revoking now always takes effect: a container started by this version reads a copy of the CRL it can reload, and on older containers the panel restarts the container on every revoke. Restarting or rebuilding the container (**Reinstall**) also applies certificates revoked earlier.
+- OpenVPN over Cloak: a paused client kept connecting for the same reason (the server could not read the pause files). A container started by this version reads a copy of them. On an older container the pause is refused with a hint to reinstall the protocol first instead of reporting a pause that does nothing. Clients and keys are kept by the reinstall.
+- OpenVPN over Cloak writes its client status every 10 seconds instead of 60, so a client that has just connected is seen online and is disconnected at once when revoked.
+
 ## [0.84.105] - 2026-12-13
 
 - OpenVPN over Cloak gets a settings window (**Cloak settings** on the protocol tab). Server part: the OpenVPN subnet, the OpenVPN port inside the container and the public Cloak TCP port. The change is applied by rebuilding the container: certificates, Cloak keys, clients and the client profile are kept, Cloak's ProxyBook follows the OpenVPN port, and stored client configs are rebuilt with the new public port. A subnet that overlaps the networks of the server, Docker or another VPN, a busy public port and an OpenVPN port taken by Cloak or Shadowsocks are refused before anything changes. The same subnet and port can be set when the protocol is deployed.

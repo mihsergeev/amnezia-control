@@ -24,6 +24,12 @@ from cryptography.x509.oid import NameOID
 
 OVPN_DIR = "/opt/amnezia/openvpn"
 CCD_DIR = f"{OVPN_DIR}/ccd"  # client-config-dir: файл ccd/<CN> с `disable` = пауза
+# openvpn reads client-config-dir and reloads the CRL after it drops to nobody,
+# while /opt/amnezia on the host is 0700 (and crl.pem 0600): start.sh serves
+# openvpn readable copies of both from here
+OVPN_RUN = "/run/acontrol-ovpn"
+CCD_RUN = f"{OVPN_RUN}/ccd"
+CRL_RUN = f"{OVPN_RUN}/crl.pem"
 CLOAK_DIR = "/opt/amnezia/cloak"
 SS_DIR = "/opt/amnezia/shadowsocks"
 PKI = f"{OVPN_DIR}/pki"
@@ -480,6 +486,8 @@ async def revoke_client(
         f"{pki_env} ./easyrsa gen-crl >/dev/null 2>&1 && "
         f"cp {PKI}/crl.pem {OVPN_DIR}/crl.pem.new && "
         f"mv -f {OVPN_DIR}/crl.pem.new {OVPN_DIR}/crl.pem && "
+        f"{{ [ ! -d {OVPN_RUN} ] || {{ cp {OVPN_DIR}/crl.pem {CRL_RUN}.new && "
+        f"chmod 644 {CRL_RUN}.new && mv -f {CRL_RUN}.new {CRL_RUN}; }}; }} && "
         f"rm -f {PKI}/issued/{cid}.crt {PKI}/reqs/{cid}.req "
         f"{OVPN_DIR}/clients/{cid}.req && echo REVOKED_OK"
     )
@@ -499,7 +507,9 @@ async def revoke_client(
         online = client_id in await read_status_map(conn, container)
     except Exception:  # noqa: BLE001 - статус не прочитался, рестарт не обязателен
         online = False
-    if online:
+    # An openvpn started without the readable CRL copy cannot reload the CRL
+    # (it runs as nobody): only a restart makes it refuse the revoked client.
+    if online or "CRL_LIVE" not in await _run(conn, _docker_exec(container, _CRL_CHECK)):
         await _restart_ovpn(conn, container)
     return online
 
@@ -512,6 +522,24 @@ async def _restart_ovpn(conn, container) -> None:
     )
     if container not in out:
         raise OpenVpnError("контейнер openvpn не поднялся после рестарта")
+
+
+class OpenVpnNeedsUpdate(OpenVpnError):
+    """The running container cannot apply a pause: it needs a rebuild."""
+
+
+# Prints CRL_LIVE when the running openvpn reloads the CRL from the readable copy.
+_CRL_CHECK = f"""PID=$(pidof openvpn | cut -d' ' -f1)
+if [ -n "$PID" ] && tr '\\0' '\\n' < /proc/$PID/cmdline | grep -qx {CRL_RUN}; then echo CRL_LIVE; fi; true"""
+
+
+# Prints CCD_OK when the running openvpn can read pause files: it was started
+# with the readable copy, does not drop privileges, or nobody can reach CCD_DIR.
+_CCD_CHECK = f"""PID=$(pidof openvpn | cut -d' ' -f1)
+if [ -n "$PID" ] && tr '\\0' '\\n' < /proc/$PID/cmdline | grep -qx {CCD_RUN}; then echo CCD_OK
+elif ! grep -q '^user ' {OVPN_DIR}/server.conf; then echo CCD_OK
+elif su -s /bin/sh nobody -c 'test -x {CCD_DIR}' 2>/dev/null; then echo CCD_OK
+else echo CCD_BLOCKED; fi"""
 
 
 async def _ensure_ccd(conn, container) -> None:
@@ -534,6 +562,12 @@ async def pause_client(conn, container, client_id: str) -> None:
         raise OpenVpnError("некорректный clientId")
     cid = shlex.quote(client_id)
     await _ensure_ccd(conn, container)
+    if "CCD_OK" not in await _run(conn, _docker_exec(container, _CCD_CHECK)):
+        raise OpenVpnNeedsUpdate(
+            "Пауза не сработает: OpenVPN в этом контейнере не может прочитать файлы паузы. "
+            "Нажмите «Переустановить» на вкладке OpenVPN + Cloak (клиенты и ключи сохранятся) "
+            "и повторите паузу"
+        )
     await _run(
         conn,
         _docker_exec(container, f"printf 'disable\\n' > {CCD_DIR}/{cid}"),
@@ -731,7 +765,16 @@ killall -KILL ck-server 2>/dev/null
 killall -KILL ssserver 2>/dev/null
 # without the ccd directory openvpn with client-config-dir does not start
 mkdir -p /opt/amnezia/openvpn/ccd
-if [ -f /opt/amnezia/openvpn/ca.crt ]; then (openvpn --config "$CONF" --daemon); fi
+# openvpn reads ccd files (pause) and reloads the CRL (revoke) as nobody, and
+# /opt/amnezia is 0700 on the host: give it readable copies
+RUN=/run/acontrol-ovpn
+rm -rf "$RUN" && mkdir -p "$RUN/ccd"
+for f in /opt/amnezia/openvpn/ccd/*; do [ -f "$f" ] && cp "$f" "$RUN/ccd/"; done
+CRL=""
+if [ -f /opt/amnezia/openvpn/crl.pem ]; then cp /opt/amnezia/openvpn/crl.pem "$RUN/crl.pem" && CRL="--crl-verify $RUN/crl.pem"; fi
+chmod 755 "$RUN" "$RUN/ccd"; chmod 644 "$RUN"/ccd/* "$RUN/crl.pem" 2>/dev/null
+# status every 10 s: revoke kicks a client only when the status shows it online
+if [ -f /opt/amnezia/openvpn/ca.crt ]; then (openvpn --config "$CONF" --client-config-dir "$RUN/ccd" $CRL --status /openvpn-status.log 10 --daemon); fi
 if [ -f /opt/amnezia/shadowsocks/ss-config.json ]; then (ssserver -c /opt/amnezia/shadowsocks/ss-config.json &); fi
 if [ -f /opt/amnezia/cloak/ck-config.json ]; then (ck-server -c /opt/amnezia/cloak/ck-config.json &); fi
 tail -f /dev/null
