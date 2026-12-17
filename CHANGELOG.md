@@ -4,6 +4,10 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- The frontend image is built on the current `nginx:1.31.10-alpine3.24` base image.
+
 ## [0.84.106] - 2026-12-13
 
 - OpenVPN over Cloak: a revoked client could connect again until the container restarted. The server drops its privileges after start and could not reread the updated CRL, because the panel's data directory on the node is closed to other users. Revoking now always takes effect: a container started by this version reads a copy of the CRL it can reload, and on older containers the panel restarts the container on every revoke. Restarting or rebuilding the container (**Reinstall**) also applies certificates revoked earlier.
