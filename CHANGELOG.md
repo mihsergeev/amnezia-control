@@ -7,6 +7,8 @@ All notable changes to Amnezia Control are documented here. The format is based 
 ## [Unreleased]
 
 - The frontend image is built on the current `nginx:1.31.10-alpine3.24` base image.
+- The backend image applies the Debian shadow security update (CVE-2026-150246).
+- The frontend build uses Vite 8.3.8, which fixes a development-server advisory (GHSA-p4f5-76q4-ffq7). The panel does not run the Vite dev server, so released images were not affected.
 
 ## [0.84.106] - 2026-12-13
 
