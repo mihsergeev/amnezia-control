@@ -4,7 +4,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.84.107] - 2026-12-18
 
 - The frontend image is built on the current `nginx:1.31.10-alpine3.24` base image.
 - The backend image applies the Debian shadow security update (CVE-2026-150246).
