@@ -4,7 +4,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.84.108] - 2026-12-20
 
 - The frontend image is built on the current `nginx:1.31.11-alpine3.24` base image, and the backend image on the current `python:3.14-slim` base image.
 
