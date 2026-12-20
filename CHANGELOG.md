@@ -4,7 +4,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.84.109] - 2026-12-21
 
 - The backend runs on Python 3.15 (`python:3.15-slim` base image); CI runs the backend tests on 3.15 as well.
 
