@@ -221,7 +221,7 @@ applying to verify the actual client path as well.
 
 ## Architecture
 
-- **Backend** — Python 3.14, FastAPI, SQLAlchemy (async) + Alembic, node management over SSH via `asyncssh`
+- **Backend** — Python 3.15, FastAPI, SQLAlchemy (async) + Alembic, node management over SSH via `asyncssh`
 - **Database** — PostgreSQL 18 (SQLite in tests)
 - **Frontend** — React + Vite + TypeScript, hand-rolled SVG charts, no UI framework
 - **Delivery** — Docker Compose on a single host; the panel builds protocol images *on the target node* from the official `amneziavpn/*` base images, so only a tiny script travels over SSH
@@ -539,7 +539,7 @@ up library updates, regenerate it for the image's platform:
 
 ```bash
 cd backend
-docker run --rm -v "$PWD:/w" -w /w python:3.14-slim sh -c \
+docker run --rm -v "$PWD:/w" -w /w python:3.15-slim sh -c \
   "pip install -q pip-tools && pip-compile -q --generate-hashes --strip-extras \
    --allow-unsafe --no-header -U -o requirements.lock pyproject.toml"
 ```

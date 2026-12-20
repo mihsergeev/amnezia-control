@@ -4,7 +4,7 @@
 # The panel wheel is built in its own stage by hatchling installed from a
 # hash-locked file: with build isolation pip would fetch the latest hatchling
 # and its dependencies without hashes, and they write the package that ships.
-FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76 AS wheel
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS wheel
 WORKDIR /src
 COPY requirements-build.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements-build.lock
@@ -12,7 +12,7 @@ COPY pyproject.toml ./
 COPY app ./app
 RUN pip wheel --no-cache-dir --no-deps --no-build-isolation -w /wheels .
 
-FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 # Apply Debian security updates the pinned base image does not have yet (zlib,
 # zstd: CVE-2026-124851; openssl: CVE-2026-107494, CVE-2026-124709; glibc:

@@ -165,7 +165,7 @@
 
 ## Архитектура
 
-- **Бэкенд** — Python 3.14, FastAPI, SQLAlchemy (async) + Alembic, управление нодами по SSH через `asyncssh`
+- **Бэкенд** — Python 3.15, FastAPI, SQLAlchemy (async) + Alembic, управление нодами по SSH через `asyncssh`
 - **БД** — PostgreSQL 18 (в тестах — SQLite)
 - **Фронтенд** — React + Vite + TypeScript, SVG-графики без сторонних либ, без UI-фреймворка
 - **Доставка** — Docker Compose на одном хосте; образы протоколов панель собирает *на самой ноде* из официальных базовых образов `amneziavpn/*` — по SSH уходит только крошечный скрипт
@@ -478,7 +478,7 @@ npm run dev                                          # http://localhost:5173
 
 ```bash
 cd backend
-docker run --rm -v "$PWD:/w" -w /w python:3.14-slim sh -c \
+docker run --rm -v "$PWD:/w" -w /w python:3.15-slim sh -c \
   "pip install -q pip-tools && pip-compile -q --generate-hashes --strip-extras \
    --allow-unsafe --no-header -U -o requirements.lock pyproject.toml"
 ```
