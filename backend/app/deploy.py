@@ -51,12 +51,13 @@ SUBNET = "10.8.1.0/24"
 # AmneziaWG 3.0 сегодня и заодно независимость от сроков обновления их образа.
 # v3.1.20260828: при DisableCookies = on сервер под нагрузкой молча терял
 # рукопожатия (проверял MAC2 и не мог ответить cookie), а случайный padding
-# мог раздуть пакет больше UDP-окна
-AWG3_GO_TAG = "v3.1.20260828"  # amneziawg-go (движок)
+# мог раздуть пакет больше UDP-окна. v3.1.20261116: I1-I5 и S4 безопасно меняются
+# на ходу, jmin > jmax и отрицательная длина тегов отвергаются, а не переполняются
+AWG3_GO_TAG = "v3.1.20261116"  # amneziawg-go (движок)
 AWG3_TOOLS_TAG = "v3.1.20260812"  # amneziawg-tools (awg / awg-quick)
 # Коммиты этих тегов: тег в git можно переставить, поэтому после clone сверяем
 # HEAD (код собирается и запускается в privileged-контейнере)
-AWG3_GO_COMMIT = "b5928efb6ca19f0153958460c3d141f04abc5c2e"
+AWG3_GO_COMMIT = "08fe3d33bbb116be09a6183d02609311b8b0c9e8"
 AWG3_TOOLS_COMMIT = "ee0f0a9aa34ff0a0da4b3433b9512781cfe02843"
 # Версия протокола в vpn://-ссылке. У приложения это СТРОКА «3.1»
 # (protocolConstants.h: awgV3[] = "3.1"), а не «3»: наши прежние ссылки с "3"
@@ -134,8 +135,8 @@ def _dockerfile(base_ref: str) -> str:
 
 # Официальные multi-arch образы Docker. Индексы в Hub, ECR Public и зеркале Google совпадают.
 # public.ecr.aws — IPv4 endpoint. mirror.gcr.io — кэш Docker Hub.
-_V3_GO_DIGEST = "sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59"  # golang:1.25-alpine
-_V3_ALPINE_DIGEST = "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"  # alpine:3.22
+_V3_GO_DIGEST = "sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"  # golang:1.27-alpine
+_V3_ALPINE_DIGEST = "sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"  # alpine:3.25
 _V3_GO_IMAGE = f"docker.io/library/golang@{_V3_GO_DIGEST}"
 _V3_GO_IMAGE_IPV4 = f"public.ecr.aws/docker/library/golang@{_V3_GO_DIGEST}"
 _V3_GO_IMAGE_MIRROR = f"mirror.gcr.io/library/golang@{_V3_GO_DIGEST}"

@@ -588,7 +588,7 @@ async def resume_client(conn, container, client_id: str) -> None:
 
 # Свой Alpine-образ: openvpn + easy-rsa + shadowsocks-rust(ssserver) + ck-server
 # (Cloak). ifconfig — из net-tools, killall — из psmisc.
-_OVPN_DOCKERFILE = """FROM alpine:3.20
+_OVPN_DOCKERFILE = """FROM alpine:3.25
 LABEL maintainer="AmneziaVPN"
 RUN apk add --no-cache openvpn easy-rsa iptables ip6tables net-tools psmisc \\
   dumb-init shadowsocks-rust openssl bash curl ca-certificates jq

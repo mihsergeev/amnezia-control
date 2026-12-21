@@ -34,11 +34,11 @@ SPECS = {
                            1194, "10.84.0.0/24", "tun0", "/opt/amnezia/openvpn"),
 }
 
-WG_DOCKERFILE = """FROM alpine:3.24
+WG_DOCKERFILE = """FROM alpine:3.25
 RUN apk add --no-cache wireguard-go wireguard-tools iproute2 iptables bash dumb-init curl
 ENTRYPOINT ["dumb-init","/bin/sh","/entrypoint.sh"]
 """
-OVPN_DOCKERFILE = """FROM alpine:3.24
+OVPN_DOCKERFILE = """FROM alpine:3.25
 RUN apk add --no-cache openvpn easy-rsa openssl iproute2 iptables dumb-init socat curl
 RUN ln -s /run/openvpn/status.log /openvpn-status.log
 ENTRYPOINT ["dumb-init","/bin/sh","/entrypoint.sh"]

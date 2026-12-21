@@ -154,8 +154,8 @@ def test_mptcp_optout_covers_gateway_exit_and_geo_check() -> None:
 
 def test_cascade_security_release_keeps_reality_identity() -> None:
     assert cascade.XRAY_IMAGE == (
-        "ghcr.io/xtls/xray-core:26.10.31"
-        "@sha256:ceabeac03a89d991d2a247361825c1d1d2e9c91cd5dc010f298c7dc0c2f325c9"
+        "ghcr.io/xtls/xray-core:26.11.9"
+        "@sha256:9812e382e229e9ed63fd179bf1a4e3fe244c12ff3ae4fd8128745d79c87575ab"
     )
     entry = json.loads(cascade.entry_gateway_config("vless", "198.51.100.20", VLESS))
     exit_cfg = json.loads(cascade.exit_vless_config(VLESS))

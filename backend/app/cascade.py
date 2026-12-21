@@ -41,8 +41,8 @@ from app.config import get_settings
 # X25519MLKEM768. UUID и ключи каскада при обновлении сохраняются.
 # Tag plus digest: a tag on GHCR can be moved, the digest cannot. The digest is the
 # one already running on production cascades (checked 2026-11-24).
-XRAY_VERSION = "26.10.31"
-XRAY_DIGEST = "sha256:ceabeac03a89d991d2a247361825c1d1d2e9c91cd5dc010f298c7dc0c2f325c9"
+XRAY_VERSION = "26.11.9"
+XRAY_DIGEST = "sha256:9812e382e229e9ed63fd179bf1a4e3fe244c12ff3ae4fd8128745d79c87575ab"
 XRAY_IMAGE = f"ghcr.io/xtls/xray-core:{XRAY_VERSION}@{XRAY_DIGEST}"
 XRAY_PULL_SECONDS = (55, 45, 35)
 

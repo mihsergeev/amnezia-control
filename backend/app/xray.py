@@ -36,7 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # профиль firefox с клиентом 26.3.27 (FirefoxAuto148) проверен на 26.10.31
 # реальным трафиком; серверный конфиг, UUID и ключи при обновлении сохраняются.
 # Это не подтверждает совместимость более старых XRay и клиентов на sing-box.
-XRAY_RELEASE = "v26.10.31"
+XRAY_RELEASE = "v26.11.9"
 DEFAULT_REALITY_SITE = "www.googletagmanager.com"
 XRAY_DIR = "/opt/amnezia/xray"
 SERVER_JSON = f"{XRAY_DIR}/server.json"
@@ -842,16 +842,16 @@ async def revoke_client(
     await _restart(conn, container)
 
 
-_XRAY_DOCKERFILE = """FROM alpine:3.15
+_XRAY_DOCKERFILE = """FROM alpine:3.25
 LABEL maintainer="AmneziaVPN"
-ARG XRAY_RELEASE="v26.10.31"
+ARG XRAY_RELEASE="v26.11.9"
 RUN apk add --no-cache curl unzip bash openssl netcat-openbsd dumb-init rng-tools xz jq
 RUN apk --update upgrade --no-cache
 RUN mkdir -p /opt/amnezia/xray
 RUN curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \\
   https://github.com/XTLS/Xray-core/releases/download/${XRAY_RELEASE}/Xray-linux-64.zip -o /root/xray.zip \\
   && case "$XRAY_RELEASE" in \\
-    v26.10.31) SUM=e4bd9119f50ae7c41658b1abd0679ae06f98bd864a2907ff33f2f2cf7081b214 ;; \\
+    v26.11.9) SUM=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;; \\
     *) echo "no pinned sha256 for $XRAY_RELEASE" >&2; exit 1 ;; \\
   esac \\
   && echo "$SUM  /root/xray.zip" | sha256sum -c - \\
