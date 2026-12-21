@@ -226,7 +226,6 @@ async def test_geo_vet_workdir_is_not_backed_up_or_restored(client, tmp_path):
     assert [path.name for path in files] == ["flags.txt"]
 
 
-
 def _tar(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
@@ -765,3 +764,42 @@ async def test_postgres_restore_reseeds_integer_ids_but_not_journal_tokens():
     assert any(params == {"table": "servers"} for _, params in queries)
     assert ('ALTER SEQUENCE ":test schema".servers_id_seq RESTART WITH 42', None) in queries
     assert all('awg_settings_changes' not in query and 'setval' not in query for query, _ in queries)
+
+
+@pytest.mark.parametrize("kind", ["pax", "gnu"])
+async def test_restore_rejects_huge_extended_tar_header(client, auth_headers, kind):
+    """PAX-комментарий или длинное GNU-имя на мегабайты: сжатый архив
+    крошечный, а tarfile прочитал бы заголовок в память целиком. Отказ
+    до чтения заголовка."""
+    from app.api import backup
+
+    buf = io.BytesIO()
+    fmt = tarfile.PAX_FORMAT if kind == "pax" else tarfile.GNU_FORMAT
+    with tarfile.open(fileobj=buf, mode="w:gz", format=fmt) as tar:
+        name = "db.json" if kind == "pax" else "data/" + "x" * (backup._MAX_TAR_HEADERS + 1)
+        info = tarfile.TarInfo(name)
+        data = b"{}"
+        info.size = len(data)
+        if kind == "pax":
+            info.pax_headers = {"comment": "A" * (backup._MAX_TAR_HEADERS + 1)}
+        tar.addfile(info, io.BytesIO(data))
+    archive = buf.getvalue()
+    assert len(archive) < 64 * 1024
+    r = await client.post("/api/backup/restore", content=archive,
+                          headers={**auth_headers, "X-Confirm-Password": "testpass"})
+    assert r.status_code == 413, r.text
+
+
+async def test_restore_accepts_ordinary_long_names(client, auth_headers):
+    """Обычные PAX-заголовки (длинное имя файла) по-прежнему проходят проверку."""
+    from app.api import backup
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+        for name, data in (("db.json", b"{}"), ("data/" + "n" * 300, b"x")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    tar = backup._open_restore_archive(buf.getvalue())
+    assert tar.extractfile("db.json").read() == b"{}"
+    assert len(tar.getnames()) == 2

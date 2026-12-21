@@ -1,5 +1,6 @@
 """Скачивание резервной копии панели: дамп БД (JSON) + data-каталог (SSH-ключ)."""
 
+import gzip
 import io
 import json
 import logging
@@ -8,6 +9,7 @@ import re
 import sqlite3
 import tarfile
 import uuid
+import zlib
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -63,6 +65,12 @@ _MAX_RESTORE_BYTES = 100 * 1024 * 1024  # 100 МБ — бэкапы много �
 # историей трафика - сотни мегабайт.
 _MAX_RESTORE_UNPACKED = 512 * 1024 * 1024
 _MAX_RESTORE_MEMBERS = 5000
+# Расширенные заголовки tar (PAX, длинные имена GNU) tarfile читает в память
+# целиком, и размер заголовка в сумму размеров файлов не входит: архив в 0.2 МБ
+# с PAX-комментарием на 200 МБ занимал почти гигабайт памяти до всех проверок.
+# Лимит - на все заголовки архива вместе: настоящему бэкапу хватает ~1.5 КБ на
+# файл даже с длинными именами.
+_MAX_TAR_HEADERS = 16 * 1024 * 1024
 
 # ВСЕ таблицы БД (нет FK, но держим осмысленный порядок: зависимые после
 # servers). Раньше сюда не входили client_limits (сроки авто-отзыва),
@@ -238,6 +246,38 @@ def _restore_files(tar: tarfile.TarFile, data_dir: str, sqlite_paths: set[str]) 
     ):
         raise ValueError("конфликт файла и каталога при восстановлении данных")
     return files
+
+
+class _BoundedReads:
+    """Распакованный поток для tarfile: пока идем по заголовкам, через read()
+    можно прочитать не больше limit байт суммарно. Данные файлов tarfile при
+    этом пропускает seek-ом, а читает только заголовки (Python 3.15 - кусками),
+    так что огромный PAX/GNU-заголовок отвергается, не заняв память. После
+    проверки limit снимаем."""
+
+    def __init__(self, raw, limit: int | None):
+        self.raw, self.limit = raw, limit
+
+    def read(self, size: int = -1) -> bytes:
+        if self.limit is not None:
+            if size is None or size < 0 or size > self.limit:
+                raise HTTPException(413, "архив в распакованном виде слишком большой для бэкапа панели")
+            self.limit -= size
+        return self.raw.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.raw.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self.raw.tell()
+
+
+def _open_restore_archive(body: bytes) -> tarfile.TarFile:
+    stream = _BoundedReads(gzip.GzipFile(fileobj=io.BytesIO(body)), _MAX_TAR_HEADERS)
+    tar = tarfile.open(fileobj=stream, mode="r:")
+    _check_unpacked_size(tar)
+    stream.limit = None
+    return tar
 
 
 def _check_unpacked_size(tar: tarfile.TarFile) -> None:
@@ -617,9 +657,8 @@ async def restore_backup(
         chunks.append(chunk)
     body = b"".join(chunks)
     try:
-        tar = tarfile.open(fileobj=io.BytesIO(body), mode="r:gz")
-        _check_unpacked_size(tar)
-    except (tarfile.TarError, OSError, EOFError) as exc:
+        tar = _open_restore_archive(body)
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "не удалось прочитать архив (ожидается .tar.gz)"
         ) from exc
