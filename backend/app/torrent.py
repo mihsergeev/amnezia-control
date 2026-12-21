@@ -21,6 +21,7 @@ import re
 import shlex
 from datetime import datetime, timedelta, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import delete, select
 
 from app import alerts, audit, awg, deploy, native_vpn, nodelock, openvpn, pausestore, settings_store, sshops
@@ -170,19 +171,46 @@ def status(server_id: int) -> dict | None:
     return _status.get(server_id)
 
 
+# сколько коллектор ждет блокировку AWG ради торрентов. Длинная операция на
+# ноде (смена настроек AWG, удаление протокола) держит ее минутами: раньше сбор
+# ждал до 120 с, упирался в свой таймаут, и нода выглядела offline с ложным
+# алертом. Теперь торренты в этом цикле пропускаем, а снимок ноды сохраняем.
+LOCK_WAIT = 5
+
+
 async def sample(conn, server: Server, nets: list[dict], session_factory=None) -> list[dict]:
-    # A collector snapshot may predate a settings swap or policy PATCH. Refresh
-    # only after acquiring the same lock, and never mutate unresolved settings.
-    async with nodelock.hold("awg", server.id):
-        if session_factory is not None:
-            async with session_factory() as session:
-                fresh = await session.get(Server, server.id)
-                if fresh is None:
-                    return []
-                from app.api.awg_settings import recover
-                await recover(fresh, session)
-                return await _sample(conn, fresh, nets)
-        return await _sample(conn, server, nets)
+    # Нужен ли шаг вообще, решаем до блокировки: без контейнеров с клиентами
+    # и при выключенной блокировке с уже снятыми правилами на ноду не ходим.
+    if not nets:
+        return []
+    enabled = server.torrent_block
+    if session_factory is not None:
+        async with session_factory() as session:
+            enabled = await session.scalar(
+                select(Server.torrent_block).where(Server.id == server.id)
+            )
+    if not enabled and server.id in _cleared:
+        return []
+    entered = False
+    try:
+        # A collector snapshot may predate a settings swap or policy PATCH. Refresh
+        # only after acquiring the same lock, and never mutate unresolved settings.
+        async with nodelock.hold("awg", server.id, wait=LOCK_WAIT):
+            entered = True
+            if session_factory is not None:
+                async with session_factory() as session:
+                    fresh = await session.get(Server, server.id)
+                    if fresh is None:
+                        return []
+                    from app.api.awg_settings import recover
+                    await recover(fresh, session)
+                    return await _sample(conn, fresh, nets)
+            return await _sample(conn, server, nets)
+    except HTTPException:
+        if entered:
+            raise
+        log.info("торренты на %s пропущены: нода занята операцией панели", server.name)
+        return []
 
 
 async def _sample(conn, server: Server, nets: list[dict]) -> list[dict]:

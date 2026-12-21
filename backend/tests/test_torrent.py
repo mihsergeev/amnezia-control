@@ -159,6 +159,51 @@ async def test_sample_disabled_retries_until_clean():
     assert len(conn.cmds) == 2
 
 
+async def _busy_awg_lock(server_id: int):
+    """Длинная операция AWG держит блокировку ноды."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        async with nodelock.hold("awg", server_id):
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(hold())
+    await entered.wait()
+    return task, release
+
+
+async def test_sample_skips_torrents_when_node_is_busy(monkeypatch):
+    """Занятая нода: торренты пропускаем быстро, а не ждем до таймаута сбора
+    (иначе нода выглядела offline и шел ложный алерт)."""
+    monkeypatch.setattr(torrent, "LOCK_WAIT", 0.05)
+    task, release = await _busy_awg_lock(1)
+    try:
+        conn = _Conn("ACTORRENT ok=1\n" + RECENT)
+        assert await asyncio.wait_for(torrent.sample(conn, _server(), NETS), 2) == []
+        assert conn.cmds == []
+    finally:
+        release.set()
+        await task
+    # следующий цикл со свободной нодой проверяет как обычно
+    assert await torrent.sample(conn, _server(), NETS)
+
+
+async def test_sample_without_work_does_not_wait_for_lock(monkeypatch):
+    monkeypatch.setattr(torrent, "LOCK_WAIT", 30)
+    task, release = await _busy_awg_lock(1)
+    try:
+        conn = _Conn("")
+        assert await asyncio.wait_for(torrent.sample(conn, _server(), []), 1) == []
+        torrent._cleared.add(1)
+        srv = _server(torrent_block=False)
+        assert await asyncio.wait_for(torrent.sample(conn, srv, NETS), 1) == []
+        assert conn.cmds == []
+    finally:
+        release.set()
+        await task
+
+
 @pytest.fixture
 async def factory(tmp_path, monkeypatch):
     monkeypatch.setenv("VPNPANEL_DATA_DIR", (tmp_path / "data").as_posix())
