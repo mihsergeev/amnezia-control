@@ -136,3 +136,34 @@ async def test_backup_refused_by_a_short_operation_is_retried_without_an_alert(t
         pass
     assert len(calls) == 2 and sleeps.count(autobackup.BUSY_RETRY) == 1
     assert cards == []
+
+
+async def test_unreadable_last_copy_does_not_kill_the_backup_task(tmp_path, monkeypatch):
+    """Имя копии с невозможной датой (или нечитаемый каталог) раньше роняло
+    задачу авто-бэкапа навсегда: теперь бэкап просто пишется сразу."""
+    import asyncio
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    (backups / "acontrol-backup-20261399-250000.tar.gz").write_bytes(b"x")
+    calls, sleeps = [], []
+
+    async def ok(session_factory, settings):
+        calls.append(1)
+        return "backup.tar.gz", []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if seconds == 24 * 3600:
+            raise asyncio.CancelledError
+
+    settings = type("S", (), {"backup_interval_hours": 24, "data_dir": str(tmp_path)})()
+    monkeypatch.setattr(autobackup, "backups_dir", lambda data_dir: str(backups))
+    monkeypatch.setattr(autobackup, "write_backup", ok)
+    monkeypatch.setattr(autobackup.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(autobackup, "_last_backup_ok", True)
+    try:
+        await autobackup.backup_loop(None, settings)
+    except asyncio.CancelledError:
+        pass
+    assert calls == [1] and sleeps == [30, 24 * 3600]

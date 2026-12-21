@@ -185,7 +185,11 @@ async def backup_loop(
     interval = settings.backup_interval_hours * 3600
     # свежая копия уже есть (рестарт, релиз) - ждем ее срока, а не пишем новую
     # на каждый старт
-    wait = _until_due(settings.data_dir, interval)
+    try:
+        wait = _until_due(settings.data_dir, interval)
+    except Exception:  # noqa: BLE001 — нечитаемый каталог или имя копии не роняет задачу бэкапа
+        log.exception("авто-бэкап: не удалось определить срок по последней копии")
+        wait = 0
     if wait > 0:
         log.info("авто-бэкап: последняя копия свежая, следующая через %d мин", wait // 60)
         await asyncio.sleep(wait)
