@@ -4,6 +4,39 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.110] - 2026-12-21
+
+### Security
+
+- OpenVPN over Cloak: the extra directives of the client profile are checked against an allowlist (buffers, MTU, timers, logging, routes, DNS and similar) instead of a blocklist, so options that run programs, load modules or providers or read files on the client (`win-sys`, `providers`, `engine`, `iproute`, `setenv` and others) can no longer reach client configs. A profile file on the node passes the same check: refused lines are left out of client files and listed in **Diagnostics**, the rest of the profile is kept. Directives that were accepted before and are not on the list (for example `comp-lzo` or `auth-retry`) are dropped from client files; save the profile again to review it.
+- The Cloak port read from a node must be a valid port number.
+- Bulk export of client profiles asks for the password (and the 2FA code) again and sends a security alert.
+- The 2FA code used to enable 2FA can no longer be reused to sign in.
+- A new password longer than 72 bytes is refused with a clear message; existing passwords keep working.
+- Access tokens must carry the expiry, subject and version claims.
+- Backup restore refuses archives with oversized PAX or GNU long-name headers instead of reading them into memory.
+- The source address seen by an SSH jump node is validated like other addresses; the AWG 3.0 -> 3.1 migration no longer writes the config to `/tmp`.
+- The host watchdog reads only a regular heartbeat file with a timeout and no longer expands brackets in alert URLs.
+
+### Fixed
+
+- Expired clients revoked before a timeout are removed from the panel, large batches finish over several passes, and a slow node no longer raises "server unreachable" alerts. Bulk revoke from client search reports each client correctly when the node times out midway.
+- Expired Xray clients are revoked in batches through the management API instead of restarting Xray for every client; AWG and WireGuard revoke a batch in one step.
+- Expiry alerts arrive as one message per server, and warnings are not repeated after a panel restart.
+- A long AWG operation no longer makes the node look offline because of torrent sampling.
+- Geo database downloads no longer end up in backups, and abandoned download directories are removed at start.
+- Automatic backups keep running when the backups directory holds an unreadable copy.
+- AWG settings, protocol removal, REALITY keys, deploy and cascade operations no longer fail with 504 while they wait for a busy node.
+- The web frontend reaches a recreated backend container without a restart.
+- Overlong client keys and ids, and non-text names in server files, return 422/400 instead of 500; long server names from Amnezia links are cut to 128 characters. API key expiry is stored in UTC.
+
+### Changed
+
+- Xray 26.11.9 on Xray nodes and cascade exits. Existing nodes are offered the update on the protocol tab.
+- AmneziaWG 3.1 is built from `amneziawg-go` v3.1.20261116 (Go 1.27, Alpine 3.25).
+- The Xray, OpenVPN over Cloak and native WireGuard/OpenVPN containers are built on Alpine 3.25; OpenVPN over Cloak gets OpenVPN 2.7. A new container is used after the protocol is reinstalled or updated; clients and keys are kept.
+- PostgreSQL 18.7 on Alpine 3.25 (same major version, no data migration), the current `node:26-alpine` build image, updated frontend packages (React 19.3, Vite 8.4, TypeScript 7.1) and backend libraries.
+
 ## [0.84.109] - 2026-12-21
 
 - The backend runs on Python 3.15 (`python:3.15-slim` base image); CI runs the backend tests on 3.15 as well.
