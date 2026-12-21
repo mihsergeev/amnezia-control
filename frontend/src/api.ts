@@ -381,10 +381,15 @@ export function revokeTrustedDevice({ id }: BrowserAccessEntry): Promise<void> {
 }
 
 // Скачивание файла с POST-запроса: fetch с токеном -> blob -> загрузка.
-async function downloadPost(path: string, body: unknown, fallback: string): Promise<Headers> {
+async function downloadPost(
+  path: string,
+  body: unknown,
+  fallback: string,
+  headers: Record<string, string> = {},
+): Promise<Headers> {
   const res = await stepUpFetch(path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
   })
   if (!res.ok) {
@@ -1310,11 +1315,18 @@ export function pendingClientBatch(serverId: number, protocol: ClientProtocol, s
   return api<BulkPendingIssue | null>(clientBatchPath(serverId, protocol, 'issue/pending'), { signal })
 }
 
-export async function downloadClientBatch(serverId: number, protocol: ClientProtocol, clientIds: string[]) {
+// В архиве приватные ключи клиентов: пароль заголовком, как у выгрузки сервера.
+export async function downloadClientBatch(
+  serverId: number,
+  protocol: ClientProtocol,
+  clientIds: string[],
+  password: string,
+) {
   const headers = await downloadPost(
     clientBatchPath(serverId, protocol, 'export'),
     { client_ids: clientIds },
     'vpn-clients.zip',
+    { 'X-Confirm-Password': password },
   )
   return {
     exported: Number(headers.get('X-Bulk-Exported') ?? clientIds.length),

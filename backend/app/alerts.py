@@ -85,6 +85,7 @@ EN = {
     "Изменен API-ключ «{name}»": "API key \"{name}\" changed",
     "Изменены каналы алертов": "Alert channels changed",
     "Выгружен сервер {name}": "Server {name} exported",
+    "Выгружены профили клиентов {name}: {count}": "Client profiles of {name} exported: {count}",
     "Авто-бэкап снова проходит": "Auto-backup works again",
     "самопроверка ок": "self-test passed",
     "Авто-бэкап не создан": "Auto-backup failed",

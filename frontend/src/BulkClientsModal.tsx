@@ -6,6 +6,7 @@ import {
 } from './api'
 import { cascadeRequestId } from './cascadeUi'
 import { useI18n } from './i18n'
+import { StepUpModal } from './StepUpModal'
 import { useModalDismiss } from './useModalDismiss'
 import { useSelection } from './useSelection'
 
@@ -172,6 +173,8 @@ function ClientBatchForm({
   const [error, setError] = useState('')
   const [issued, setIssued] = useState<BulkIssueResult | null>(null)
   const [exported, setExported] = useState<ExportResult | null>(null)
+  // клиенты, для которых ждем пароль перед скачиванием ZIP
+  const [exportIds, setExportIds] = useState<string[] | null>(null)
   const [revoked, setRevoked] = useState<RevokeBulkResult | null>(null)
   const [revokeNames, setRevokeNames] = useState<Record<string, string>>({})
 
@@ -289,10 +292,33 @@ function ClientBatchForm({
     })
   }
 
+  // В ZIP приватные ключи: перед скачиванием пароль (и код 2FA) в окне
+  // подтверждения. Ошибку пароля показывает само окно.
   function download(ids: string[]) {
-    if (!ids.length) return
+    if (!ids.length || working.current) return
+    setExportIds(ids)
+  }
+
+  async function exportZip(ids: string[], password: string) {
+    if (working.current) return
+    working.current = true
+    setBusy(true)
+    setError('')
     setExported(null)
-    void run(async () => setExported(await downloadClientBatch(serverId, protocol, ids)))
+    try {
+      setExported(await downloadClientBatch(serverId, protocol, ids, password))
+      setExportIds(null)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setExportIds(null)
+        onUnauthorized()
+        return
+      }
+      throw err instanceof Error ? new Error(t(err.message)) : err
+    } finally {
+      working.current = false
+      setBusy(false)
+    }
   }
 
   function revoke(batch: RevokeRetry) {
@@ -420,9 +446,9 @@ function ClientBatchForm({
               {t('Выбрано {count} из {total}', { count: picked.length, total: selectable.length })}
             </span>
             {mode === 'export' ? (
-              <button disabled={busy || loading || maxExceeded || !picked.length} onClick={() => {
-                if (window.confirm(t('Скачать ZIP с конфигурациями {count} клиентов?', { count: picked.length }))) download(picked)
-              }}>{t('Скачать ZIP')}</button>
+              <button disabled={busy || loading || maxExceeded || !picked.length} onClick={() => download(picked)}>
+                {t('Скачать ZIP')}
+              </button>
             ) : (
               <button className="danger-solid" disabled={busy || loading || maxExceeded || !picked.length || !!retry} onClick={() => revoke({
                 ids: picked,
@@ -431,6 +457,15 @@ function ClientBatchForm({
             )}
           </div>
         </>
+      )}
+      {exportIds && (
+        <StepUpModal
+          text={t('Скачать ZIP с конфигурациями {count} клиентов? В архиве их приватные ключи, введите пароль от панели.', {
+            count: exportIds.length,
+          })}
+          onSubmit={(password) => exportZip(exportIds, password)}
+          onCancel={() => setExportIds(null)}
+        />
       )}
       {busy && <p className="muted small" role="status">{t('Операция выполняется…')}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}

@@ -18,6 +18,10 @@ from app.api import bulk_clients
 from app.models import AuditLog, AwgNote, BulkClientIssue, ClientLimit, ClientMetadata, ClientName, NativeVpnConfig, Server
 
 
+def _confirm(headers):
+    return headers | {"X-Confirm-Password": "testpass"}
+
+
 async def _server(client, auth):
     response = await client.post("/api/servers", headers=auth, json={
         "host": "192.0.2.5", "name": "VPN test", "ssh_port": 22,
@@ -111,7 +115,7 @@ async def test_issue_resume_cancel_and_replay(client, auth_headers, session_fact
             AuditLog.action == "clients_bulk_issue")))) == 1
 
 
-async def test_saved_wireguard_archive_uses_exact_config_and_safe_names(client, auth_headers, session_factory):
+async def test_saved_wireguard_archive_uses_exact_config_and_safe_names(client, auth_headers, session_factory, monkeypatch):
     sid = await _server(client, auth_headers)
     private, cid = awg.generate_keypair()
     _, peer = awg.generate_keypair()
@@ -120,9 +124,24 @@ async def test_saved_wireguard_archive_uses_exact_config_and_safe_names(client, 
         session.add(NativeVpnConfig(server_id=sid, protocol="wireguard",
                                     client_id=cid, name="../../trick", config=config))
         await session.commit()
-    response = await client.post(f"/api/servers/{sid}/bulk-clients/wireguard/export", headers=auth_headers,
-                                 json={"client_ids": [cid, "unavailable", cid]})
+    url = f"/api/servers/{sid}/bulk-clients/wireguard/export"
+    body = {"client_ids": [cid, "unavailable", cid]}
+    sent = []
+
+    async def security_alert(session, settings, card, **kwargs):
+        sent.append(card)
+
+    monkeypatch.setattr(bulk_clients.alerts, "security_alert", security_alert)
+    # the archive holds private keys: the password is asked again, as for a server export
+    assert (await client.post(url, headers=auth_headers, json=body)).status_code == 403
+    wrong = await client.post(url, headers=auth_headers | {"X-Confirm-Password": "nope"}, json=body)
+    assert wrong.status_code == 403 and not sent
+    async with session_factory() as session:
+        assert not list(await session.scalars(select(AuditLog).where(AuditLog.action == "clients_bulk_export")))
+    response = await client.post(url, headers=_confirm(auth_headers), json=body)
     assert response.status_code == 200
+    assert len(sent) == 1 and sent[0].level == "warn"
+    assert sent[0].title.kw == {"name": "VPN test", "count": "wireguard 1"}
     assert response.headers["x-bulk-exported"] == "1" and response.headers["x-bulk-missing"] == "1"
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["content-disposition"].startswith("attachment")
@@ -149,7 +168,7 @@ async def test_wireguard_zip_rejects_unresolved_client_endpoint(client, auth_hea
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", nxdomain)
     response = await client.post(f"/api/servers/{sid}/bulk-clients/wireguard/export",
-                                 headers=auth_headers, json={"client_ids": ["peer"]})
+                                 headers=_confirm(auth_headers), json={"client_ids": ["peer"]})
     assert response.status_code == 422
     assert "DNS" in response.json()["detail"]
 

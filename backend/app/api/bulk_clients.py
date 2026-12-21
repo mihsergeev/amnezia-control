@@ -3,18 +3,19 @@ import base64
 import re
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy import delete, select, union
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app import (
-    audit, awg, bulk_archive, bulk_issue_state, client_endpoint, deploy, expiry,
-    native_vpn, nodelock, pausestore, sshops, wg_bulk, xray, xray_bulk,
+    alerts, audit, awg, bulk_archive, bulk_issue_state, client_endpoint, deploy, expiry,
+    native_vpn, nodelock, pausestore, sshops, stepup, wg_bulk, xray, xray_bulk,
 )
 from app.api.awg import _amnezia_link, _get_or_404
 from app.api.awg3 import _state as awg3_state
 from app.bulk_schemas import ExportProtocol, ExportRequest, IssueProtocol, IssueRequest, IssueResult, PendingIssue, RevokeRequest
+from app.clientip import client_ip
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
 from app.models import (
@@ -282,8 +283,11 @@ async def _xray_profiles(server, ids):
 
 @router.post("/export")
 @nodelock.operation()
-async def export(server_id: int, protocol: ExportProtocol, body: ExportRequest,
+async def export(server_id: int, protocol: ExportProtocol, body: ExportRequest, request: Request,
                  user: CurrentUser, session: SessionDep) -> Response:
+    """В архиве приватные ключи выбранных клиентов, поэтому нужен пароль (и код
+    2FA): заголовками X-Confirm-Password и X-Confirm-OTP, как у выгрузки сервера."""
+    await stepup.verify(user, request.headers.get("x-confirm-password", ""), request)
     server = await _server(session, server_id, protocol)
     try:
         async with _EXPORT_SLOTS:
@@ -303,6 +307,12 @@ async def export(server_id: int, protocol: ExportProtocol, body: ExportRequest,
     missing = len(body.client_ids) - exported
     await audit.record(session, user.username, "clients_bulk_export", server.name,
                        f"{protocol}: {exported} из {len(body.client_ids)}")
+    await alerts.security_alert(
+        session, get_settings(),
+        alerts.Card("warn", "🗄", alerts.t("Выгружены профили клиентов {name}: {count}",
+                                          name=server.name, count=f"{protocol} {exported}"),
+                    alerts.t("{user} с {ip}", user=user.username, ip=client_ip(request))),
+    )
     return Response(content=content, media_type="application/zip", headers=_PRIVATE_HEADERS | {
         "Content-Disposition": f'attachment; filename="vpn-{protocol}-{server_id}.zip"',
         "X-Bulk-Exported": str(exported),

@@ -522,7 +522,7 @@ const EN: Record<string, string> = {
   'Обновить список': 'Refresh list',
   'За одну операцию можно выбрать до {limit} профилей.': 'You can select up to {limit} profiles per operation.',
   'Скачать ZIP': 'Download ZIP',
-  'Скачать ZIP с конфигурациями {count} клиентов?': 'Download a ZIP with configurations for {count} clients?',
+  'Скачать ZIP с конфигурациями {count} клиентов? В архиве их приватные ключи, введите пароль от панели.': 'Download a ZIP with configurations for {count} clients? It holds their private keys, enter the panel password.',
   'В ZIP {count} профилей. Пропущено {missing}. Подробности в manifest.json.': '{count} profiles in the ZIP. {missing} skipped. See manifest.json for details.',
   'Отозвать {count} профилей {protocol} на сервере «{server}»? Они потеряют доступ к VPN.': 'Revoke {count} {protocol} profiles on “{server}”? They will lose VPN access.',
   'Отозвать {count} профилей {protocol} на сервере «{server}»? Новые подключения будут запрещены.': 'Revoke {count} {protocol} profiles on “{server}”? New connections will be blocked.',
