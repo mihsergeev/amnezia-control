@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 
 import httpx
 
@@ -31,7 +32,7 @@ def test_provisioning_uri():
     assert "secret=ABCDEF" in uri and "issuer=Amnezia" in uri
 
 
-async def test_2fa_full_flow(client: httpx.AsyncClient, auth_headers):
+async def test_2fa_full_flow(client: httpx.AsyncClient, auth_headers, monkeypatch):
     # изначально выключена
     r = await client.get("/api/auth/2fa", headers=auth_headers)
     assert r.status_code == 200 and r.json()["enabled"] is False
@@ -49,8 +50,9 @@ async def test_2fa_full_flow(client: httpx.AsyncClient, auth_headers):
     assert r.status_code == 400
 
     # enable с верным кодом → включено
+    enable_code = _code(secret)
     r = await client.post(
-        "/api/auth/2fa/enable", headers=auth_headers, json={"otp": _code(secret), "password": "testpass"}
+        "/api/auth/2fa/enable", headers=auth_headers, json={"otp": enable_code, "password": "testpass"}
     )
     assert r.status_code == 200 and r.json()["enabled"] is True
     # сессия, открытая до включения 2FA, закрыта, текущая получила новый токен
@@ -64,10 +66,18 @@ async def test_2fa_full_flow(client: httpx.AsyncClient, auth_headers):
     )
     assert r.status_code == 401 and r.json()["detail"] == "2fa_required"
 
-    # логин с кодом → токен
+    # код, ушедший на включение, на входе повторно не проходит
     r = await client.post(
         "/api/auth/login",
-        json={"username": "admin", "password": "testpass", "otp": _code(secret)},
+        json={"username": "admin", "password": "testpass", "otp": enable_code},
+    )
+    assert r.status_code == 401 and r.json()["detail"] == "2fa_invalid"
+
+    # логин с новым кодом (следующее окно) → токен
+    r = await client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "testpass",
+              "otp": totp._hotp(secret, int(time.time() // 30) + 1)},
     )
     assert r.status_code == 200 and "access_token" in r.json()
 
@@ -78,12 +88,13 @@ async def test_2fa_full_flow(client: httpx.AsyncClient, auth_headers):
     )
     assert r.status_code == 401 and r.json()["detail"] == "2fa_invalid"
 
-    # disable с верным кодом
+    # disable с верным кодом: часы панели на минуту вперед, ведь коды текущего
+    # и следующего окна уже потрачены, а повтор кода отвергается и здесь
+    later = time.time() + 60
+    monkeypatch.setattr(totp, "time", SimpleNamespace(time=lambda: later))
     r = await client.post(
         "/api/auth/2fa/disable", headers=auth_headers,
-        # код из следующего окна: текущий уже потрачен на вход, а повтор кода
-        # отвергается и при выключении 2FA
-        json={"otp": totp._hotp(secret, int(time.time() // 30) + 1), "password": "testpass"},
+        json={"otp": totp._hotp(secret, int(later // 30)), "password": "testpass"},
     )
     assert r.status_code == 200 and r.json()["enabled"] is False
 

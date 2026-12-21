@@ -25,9 +25,12 @@ async def test_2fa_new_secret_has_its_own_replay_counter(client, auth_headers):
         json={"password": "testpass", "otp": code},
     )
     assert enabled.status_code == 200
+    # код включения уже потрачен; код следующего окна равен старому счетчику
+    # и проходит, только если setup его сбросил
     login = await client.post(
         "/api/auth/login",
-        json={"username": "admin", "password": "testpass", "otp": code},
+        json={"username": "admin", "password": "testpass",
+              "otp": totp._hotp(secret, int(time.time() // 30) + 1)},
     )
     assert login.status_code == 200, login.text
 

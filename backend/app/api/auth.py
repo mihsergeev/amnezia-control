@@ -25,7 +25,7 @@ from app.schemas import (
     TwoFAVerifyRequest,
     UserOut,
 )
-from app.security import averify_password, create_access_token, hash_password
+from app.security import MAX_PASSWORD_BYTES, averify_password, create_access_token, hash_password
 
 
 class AuthRoute(APIRoute):
@@ -440,6 +440,13 @@ async def change_password(
     body: PasswordChangeRequest, request: Request, response: Response, user: CurrentUser, session: SessionDep,
 ) -> TokenResponse:
     """Смена пароля из UI: проверяет текущий, инвалидирует все старые токены."""
+    if len(body.new_password.encode()) > MAX_PASSWORD_BYTES:
+        # bcrypt учитывает только первые 72 байта: остаток пароля молча не проверялся бы
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            f"Пароль длиннее {MAX_PASSWORD_BYTES} байт: такой длины не учитывает bcrypt. "
+            "Сократите его (буква кириллицы занимает 2 байта)",
+        )
     old_version = user.token_version
     old_hash = user.password_hash
     totp_enabled = user.totp_enabled
@@ -531,9 +538,12 @@ async def twofa_enable(
             status.HTTP_400_BAD_REQUEST, "Сначала запросите настройку (setup)"
         )
     await stepup.verify(user, body.password, request)
-    if not totp.verify(user.totp_secret, body.otp):
+    counter = totp.matched_counter(user.totp_secret, body.otp)
+    if counter is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Неверный код")
     user.totp_enabled = True
+    # код включения уже использован: повторно на входе он не пройдет
+    user.totp_last_counter = counter
     # 2FA включают, когда опасаются за пароль: сессии, открытые без кода,
     # отзываем, иначе украденный до включения токен жил бы до конца срока
     token_version = await _bump_token_version(session, user)

@@ -137,7 +137,15 @@ async def test_totp_code_not_replayable(client: httpx.AsyncClient, auth_headers)
         )
     ).status_code == 200
 
-    # первый вход с кодом — успех
+    # код, которым включали 2FA, на входе повторно не проходит
+    r0 = await client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "testpass", "otp": code},
+    )
+    assert r0.status_code == 401 and r0.json()["detail"] == "2fa_invalid"
+
+    # первый вход с новым кодом — успех
+    code = totp._hotp(secret, int(time.time() // 30) + 1)
     r1 = await client.post(
         "/api/auth/login",
         json={"username": "admin", "password": "testpass", "otp": code},
@@ -318,3 +326,59 @@ def test_token_survives_a_small_backward_clock_step_but_not_expiry():
     assert decode_access_token(token(now + timedelta(seconds=CLOCK_LEEWAY_SECONDS + 30), now + timedelta(hours=1)), key) is None
     assert decode_access_token(token(now - timedelta(hours=2), now - timedelta(seconds=CLOCK_LEEWAY_SECONDS + 30)), key) is None
     assert decode_access_token(token(now, now + timedelta(hours=1), signing=other), key) is None
+
+
+def test_token_without_expiry_subject_or_version_is_refused():
+    """Панель выпускает токены только с exp, sub и ver: без них подпись не спасает."""
+    from datetime import datetime, timedelta, timezone
+
+    import secrets
+
+    import jwt
+
+    from app.security import decode_access_token
+
+    key = secrets.token_hex(32)
+    now = datetime.now(timezone.utc)
+    full = {"sub": "admin", "ver": 0, "iat": now, "exp": now + timedelta(hours=1)}
+    assert decode_access_token(jwt.encode(full, key, algorithm="HS256"), key)["sub"] == "admin"
+    for claim in ("exp", "sub", "ver"):
+        payload = {k: v for k, v in full.items() if k != claim}
+        assert decode_access_token(jwt.encode(payload, key, algorithm="HS256"), key) is None, claim
+
+
+async def test_new_password_longer_than_72_bytes_is_refused(client: httpx.AsyncClient, auth_headers):
+    # 37 букв кириллицы - 74 байта: bcrypt молча проверял бы только первые 72
+    r = await client.post(
+        "/api/auth/password",
+        json={"current_password": "testpass", "new_password": "д" * 37},
+        headers=auth_headers,
+    )
+    assert r.status_code == 422 and "72 байт" in r.json()["detail"]
+    # пароль не сменился, сессия жива
+    assert (await client.get("/api/auth/me", headers=auth_headers)).status_code == 200
+    r = await client.post(
+        "/api/auth/password",
+        json={"current_password": "testpass", "new_password": "д" * 36},
+        headers=auth_headers,
+    )
+    assert r.status_code == 200
+    login = await client.post("/api/auth/login", json={"username": "admin", "password": "д" * 36})
+    assert login.status_code == 200
+
+
+async def test_existing_long_password_still_logs_in(client: httpx.AsyncClient):
+    """Пароль длиннее 72 байт, заданный раньше (.env, старые версии), продолжает работать."""
+    from sqlalchemy import select
+
+    from app.models import User
+    from app.security import hash_password
+
+    long_password = "long-password-" * 6
+    assert len(long_password.encode()) > 72
+    async with client.session_factory() as s:
+        user = await s.scalar(select(User))
+        user.password_hash = hash_password(long_password)
+        await s.commit()
+    r = await client.post("/api/auth/login", json={"username": "admin", "password": long_password})
+    assert r.status_code == 200

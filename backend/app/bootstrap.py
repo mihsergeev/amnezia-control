@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app import alerts, apikeys, audit, trusted_devices
 from app.config import Settings
 from app.models import ApiKey, Server, User
-from app.security import hash_password
+from app.security import MAX_PASSWORD_BYTES, hash_password
 
 log = logging.getLogger("acontrol.bootstrap")
 
@@ -23,6 +23,10 @@ async def ensure_admin(
     Break-glass: если VPNPANEL_ADMIN_PASSWORD_RESET=1 — сбрасывает пароль на
     admin_password и отключает 2FA (на случай утери пароля И 2FA).
     """
+    if len(settings.admin_password.encode()) > MAX_PASSWORD_BYTES:
+        # старт не роняем: пароль из .env работает, но bcrypt проверяет только начало
+        log.warning("пароль админа из .env длиннее %d байт: bcrypt учитывает только первые %d",
+                    MAX_PASSWORD_BYTES, MAX_PASSWORD_BYTES)
     async with session_factory() as session:
         user = await session.scalar(
             select(User).where(User.username == settings.admin_user)

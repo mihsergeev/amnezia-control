@@ -5,11 +5,16 @@ import jwt
 from starlette.concurrency import run_in_threadpool
 
 
+# bcrypt учитывает только первые 72 байта. Новый пароль длиннее панель не
+# принимает (смена пароля), а вход и старые хэши работают по обрезке ниже.
+MAX_PASSWORD_BYTES = 72
+
+
 def _pw(password: str) -> bytes:
     # bcrypt учитывает только первые 72 байта. До 5.0 он молча обрезал длиннее,
     # с 5.0 бросает ValueError, и длинный пароль из .env ронял старт панели.
     # Обрезаем сами - так же, как раньше, поэтому старые хэши остаются валидными.
-    return password.encode()[:72]
+    return password.encode()[:MAX_PASSWORD_BYTES]
 
 
 def hash_password(password: str) -> str:
@@ -55,7 +60,9 @@ CLOCK_LEEWAY_SECONDS = 30
 def decode_access_token(token: str, secret: str) -> dict | None:
     """Возвращает payload (sub/ver/…) при валидной подписи и сроке, иначе None."""
     try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"], leeway=CLOCK_LEEWAY_SECONDS)
+        # токен без срока, субъекта или версии панель не выпускает
+        payload = jwt.decode(token, secret, algorithms=["HS256"], leeway=CLOCK_LEEWAY_SECONDS,
+                             options={"require": ["exp", "sub", "ver"]})
     except jwt.PyJWTError:
         return None
     if not isinstance(payload.get("sub"), str):
