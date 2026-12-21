@@ -606,3 +606,17 @@ def test_update_migration_equalizes_junk_sizes(tmp_path) -> None:
         assert f"{key} = 14\n" in iface
     assert "RandomTrailers = on" in iface and "DisableCookies = on" in iface
     assert "PublicKey = P" in peer and "S1" not in peer
+    # черновик с ключом - не в /tmp и не остается после миграции
+    assert "/tmp/" not in snippet
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["awg0.conf"]
+
+    # сбой awk не подменяет конфиг обрывком
+    conf.write_bytes(sample.encode())
+    run = subprocess.run(
+        [bash, "-c", 'log() { :; }; fakeawk() { echo partial; return 1; }; D="$1"; '
+         + snippet.replace("awk -v", "fakeawk -v"), "x", tmp_path.as_posix()],
+        capture_output=True, text=True,
+    )
+    assert run.returncode == 0, run.stderr
+    assert conf.read_bytes().decode() == sample
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["awg0.conf"]

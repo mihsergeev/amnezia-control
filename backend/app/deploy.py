@@ -764,12 +764,16 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'if sudo test -f "$D/awg0.conf" && ! sudo grep -qE '
         '"^(RandomTrailers|DisableCookies)" "$D/awg0.conf"; then',
         '  S4V=$(sudo grep -E "^ *S4 *=" "$D/awg0.conf" | head -1 | cut -d= -f2 | tr -dc "0-9")',
-        '  sudo awk -v s="$S4V" \'BEGIN{d=0} /^\\[Peer\\]/ && !d {print "RandomTrailers = on"; '
+        # В конфиге приватный ключ сервера: черновик - не в общем /tmp с
+        # постоянным именем, а файл root 0600 рядом с конфигом (mktemp). Пишет
+        # его tee от root, pipefail не дает подменить конфиг обрывком при сбое awk.
+        '  MIG=$(sudo mktemp "$D/.awg0.mig.XXXXXX")',
+        '  if (set -o pipefail; sudo awk -v s="$S4V" \'BEGIN{d=0} /^\\[Peer\\]/ && !d {print "RandomTrailers = on"; '
         'print "DisableCookies = on"; d=1} '
         '/^ *S[123] *=/ && s != "" && !d {sub(/=.*/, "= " s)} {print} '
         'END{if(!d){print "RandomTrailers = on"; print "DisableCookies = on"}}\' '
-        '"$D/awg0.conf" > /tmp/awg0.mig && sudo cp /tmp/awg0.mig "$D/awg0.conf" '
-        '&& rm -f /tmp/awg0.mig',
+        '"$D/awg0.conf" | sudo tee "$MIG" >/dev/null); then sudo cp "$MIG" "$D/awg0.conf"; fi',
+        '  sudo rm -f "$MIG"',
         '  log "конфиг 3.0 дополнен ключами 3.1, S1-S3 = S4 (клиентам нужен перевыпуск)"',
         "fi",
         # порт берём из конфига: при пересборке он должен остаться прежним, иначе
