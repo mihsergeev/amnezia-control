@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -282,7 +283,6 @@ async def test_warn_expiring_on_sqlite(factory, monkeypatch):
         cards.append(card)
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
-    expiry._expiry_warned.clear()
     assert await expiry.warn_expiring(factory, settings) == 1
     assert len(cards) == 1
 
@@ -299,6 +299,321 @@ async def test_warn_expiring_disabled_server_is_silent(factory, monkeypatch):
         cards.append(card)
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
-    expiry._expiry_warned.clear()
     assert await expiry.warn_expiring(factory, settings) == 0
     assert cards == []
+
+
+class _NodeConn:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _fake_node(monkeypatch, one=None, batch=None):
+    """SSH и контейнер протокола подменены: проверяем только логику прохода."""
+    from app import sshops
+
+    monkeypatch.setattr(sshops, "connect", lambda *a, **k: _NodeConn())
+
+    async def revoker(conn, server, protocol):
+        return expiry._Revoker(one, batch)
+
+    monkeypatch.setattr(expiry, "_revoker", revoker)
+
+
+async def _seed_many(session_factory, protocol, ids, *, past=True):
+    when = datetime.now(timezone.utc) + (timedelta(hours=-1) if past else timedelta(days=1))
+    async with session_factory() as session:
+        server = Server(name="vpn-a", host="203.0.113.1", ssh_port=22, ssh_user="acontrol",
+                        alerts_enabled=True)
+        session.add(server)
+        await session.commit()
+        session.add_all(
+            ClientLimit(server_id=server.id, protocol=protocol, client_id=cid, name=cid,
+                        expires_at=when)
+            for cid in ids
+        )
+        await session.commit()
+        return server.id
+
+
+async def _left(session_factory) -> list[str]:
+    async with session_factory() as session:
+        return sorted(await session.scalars(select(ClientLimit.client_id)))
+
+
+def _capture_alerts(monkeypatch):
+    cards = []
+
+    async def fake_alert(session_factory, settings, card, **_kwargs):
+        cards.append(card)
+
+    monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
+    return cards
+
+
+async def test_timeout_mid_batch_keeps_revoked_and_is_not_unreachable(factory, monkeypatch):
+    """Таймаут посреди пачки: отозванные на ноде фиксируются в БД, нода не
+    считается недоступной, алерта нет, следующий проход дорабатывает хвост."""
+    import asyncio
+
+    from app import nodelock
+
+    monkeypatch.setattr(nodelock, "OP_TIMEOUT", 0.3)
+    await _seed_many(factory, "openvpn", ["c1", "c2", "c3", "c4"])
+    cards = _capture_alerts(monkeypatch)
+    hang = {"c3"}
+    order = []
+
+    async def one(cid):
+        order.append(cid)
+        if cid in hang:
+            await asyncio.sleep(10)
+
+    _fake_node(monkeypatch, one=one)
+    settings = config.get_settings()
+    assert await expiry.expiry_once(factory, settings) == 2
+    assert await _left(factory) == ["c3", "c4"]
+    assert cards == []
+
+    hang.clear()
+    order.clear()
+    assert await expiry.expiry_once(factory, settings) == 2
+    assert order == ["c3", "c4"]  # следующий проход начинает с неотозванных
+    assert await _left(factory) == []
+
+
+async def test_large_batch_is_finished_over_several_passes(factory, monkeypatch):
+    """Большая пачка не обрывается целиком: проход останавливается по мягкому
+    пределу, каждый следующий продолжает с хвоста."""
+    import asyncio
+
+    from app import nodelock
+
+    monkeypatch.setattr(nodelock, "OP_TIMEOUT", 0.2)
+    ids = [f"c{i:02d}" for i in range(12)]
+    await _seed_many(factory, "openvpn", ids)
+    cards = _capture_alerts(monkeypatch)
+
+    async def one(cid):
+        await asyncio.sleep(0.03)
+
+    _fake_node(monkeypatch, one=one)
+    settings = config.get_settings()
+    passes = []
+    while await _left(factory) and len(passes) < 20:
+        passes.append(await expiry.expiry_once(factory, settings))
+    assert await _left(factory) == []
+    assert len(passes) > 1 and sum(passes) == len(ids)
+    assert cards == []
+
+
+async def test_batch_chunks_and_partial_failure(factory, monkeypatch):
+    """Пакетный путь: порции по _CHUNK, неподтвержденная порция остается на
+    следующий проход, подтвержденные отзываются."""
+    monkeypatch.setattr(expiry, "_CHUNK", 2)
+    await _seed_many(factory, "awg", ["k1", "k2", "k3", "k4", "k5"])
+    cards = _capture_alerts(monkeypatch)
+    chunks = []
+
+    async def batch(ids):
+        chunks.append(list(ids))
+        if "k3" in ids:
+            raise RuntimeError("не подтвердилось")
+        return {}
+
+    async def one(cid):
+        raise AssertionError("пакетный путь доступен")
+
+    _fake_node(monkeypatch, one=one, batch=batch)
+    assert await expiry.expiry_once(factory, config.get_settings()) == 3
+    assert chunks == [["k1", "k2"], ["k3", "k4"], ["k5"]]
+    assert await _left(factory) == ["k3", "k4"]
+    assert len(cards) == 1 and "k3, k4" in str(cards[0].detail.kw["client"])
+
+
+async def test_batch_unavailable_falls_back_to_one_by_one(monkeypatch):
+    calls = []
+
+    async def batch(ids):
+        calls.append(("batch", list(ids)))
+        return None
+
+    async def one(cid):
+        calls.append(("one", cid))
+
+    _fake_node(monkeypatch, one=one, batch=batch)
+    srv = Server(id=1, name="vpn-a", host="203.0.113.10", ssh_port=22, ssh_user="acontrol")
+    assert await expiry.revoke_many_on_node(srv, "awg", ["a", "b"], None, 5) == {}
+    assert calls == [("batch", ["a", "b"]), ("one", "a"), ("one", "b")]
+
+
+async def test_awg_uses_bulk_revoke(monkeypatch):
+    from app import awg, wg_bulk
+
+    async def detect(conn):
+        return {"new": "amnezia-awg2", "legacy": None}
+
+    async def state(conn, host, container=None):
+        return type("S", (), {"container": container, "interface": "awg0"})()
+
+    async def read(conn, st):
+        return "node"
+
+    revoked = []
+
+    async def revoke(conn, node, ids):
+        revoked.append((node, list(ids)))
+
+    async def single(*a):
+        raise AssertionError("по одному не нужно")
+
+    monkeypatch.setattr(awg, "detect_awg_containers", detect)
+    monkeypatch.setattr(awg, "read_state", state)
+    monkeypatch.setattr(awg, "revoke_client", single)
+    monkeypatch.setattr(wg_bulk, "read", read)
+    monkeypatch.setattr(wg_bulk, "revoke", revoke)
+    from app import sshops
+
+    monkeypatch.setattr(sshops, "connect", lambda *a, **k: _NodeConn())
+    srv = Server(id=1, name="vpn-a", host="203.0.113.10", ssh_port=22, ssh_user="acontrol")
+    assert await expiry.revoke_many_on_node(srv, "awg", ["A=", "B=", "C="], None, 5) == {}
+    assert revoked == [("node", ["A=", "B=", "C="])]
+
+
+def _xray_node(monkeypatch, server_json):
+    from app import sshops, xray
+
+    restarts, writes = [], []
+
+    async def detect(conn):
+        return "amnezia-xray"
+
+    async def read_server(conn, container):
+        return json.loads(json.dumps(server_json))
+
+    async def write_server(conn, container, server):
+        writes.append(server)
+
+    async def read_table(conn, container):
+        return [{"clientId": c["id"]} for c in server_json["inbounds"][0]["settings"]["clients"]]
+
+    async def write_table(conn, container, table):
+        writes.append(table)
+
+    async def restart(conn, container):
+        restarts.append(container)
+
+    monkeypatch.setattr(sshops, "connect", lambda *a, **k: _NodeConn())
+    monkeypatch.setattr(xray, "detect_container", detect)
+    monkeypatch.setattr(xray, "_read_server", read_server)
+    monkeypatch.setattr(xray, "_write_server", write_server)
+    monkeypatch.setattr(xray, "_read_table", read_table)
+    monkeypatch.setattr(xray, "_write_table", write_table)
+    monkeypatch.setattr(xray, "_restart", restart)
+    return restarts, writes
+
+
+async def test_xray_without_api_restarts_once_per_batch(monkeypatch):
+    """Без API управления Xray перезапускается один раз на порцию, а не на
+    каждого отзываемого клиента."""
+    from app import xray_bulk
+
+    server_json = {"inbounds": [{"protocol": "vless", "settings": {"clients": [
+        {"id": "u1"}, {"id": "u2"}, {"id": "u3"}, {"id": "keep"},
+    ]}}]}
+    restarts, writes = _xray_node(monkeypatch, server_json)
+
+    async def no_api(conn, container):
+        raise xray_bulk.ManagementUnavailable("нет API")
+
+    monkeypatch.setattr(xray_bulk, "read", no_api)
+    srv = Server(id=1, name="vpn-a", host="203.0.113.10", ssh_port=22, ssh_user="acontrol")
+    assert await expiry.revoke_many_on_node(srv, "xray", ["u1", "u2", "u3"], None, 5) == {}
+    assert restarts == ["amnezia-xray"]
+    server, table = writes
+    assert [c["id"] for c in server["inbounds"][0]["settings"]["clients"]] == ["keep"]
+    assert table == [{"clientId": "keep"}]
+
+
+async def test_xray_api_revokes_without_restart_and_rest_restarts_once(monkeypatch):
+    from app import xray_bulk
+
+    server_json = {"inbounds": [{"protocol": "vless", "settings": {"clients": [
+        {"id": "custom-id"}, {"id": "keep"},
+    ]}}]}
+    restarts, _writes = _xray_node(monkeypatch, server_json)
+    api_calls = []
+
+    async def read(conn, container):
+        return "node"
+
+    async def revoke(conn, node, ids):
+        api_calls.append(list(ids))
+        return {"custom-id": "Групповой отзыв Xray требует UUID клиента"}
+
+    monkeypatch.setattr(xray_bulk, "read", read)
+    monkeypatch.setattr(xray_bulk, "revoke", revoke)
+    srv = Server(id=1, name="vpn-a", host="203.0.113.10", ssh_port=22, ssh_user="acontrol")
+    ids = ["11111111-1111-4111-8111-111111111111", "custom-id"]
+    assert await expiry.revoke_many_on_node(srv, "xray", ids, None, 5) == {}
+    assert api_calls == [ids]
+    assert restarts == ["amnezia-xray"]  # только для того, кого API не взял
+
+
+async def test_failed_alerts_are_one_per_server_outside_lock_and_survive_restart(
+    factory, monkeypatch
+):
+    """Неотозванные: одно сообщение на сервер, после снятия блокировки ноды;
+    отметка в БД, поэтому после перезапуска панели в тот же день повтора нет."""
+    from app import nodelock
+
+    sid = await _seed_many(factory, "awg", ["a1", "a2", "a3"])
+    async with factory() as session:
+        session.add(ClientLimit(server_id=sid, protocol="xray", client_id="x1", name="x1",
+                                expires_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        await session.commit()
+    cards, locked = [], []
+
+    async def fake_alert(session_factory, settings, card, **_kwargs):
+        locked.append(any(lk.lock.locked() for lk in nodelock._locks.values()))
+        cards.append(card)
+
+    monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
+
+    async def boom(*a, **k):
+        raise OSError("connect timeout")
+
+    monkeypatch.setattr(expiry, "revoke_many_on_node", boom)
+    settings = config.get_settings()
+    assert await expiry.expiry_once(factory, settings) == 0
+    assert len(cards) == 1 and locked == [False]
+    assert cards[0].title.kw == {"n": 4}
+    assert cards[0].detail.text == "{client}: сервер недоступен, повторю позже"
+    assert cards[0].detail.kw["client"] == "a1, a2, a3, x1"
+
+    assert await expiry.expiry_once(factory, settings) == 0
+    assert len(cards) == 1
+
+
+async def test_warnings_are_aggregated_and_persisted(factory, monkeypatch):
+    settings = config.get_settings()
+    monkeypatch.setattr(settings, "expiry_warn_days", 3)
+    await _seed_many(factory, "awg", ["w1", "w2", "w3"], past=False)
+    cards = _capture_alerts(monkeypatch)
+
+    assert await expiry.warn_expiring(factory, settings) == 3
+    assert len(cards) == 1 and cards[0].title.kw == {"n": 3}
+    # повторный проход (в т.ч. после перезапуска панели) молчит
+    assert await expiry.warn_expiring(factory, settings) == 0
+    assert len(cards) == 1
+
+    # продлили одного: о новом сроке предупредим отдельно, когда он подойдет
+    async with factory() as session:
+        row = await session.scalar(select(ClientLimit).where(ClientLimit.client_id == "w2"))
+        row.expires_at = datetime.now(timezone.utc) + timedelta(days=2)
+        await session.commit()
+    assert await expiry.warn_expiring(factory, settings) == 1
+    assert cards[-1].title.text == "Клиент истекает через {days} дн."

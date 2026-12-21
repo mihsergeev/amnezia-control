@@ -103,9 +103,14 @@ EN = {
     "лог в карточке сервера": "the log is in the server card",
     "Клиент истек, но не отозван": "Client expired but not revoked",
     "{client}: сервер недоступен, повторю позже": "{client}: the server is unreachable, will retry",
+    "Истекшие клиенты не отозваны: {n}": "Expired clients not revoked: {n}",
+    "{client}: отзыв не удался, повторю позже": "{client}: revocation failed, will retry",
     "Клиент истекает через {days} дн.": "Client expires in {days} d",
     "{client}, {at} UTC. Не продлить - отключится сам":
         "{client}, {at} UTC. Extend it or it is revoked automatically",
+    "Скоро истекают клиенты: {n}": "Clients expiring soon: {n}",
+    "{clients} (UTC). Не продлить - отключатся сами":
+        "{clients} (UTC). Extend them or they are revoked automatically",
     "Интерфейс AmneziaWG не работает": "AmneziaWG interface is down",
     "{proto}: клиенты не могут подключиться, автоподъем не помог":
         "{proto}: clients cannot connect, the automatic restart did not help",

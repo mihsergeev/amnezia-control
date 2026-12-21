@@ -266,3 +266,52 @@ async def test_hit_found_by_note_gets_its_name(client, auth_headers, session_fac
     assert [(h["client_id"], h["name"], h["note"], h["has_config"]) for h in hits] == [
         ("KEY_N=", "bolgar-phone", "Болгар Иван", True)
     ]
+
+
+async def test_bulk_revoke_timeout_keeps_partial_result(
+    client, auth_headers, session_factory, monkeypatch
+):
+    """Таймаут посреди группы: кого уже отозвали на ноде, тот отозван и в
+    панели, остальные помечены поимённо, чтобы повторить только их."""
+    import asyncio
+
+    from sqlalchemy import select
+
+    from app import expiry, nodelock, sshops
+
+    ids = await _seed(client, auth_headers)
+    sid = ids["srv-a"]
+    async with session_factory() as s:
+        s.add_all(ClientName(server_id=sid, protocol="openvpn", client_id=c, name=c)
+                  for c in ("c1", "c2", "c3"))
+        await s.commit()
+
+    class Conn:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def one(cid):
+        if cid == "c2":
+            await asyncio.sleep(10)
+
+    async def revoker(conn, server, protocol):
+        return expiry._Revoker(one)
+
+    monkeypatch.setattr(nodelock, "OP_TIMEOUT", 0.3)
+    monkeypatch.setattr(sshops, "connect", lambda *a, **k: Conn())
+    monkeypatch.setattr(expiry, "_revoker", revoker)
+    r = await client.post(
+        "/api/clients/revoke-bulk",
+        json={"items": [{"server_id": sid, "protocol": "openvpn", "client_id": c}
+                        for c in ("c1", "c2", "c3")]},
+        headers=auth_headers,
+    )
+    body = r.json()
+    assert body["revoked"] == 1 and body["failed"] == 2
+    assert {i["client_id"]: i["ok"] for i in body["items"]} == {"c1": True, "c2": False, "c3": False}
+    async with session_factory() as s:
+        left = set(await s.scalars(select(ClientName.client_id).where(ClientName.server_id == sid)))
+    assert left == {"c2", "c3"}
