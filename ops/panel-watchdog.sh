@@ -36,7 +36,10 @@ MAX_AGE="${ACONTROL_HB_MAX_AGE:-600}"
 STRIKES="${ACONTROL_WD_STRIKES:-2}"                       # проверок ПОДРЯД с проблемой до тревоги
 NOW=$(date +%s)
 
-val(){ grep -m1 "^$1=" "$HB" 2>/dev/null | cut -d= -f2-; }
+# Пульс пишет контейнер, а сторож работает от root: читаем только обычный файл,
+# не символьную ссылку (на чужой файл) и не FIFO (grep ждал бы вечно), и с таймаутом.
+hb_ok(){ [ -f "$HB" ] && [ ! -L "$HB" ]; }
+val(){ hb_ok && timeout 5 grep -m1 "^$1=" "$HB" 2>/dev/null | cut -d= -f2-; }
 
 # {"text": ...} для вебхука. Раньше экранировали sed'ом построчно, переводы
 # строк оставались как есть, и JSON многострочной карточки был битым всегда.
@@ -68,11 +71,12 @@ send(){
     # topic of a group with topics, digits only; without it the message goes to General
     local thread=()
     case "$topic" in ''|*[!0-9]*) ;; *) thread=(--data-urlencode "message_thread_id=$topic") ;; esac
-    curl -q -s --max-time 15 --proto =https,http --url "$api/bot$token/sendMessage" \
+    # -g: скобки и фигурные скобки в адресе - текст, а не шаблон curl
+    curl -q -g -s --max-time 15 --proto =https,http --url "$api/bot$token/sendMessage" \
       --data-urlencode "chat_id=$chat" ${thread[@]+"${thread[@]}"} --data-urlencode "text=$msg" \
       --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
   fi
-  [ -n "$hook" ] && curl -q -s --max-time 15 --proto =https,http -H 'Content-Type: application/json' \
+  [ -n "$hook" ] && curl -q -g -s --max-time 15 --proto =https,http -H 'Content-Type: application/json' \
     --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1
 }
 
@@ -86,7 +90,7 @@ say(){ if [ "$lang" = en ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 
 # проблема карточкой, как алерты панели: уровень, заголовок, подробность
 problem=""
-if [ ! -f "$HB" ]; then
+if ! hb_ok; then
   problem="🔴|$(say 'Панель не пишет пульс' 'The panel writes no heartbeat')|$(say     'файла heartbeat нет, похоже, панель не запущена' 'no heartbeat file, the panel is probably not running')"
 else
   ts=$(val ts); ok=$(val alerts_ok)

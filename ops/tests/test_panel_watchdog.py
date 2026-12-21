@@ -13,7 +13,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "panel-watchdog.sh"
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs bash")
 
 
-def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1) -> tuple[list[str], Path]:
+def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1, prepare=None) -> tuple[list[str], Path]:
     """Run the script with a fake curl that records its arguments."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -23,6 +23,8 @@ def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1) -> tuple[list[str],
     fake.chmod(0o755)
     hb = tmp_path / "heartbeat"
     hb.write_text(heartbeat)
+    if prepare:
+        prepare(hb)
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "ACONTROL_HEARTBEAT": str(hb),
@@ -63,3 +65,30 @@ def test_valid_channels_get_the_alert_with_topic(tmp_path):
     assert "--url\nhttps://tg.example/bot123:abc/sendMessage\n" in calls[0]
     assert "message_thread_id=17\n" in calls[0]
     assert "--url\nhttps://hooks.example/h?x=1\n" in calls[1]
+
+
+def test_curl_does_not_glob_the_url(tmp_path):
+    beat = f"ts={int(time.time())}\nalerts_ok=0\nwebhook=https://hooks.example/h?a[0]={{x,y}}\n"
+    calls, _ = run_watchdog(tmp_path, beat)
+    assert len(calls) == 1
+    assert "-g\n" in calls[0] and "--url\nhttps://hooks.example/h?a[0]={x,y}\n" in calls[0]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_heartbeat_is_read_only_from_a_regular_file(tmp_path, kind):
+    """The heartbeat is written from the container: a link to another file or a
+    FIFO in its place is not read (a FIFO would hang the root cron job)."""
+    target = tmp_path / "other"
+    target.write_text(f"ts={int(time.time())}\nalerts_ok=0\nwebhook=https://hooks.example/h\n")
+
+    def swap(hb):
+        hb.unlink()
+        if kind == "symlink":
+            hb.symlink_to(target)
+        else:
+            os.mkfifo(hb)
+
+    calls, root = run_watchdog(tmp_path, "", prepare=swap)
+    # no values from the link target, the missing heartbeat is the problem
+    assert calls == []
+    assert (root / "state").read_text().startswith("problem\n")
