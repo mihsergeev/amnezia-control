@@ -114,12 +114,143 @@ def test_profile_validation(raw, message) -> None:
     assert message in exc.value.detail
 
 
+# Options outside the allowlist: they run programs or load code on the client,
+# change what it trusts or which routes and settings it takes from the server.
+REFUSED_EXTRA = [
+    "win-sys C:\\x", "win-sys env", "pkcs11-providers /tmp/evil.so", "providers legacy default",
+    "engine dynamic", "iproute /tmp/ip", "setenv FORWARD_COMPATIBLE 1", "setenv opt up /bin/sh",
+    "route-nopull", "capath /tmp", "--up /bin/sh", "plugin /tmp/x.so", "tls-verify /bin/sh",
+    "Sndbuf 0", "sndbuf x", "sndbuf 99999999999", "keepalive 10", "remap-usr1 SIGKILL",
+    "route example.com", "route 10.0.0.0 24", "route 10.0.0.0 255.0.0.0 gw.example",
+    "route-ipv6 fe80::/64%eth0", "dhcp-option DNS dns.example", "dhcp-option PROXY_HTTP 10.0.0.1 80",
+    "dhcp-option DNS 1.1.1.1 1.0.0.1", "pull-filter drop route", "verb 3 # loud", "mssfix 1400 up",
+    "sndbuf\u00a00",
+]
+
+
+@pytest.mark.parametrize("line", REFUSED_EXTRA)
+def test_extra_directives_outside_the_allowlist_are_refused(line) -> None:
+    with pytest.raises(HTTPException) as exc:
+        openvpn_settings.normalize_profile({"extra": line}, strict=True)
+    assert exc.value.status_code == 422 and "не разрешена" in exc.value.detail
+
+
+ALLOWED_EXTRA = """sndbuf 0
+rcvbuf 393216
+--mssfix 1360
+mssfix 1400 mtu
+tun-mtu 1500
+route-metric 50
+remap-usr1 SIGTERM
+verb 4
+mute 20
+connect-retry 5 60
+resolv-retry infinite
+persist-key
+nobind
+explicit-exit-notify 2
+keepalive 10 60
+ping-restart 120
+route 10.30.0.0 255.255.0.0
+route 192.0.2.10 255.255.255.255 net_gateway 5
+route-ipv6 2001:db8::/32
+route-ipv6 2001:db8:1::/48 2001:db8::1 10
+block-outside-dns
+block-ipv6
+redirect-gateway def1 bypass-dhcp ipv6
+dhcp-option DNS 9.9.9.9
+dhcp-option DNS6 2620:fe::fe
+dhcp-option DOMAIN corp.example
+pull-filter ignore "route-gateway"
+"""
+
+
+def test_common_extra_directives_are_allowed() -> None:
+    profile = openvpn_settings.normalize_profile({"extra": ALLOWED_EXTRA + "# comment\n; another\n"},
+                                                 strict=True)
+    assert profile["extra"].splitlines() == ALLOWED_EXTRA.splitlines()
+
+
 def test_damaged_profile_on_the_node_falls_back_to_defaults() -> None:
     raw = {"dns1": "x", "cipher": "NOPE", "full_tunnel": False, "routes": ["bad"],
            "extra": "up /bin/sh", "local_port": "70000"}
     profile = openvpn_settings.normalize_profile(raw, strict=False)
     assert profile == openvpn_settings.DEFAULT_PROFILE
     assert openvpn_settings.profile_from_bits(bits(profile="{not json")) == openvpn_settings.DEFAULT_PROFILE
+
+
+def test_node_profile_drops_refused_lines_and_reports_them(caplog) -> None:
+    """A profile file changed on the node goes through the same allowlist: the
+    refused lines never reach client files, the rest is kept, the log and the
+    diagnostics show what was dropped."""
+    extra = "sndbuf 0\nwin-sys C:\\x\npkcs11-providers /tmp/p.so\nproviders legacy\nengine dynamic\n" \
+            "iproute /tmp/ip\nsetenv opt up /bin/sh\nroute-nopull\nremap-usr1 SIGTERM"
+    node = bits(profile=json.dumps({"dns1": "9.9.9.9", "extra": extra}))
+    with caplog.at_level("WARNING", logger="acontrol.openvpn_settings"):
+        profile = openvpn_settings.profile_from_bits(node)
+    assert profile["extra"] == "sndbuf 0\nremap-usr1 SIGTERM" and profile["dns1"] == "9.9.9.9"
+    assert "7 extra directive(s) dropped" in caplog.text and "engine dynamic" in caplog.text
+
+    link = openvpn_settings.render_link(CREDS, host="203.0.113.7", description="srv", bits=node,
+                                        dns_default=("1.1.1.1", "1.0.0.1"))
+    text = json.loads(openvpn_settings.decode_link(link)["containers"][0]["openvpn"]["last_config"])["config"]
+    _, data = openvpn_settings.router_bundle(old_link(), name="r", host="203.0.113.7", bits=node,
+                                             dns_default=("1.1.1.1", "1.0.0.1"))
+    router = zipfile.ZipFile(io.BytesIO(data)).read("r.ovpn").decode()
+    for ovpn in (text, router):
+        assert "sndbuf 0" in ovpn and "remap-usr1 SIGTERM" in ovpn
+        for bad in ("win-sys", "pkcs11", "providers", "engine", "iproute", "setenv", "route-nopull"):
+            assert bad not in ovpn
+
+    checks = {c["id"]: c for c in openvpn_settings.evaluate(DIAG_OK, _settings(bits=node), (True, "ok"), 1)}
+    assert checks["profile_extra"]["ok"] is False and "engine dynamic" in checks["profile_extra"]["detail"]
+    clean = {c["id"]: c for c in openvpn_settings.evaluate(DIAG_OK, _settings(), (True, "ok"), 1)}
+    assert clean["profile_extra"]["ok"] is True
+
+
+def test_node_profile_keeps_the_first_40_lines() -> None:
+    extra = "\n".join(f"route 10.{i}.0.0 255.255.0.0" for i in range(45))
+    profile = openvpn_settings.profile_from_bits(bits(profile=json.dumps({"extra": extra})))
+    assert len(profile["extra"].splitlines()) == 40
+    assert openvpn_settings.rejected_extra(bits(profile=json.dumps({"extra": extra})))[0] == \
+        "route 10.40.0.0 255.255.0.0"
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "-1", "84 43", "8443\nx", "８４４３", "1e3", "None"])
+def test_cloak_port_from_the_node_must_be_a_port(port) -> None:
+    with pytest.raises(openvpn.OpenVpnError, match="порт Cloak"):
+        openvpn.published_port(port)
+    with pytest.raises(openvpn.OpenVpnError):
+        openvpn_settings.render_link(
+            CREDS, host="203.0.113.7", description="srv", bits=bits(cloak_port=port),
+            dns_default=("1.1.1.1", "1.0.0.1"))
+
+
+async def test_read_settings_refuses_a_broken_cloak_port(monkeypatch) -> None:
+    assert openvpn.published_port(" 8443 ") == 8443 and openvpn.published_port(65535) == 65535
+    monkeypatch.setattr(openvpn, "read_server_bits", lambda conn, c: _wrap(bits(cloak_port="8443;x")))
+    with pytest.raises(openvpn.OpenVpnError):
+        await openvpn_settings.read_settings(None, "amnezia-openvpn-cloak")
+
+
+class _PortConn:
+    def __init__(self, port_line):
+        self.port_line = port_line
+
+    async def run(self, cmd, check=False):
+        if " port " in cmd:
+            return _Result(self.port_line)
+        return _Result("===CA===\n===END===\n")
+
+
+@pytest.mark.parametrize("line, expected", [("0.0.0.0:8443\n", "8443"), ("[::]:9443\n", "9443"), ("", "8080")])
+async def test_read_server_bits_takes_the_published_port(monkeypatch, line, expected) -> None:
+    monkeypatch.setattr(openvpn, "node_ca", lambda text: "CA")
+    monkeypatch.setattr(openvpn, "node_ta", lambda text: "TA")
+    result = await openvpn.read_server_bits(_PortConn(line), "amnezia-openvpn-cloak")
+    assert result["cloak_port"] == expected
+    with pytest.raises(openvpn.OpenVpnError):
+        await openvpn.read_server_bits(_PortConn("0.0.0.0:8443$(id)\n"), "amnezia-openvpn-cloak")
 
 
 def test_router_bundle() -> None:

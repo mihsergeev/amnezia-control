@@ -36,19 +36,129 @@ DEFAULT_PROFILE = {
     "extra": "", "local_port": DEFAULT_LOCAL_PORT,
 }
 
-# Directives a client profile may not carry: they run programs on the client,
-# replace the connection, keys or the device, or load another config. The rest
-# of OpenVPN options (remap-usr1, sndbuf, mssfix, route-metric...) is allowed.
-_FORBIDDEN = {
-    "script-security", "up", "down", "route-up", "route-pre-down", "ipchange",
-    "plugin", "auth-user-pass-verify", "client-connect", "client-disconnect",
-    "learn-address", "config", "remote", "proto", "dev", "dev-type", "dev-node",
-    "ca", "cert", "key", "pkcs12", "secret", "management", "management-client",
-    "http-proxy", "socks-proxy", "port", "lport", "rport", "connection",
-    "client", "cd", "chroot", "writepid", "log", "log-append",
-    "status", "daemon", "auth-user-pass", "askpass", "setenv-safe", "x509-username-field",
+# Directives a client profile may carry: buffers, MTU, timers, logging, routes
+# and DNS. Anything else is refused, unknown and future OpenVPN options included:
+# a blocklist missed options that run programs, load modules or providers
+# (win-sys, providers, engine, iproute, setenv...), replace the connection, the
+# keys or the device, or read files on the client.
+_NO_ARGS = frozenset({
+    "nobind", "persist-key", "persist-tun", "persist-remote-ip", "persist-local-ip",
+    "float", "block-outside-dns", "block-ipv6", "register-dns", "mute-replay-warnings",
+    "auth-nocache", "tcp-nodelay", "fast-io", "push-peer-info", "suppress-timestamps",
+    "ping-timer-rem", "pull", "mtu-test",
+})
+# name: (min, max) count of integer arguments
+_NUMBERS = {
+    "sndbuf": (1, 1), "rcvbuf": (1, 1), "tun-mtu": (1, 1), "tun-mtu-extra": (1, 1),
+    "link-mtu": (1, 1), "txqueuelen": (1, 1), "route-metric": (1, 1), "verb": (1, 1),
+    "mute": (1, 1), "connect-retry": (1, 2), "connect-retry-max": (1, 1),
+    "connect-timeout": (1, 1), "server-poll-timeout": (1, 1), "keepalive": (2, 2),
+    "ping": (1, 1), "ping-restart": (1, 1), "ping-exit": (1, 1), "inactive": (1, 2),
+    "hand-window": (1, 1), "tran-window": (1, 1), "reneg-sec": (1, 2), "reneg-bytes": (1, 1),
+    "reneg-pkts": (1, 1), "route-delay": (0, 2), "explicit-exit-notify": (0, 1),
+    "replay-window": (1, 2), "shaper": (1, 1),
 }
-_DIRECTIVE = re.compile(r"[a-z][a-z0-9-]{0,63}")
+# name: allowed words, each argument is one of them
+_WORDS = {
+    "remap-usr1": {"SIGHUP", "SIGTERM"},
+    "mtu-disc": {"no", "maybe", "yes"},
+    "socket-flags": {"TCP_NODELAY"},
+    "redirect-gateway": {"local", "autolocal", "def1", "bypass-dhcp", "bypass-dns", "block-local",
+                         "ipv6", "!ipv4"},
+}
+_ROUTE_GATEWAYS = {"vpn_gateway", "net_gateway", "remote_host", "default"}
+_DOMAIN = re.compile(r"(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+                     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?")
+_LINE = re.compile(r"[\x20-\x7e\t]+")
+
+
+def _int(value: str) -> bool:
+    return value.isdigit() and len(value) <= 10 and int(value) <= 2**31 - 1
+
+
+def _ip(value: str, version: int | None = None) -> bool:
+    if "%" in value:  # an IPv6 zone is not an address a client can use
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return version is None or address.version == version
+
+
+def _route(args: list[str]) -> bool:
+    # route network [netmask [gateway [metric]]], addresses only (no DNS names)
+    if not 1 <= len(args) <= 4 or not _ip(args[0], 4):
+        return False
+    if len(args) > 1:
+        try:
+            ipaddress.IPv4Network(f"{args[0]}/{args[1]}", strict=False)
+        except ValueError:
+            return False
+        if not _ip(args[1], 4):  # a dotted netmask, not a prefix length
+            return False
+    if len(args) > 2 and args[2] not in _ROUTE_GATEWAYS and not _ip(args[2], 4):
+        return False
+    return len(args) < 4 or _int(args[3]) or args[3] == "default"
+
+
+def _route_ipv6(args: list[str]) -> bool:
+    # route-ipv6 network/bits [gateway [metric]]
+    if not 1 <= len(args) <= 3 or "%" in args[0]:
+        return False
+    try:
+        ipaddress.IPv6Network(args[0], strict=False)
+    except ValueError:
+        return False
+    if len(args) > 1 and not _ip(args[1], 6):
+        return False
+    return len(args) < 3 or _int(args[2])
+
+
+def _dhcp_option(args: list[str]) -> bool:
+    kind, values = (args[0], args[1:]) if args else ("", [])
+    if kind == "DISABLE-NBT":
+        return not values
+    if len(values) != 1:
+        return False
+    value = values[0]
+    if kind in ("DNS", "DNS6"):
+        return _ip(value)
+    if kind in ("WINS", "NTP", "NBDD"):
+        return _ip(value, 4)
+    if kind in ("DOMAIN", "DOMAIN-SEARCH", "ADAPTER_DOMAIN_SUFFIX"):
+        return bool(_DOMAIN.fullmatch(value))
+    return False
+
+
+def _allowed(line: str) -> bool:
+    if not _LINE.fullmatch(line) or "<" in line or ">" in line or "\\" in line:
+        return False
+    name, *args = line.split()
+    # in a config file the leading "--" of an option is optional
+    name = name.removeprefix("--")
+    if name in _NO_ARGS:
+        return not args
+    if name in _NUMBERS:
+        low, high = _NUMBERS[name]
+        return low <= len(args) <= high and all(_int(arg) for arg in args)
+    if name in _WORDS:
+        return (bool(args) or name == "redirect-gateway") and all(arg in _WORDS[name] for arg in args)
+    if name in ("mssfix", "fragment"):
+        extra = {"mtu", "fixed"} if name == "mssfix" else {"mtu"}
+        return 1 <= len(args) <= 2 and _int(args[0]) and all(arg in extra for arg in args[1:])
+    if name == "resolv-retry":
+        return len(args) == 1 and (args[0] == "infinite" or _int(args[0]))
+    if name == "pull-filter":
+        # only filters options the server pushes
+        return len(args) >= 2 and args[0] in ("accept", "ignore", "reject")
+    if name == "route":
+        return _route(args)
+    if name == "route-ipv6":
+        return _route_ipv6(args)
+    if name == "dhcp-option":
+        return _dhcp_option(args)
+    return False
 
 
 def invalid(message: str):
@@ -117,34 +227,46 @@ def _dns(value, field: str, strict: bool) -> str:
         return ""
 
 
-def _extra_lines(text: str, strict: bool) -> list[str]:
+def _extra_lines(text: str, strict: bool, rejected: list[str] | None = None) -> list[str]:
+    """strict=True refuses the whole text (422); strict=False (a file read from the
+    node) drops only the lines that do not pass and lists them in `rejected`."""
+    rejected = [] if rejected is None else rejected
     text = str(text or "").replace("\r\n", "\n")
     if len(text) > MAX_EXTRA_CHARS:
         if strict:
             invalid("Дополнительные директивы: не больше 4000 символов")
+        rejected.append(f"{len(text)} символов")
         return []
     lines = []
     for raw in text.split("\n"):
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
-        name = line.split()[0].lower().lstrip("-")
-        bad = (
-            "<" in line or ">" in line or "\\" in line or "\x00" in line
-            or not _DIRECTIVE.fullmatch(name) or name in _FORBIDDEN
-            # TLS options are bound to the server keys: none of them is user-editable
-            or name.startswith("tls-")
-        )
-        if bad:
+        if not _allowed(line):
             if strict:
                 invalid(f"Директива не разрешена в клиентском профиле: {line[:60]}")
-            return []
+            rejected.append(line[:60])
+            continue
         lines.append(line)
     if len(lines) > MAX_EXTRA_LINES:
         if strict:
             invalid("Дополнительные директивы: не больше 40 строк")
-        return []
+        rejected.extend(lines[MAX_EXTRA_LINES:])
+        lines = lines[:MAX_EXTRA_LINES]
     return lines
+
+
+def rejected_extra(bits: dict) -> list[str]:
+    """Lines of the extra directives in the node's profile file that are not sent
+    to clients (the file is changed outside the panel or by an older version)."""
+    try:
+        raw = json.loads((bits.get("profile") or "").strip() or "{}")
+    except ValueError:
+        return []
+    rejected: list[str] = []
+    if isinstance(raw, dict):
+        _extra_lines(raw.get("extra", ""), False, rejected)
+    return rejected
 
 
 def normalize_profile(raw, *, strict: bool, ciphers: list[str] | None = None) -> dict:
@@ -185,7 +307,11 @@ def normalize_profile(raw, *, strict: bool, ciphers: list[str] | None = None) ->
             invalid("Для выборочной маршрутизации укажите хотя бы одну сеть")
         profile["full_tunnel"] = True
     profile["routes"] = routes
-    profile["extra"] = "\n".join(_extra_lines(raw.get("extra", ""), strict))
+    rejected: list[str] = []
+    profile["extra"] = "\n".join(_extra_lines(raw.get("extra", ""), strict, rejected))
+    if rejected:
+        log.warning("OpenVPN client profile: %d extra directive(s) dropped: %s",
+                    len(rejected), "; ".join(rejected)[:300])
     value = raw.get("local_port")
     try:
         local_port = DEFAULT_LOCAL_PORT if value in (None, "") else int(value)
@@ -348,7 +474,7 @@ async def read_settings(conn, container: str) -> dict:
         ss_port = None
     return {
         "subnet": conf["subnet"], "ovpn_port": conf["ovpn_port"],
-        "port": int(bits["cloak_port"]), "ciphers": conf["ciphers"], "auth": conf["auth"],
+        "port": openvpn.published_port(bits["cloak_port"]), "ciphers": conf["ciphers"], "auth": conf["auth"],
         "proxybook_port": proxybook_port(ck), "ss_port": ss_port, "redir": bits["redir"],
         "profile": profile_from_bits(bits), "bits": bits,
     }
@@ -463,6 +589,9 @@ def evaluate(text: str, settings: dict, reachable: tuple[bool | None, str], onli
     tun = [v for v in sec.get("TUN", []) if v]
     tun_ok = any(ipaddress.IPv4Address(v) in net for v in tun if re.fullmatch(r"[0-9.]+", v))
     nat = [line for line in sec.get("NAT", []) if f"-s {net}" in line]
+    # the profile file on the node is read leniently: refused lines are dropped
+    # from client files, here they are shown
+    rejected = rejected_extra(settings.get("bits") or {})
     checks = [
         {"id": "openvpn_running", "ok": bool(head.get("OVPN_PID")), "detail": head.get("OVPN_PID", "")},
         {"id": "cloak_running", "ok": bool(head.get("CK_PID")), "detail": head.get("CK_PID", "")},
@@ -476,6 +605,7 @@ def evaluate(text: str, settings: dict, reachable: tuple[bool | None, str], onli
         {"id": "nat", "ok": bool(nat), "detail": str(net)},
         {"id": "forward", "ok": bool(sec.get("FWD")), "detail": "tun0"},
         {"id": "egress", "ok": (sec.get("EGRESS") or [""])[0] == "ok", "detail": "1.1.1.1"},
+        {"id": "profile_extra", "ok": not rejected, "detail": "; ".join(rejected)[:200] or "-"},
         {"id": "reachable", "ok": reachable[0], "detail": reachable[1], "optional": True},
         {"id": "clients_online", "ok": None, "detail": "-" if online is None else str(online)},
     ]

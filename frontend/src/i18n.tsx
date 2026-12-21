@@ -22,6 +22,7 @@ const EN: Record<string, string> = {
   'Пересылка трафика из tun0': 'Forwarding from tun0',
   'Выход в интернет из контейнера': 'Internet access from the container',
   'Порт Cloak отвечает панели (TLS)': 'Cloak port answers the panel (TLS)',
+  'Доп. директивы профиля клиента прошли проверку': 'Extra client profile directives passed the check',
   'Применить настройки на «{name}»? Контейнер OpenVPN/Cloak будет пересоздан, сертификаты, ключи Cloak и клиенты сохранятся.\n\nПорт Cloak меняется: клиенты подключаются к нему, поэтому всем нужно заново выгрузить конфиг. Сохранённые в панели конфиги обновятся после установки.': 'Apply the settings on "{name}"? The OpenVPN/Cloak container will be recreated; certificates, Cloak keys and clients are kept.\n\nThe Cloak port changes: clients connect to it, so every client needs a fresh config. Configs stored in the panel are updated after the installation.',
   'Применить настройки на «{name}»? Контейнер OpenVPN/Cloak будет пересоздан, сертификаты, ключи Cloak и клиенты сохранятся. Клиентские конфиги менять не нужно, подключенные клиенты переподключатся.': 'Apply the settings on "{name}"? The OpenVPN/Cloak container will be recreated; certificates, Cloak keys and clients are kept. Client configs stay valid, connected clients reconnect.',
   'Настройки OpenVPN + Cloak': 'OpenVPN + Cloak settings',

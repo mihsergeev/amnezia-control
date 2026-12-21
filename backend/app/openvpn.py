@@ -133,6 +133,15 @@ class OpenVpnError(Exception):
     pass
 
 
+def published_port(value: object) -> int:
+    """Порт Cloak, прочитанный с ноды: строго целое 1..65535. Он попадает в JSON
+    клиента и в README для роутера, поэтому мусор с ноды - понятная ошибка."""
+    text = str(value).strip()
+    if not (text.isascii() and text.isdigit() and 1 <= int(text) <= 65535):
+        raise OpenVpnError(f"Нода вернула неверный порт Cloak: {text[:20]!r}")
+    return int(text)
+
+
 class OpenVpnNotDeployed(OpenVpnError):
     """Контейнера OpenVPN на ноде нет (API отвечает 409, как AWG 3.1)."""
 
@@ -379,7 +388,7 @@ async def read_server_bits(
     port_out = await _run(
         conn, _DOCKER + f"$DOCKER port {shlex.quote(container)} 443/tcp 2>/dev/null | head -1"
     )
-    cloak_port = port_out.strip().rsplit(":", 1)[-1].strip() or "8080"
+    cloak_port = str(published_port(port_out.strip().rsplit(":", 1)[-1].strip() or "8080"))
     inner = (
         f"echo ===CA===; cat {OVPN_DIR}/ca.crt; "
         f"echo ===TA===; cat {OVPN_DIR}/ta.key; "
@@ -929,6 +938,7 @@ def assemble_ovpn_link(
     ovpn_config: str | None = None,
 ) -> str:
     """Чистая сборка vpn:// из готовых материалов (тестируется без SSH)."""
+    cloak_port = str(published_port(cloak_port))
     if ovpn_config is None:
         ovpn_config = OVPN_TEMPLATE.format(
             host=host, ca=ca.strip(), cert=cert.strip(), key=key.strip(), ta=ta.strip()

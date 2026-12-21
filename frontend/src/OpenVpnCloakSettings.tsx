@@ -31,6 +31,7 @@ const CHECK_LABELS: Record<string, string> = {
   nat: 'NAT (MASQUERADE) для подсети',
   forward: 'Пересылка трафика из tun0',
   egress: 'Выход в интернет из контейнера',
+  profile_extra: 'Доп. директивы профиля клиента прошли проверку',
   reachable: 'Порт Cloak отвечает панели (TLS)',
   clients_online: 'Клиентов онлайн',
 }
