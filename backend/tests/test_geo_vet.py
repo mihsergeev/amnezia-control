@@ -327,3 +327,25 @@ def test_running_gateway_is_restarted_on_new_databases_without_a_second_xray(tmp
         assert (geo / "geosite.dat").read_bytes() == b"old-site"
         assert (geo / "geoip.dat").read_bytes() == b"old-ip"
     assert not list(geo.glob(".update.*"))
+
+
+async def test_abandoned_workdirs_are_removed_on_start(tmp_path, monkeypatch):
+    """Каталог проверки, брошенный после kill, удаляется при старте цикла."""
+    import asyncio
+    from types import SimpleNamespace
+
+    (tmp_path / f"{geo_vet.WORK_PREFIX}old" / "sub").mkdir(parents=True)
+    (tmp_path / f"{geo_vet.WORK_PREFIX}old" / "geoip.dat").write_bytes(b"x")
+    (tmp_path / f"{geo_vet.WORK_PREFIX}note").write_text("not a directory")
+    (tmp_path / "ssh").mkdir()
+
+    class Stop(Exception):
+        pass
+
+    async def stop(_delay):
+        raise Stop
+
+    monkeypatch.setattr(geo_vet, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=stop))
+    with pytest.raises(Stop):
+        await geo_vet.geo_vet_loop(None, SimpleNamespace(data_dir=str(tmp_path)))
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{geo_vet.WORK_PREFIX}note", "ssh"]

@@ -17,7 +17,7 @@ from sqlalchemy import DateTime, Integer, delete, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app import (
-    alerts, apikeys, audit, backup_files, bulk_issue_state, remembered_sessions,
+    alerts, apikeys, audit, backup_files, bulk_issue_state, geo_vet, remembered_sessions,
     settings_store, ssh_access, ssh_archives, sshops, stepup, trusted_devices,
 )
 from app.clientip import client_ip
@@ -175,11 +175,13 @@ def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
 def _skip_data_dir(name: str) -> bool:
     """Что внутри ./data НЕ кладём в бэкап и не восстанавливаем: сырые файлы
     кластера Postgres (postgres, pgdata и откатные postgres.v17 и т.п.), сами
-    бэкапы, ключи TLS/ACME Caddy (caddy) и пульс с токеном Telegram (heartbeat,
-    панель перепишет его сама через минуту)."""
+    бэкапы, ключи TLS/ACME Caddy (caddy), пульс с токеном Telegram (heartbeat,
+    панель перепишет его сама через минуту) и временные каталоги панели."""
     return (
         name in ("backups", "caddy", "heartbeat", "heartbeat.tmp")
         or name.startswith(backup_files.WORK_PREFIX)
+        # временные загрузки проверки геобаз (до сотен МБ)
+        or name.startswith(geo_vet.WORK_PREFIX)
         or name.startswith("postgres")
         or name.startswith("pgdata")
     )

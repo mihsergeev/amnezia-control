@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +44,9 @@ TAG_RE = re.compile(r"[0-9]{12}")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 CHECK_EVERY = 6 * 3600
 START_DELAY = 300
+# временный каталог загрузки в data/: бэкап его пропускает (api/backup.py),
+# а брошенный после kill или OOM удаляется при старте панели
+WORK_PREFIX = "geo-vet-"
 TIMEOUT = httpx.Timeout(60, connect=20)
 
 BLOCKED_SITE = "ru-blocked"
@@ -376,7 +380,7 @@ async def vet_once(session_factory, settings, client: httpx.AsyncClient | None =
     try:
         # ~100 MiB of downloads: on the data volume, not in the container's /tmp
         Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="geo-vet-", dir=settings.data_dir) as workdir:
+        with tempfile.TemporaryDirectory(prefix=WORK_PREFIX, dir=settings.data_dir) as workdir:
             if client is None:
                 async with httpx.AsyncClient(timeout=TIMEOUT) as own:
                     result = await vet_release(own, accepted, Path(workdir))
@@ -418,10 +422,27 @@ async def accepted_pin(session) -> str | None:
     return pin_line(state.get("accepted") or {})
 
 
+def cleanup_workdirs(data_dir) -> int:
+    """Удаляет брошенные каталоги проверки (до сотен МБ). Вызывать, когда
+    проверка точно не идет: панель работает одним процессом."""
+    removed = 0
+    for path in Path(data_dir).glob(WORK_PREFIX + "*"):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
+
+
 async def geo_vet_loop(session_factory, settings) -> None:
     from sqlalchemy import select
 
     from app.models import Cascade
+    try:
+        removed = await asyncio.to_thread(cleanup_workdirs, settings.data_dir)
+        if removed:
+            log.info("удалены брошенные каталоги проверки геобаз: %d", removed)
+    except OSError:
+        log.warning("каталоги проверки геобаз не удалены", exc_info=True)
     await asyncio.sleep(START_DELAY)
     while True:
         try:

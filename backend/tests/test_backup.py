@@ -201,6 +201,32 @@ def test_skip_data_dir_excludes_tls_and_heartbeat():
         assert _skip_data_dir(d), d
 
 
+async def test_geo_vet_workdir_is_not_backed_up_or_restored(client, tmp_path):
+    """Загрузки проверки геобаз (до сотен МБ) не попадают в бэкап и не
+    восстанавливаются из него."""
+    from app import geo_vet
+    from app.api.backup import _build_archive, _restore_files
+
+    data = tmp_path / "data"
+    (data / "ssh").mkdir(parents=True)
+    (data / "ssh/id_ed25519").write_bytes(b"synthetic key")
+    work = data / f"{geo_vet.WORK_PREFIX}abc123"
+    work.mkdir()
+    (work / "geosite.dat").write_bytes(b"x" * 1024)
+    async with client.session_factory() as session:
+        archive = await _build_archive(session, str(data), "0.0.0")
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        names = tar.getnames()
+    assert "data/ssh/id_ed25519" in names
+    assert not any(geo_vet.WORK_PREFIX in name for name in names)
+
+    restore = _tar({f"data/{geo_vet.WORK_PREFIX}old/geosite.dat": b"x", "data/flags.txt": b"f"})
+    with tarfile.open(fileobj=io.BytesIO(restore), mode="r:gz") as tar:
+        files = _restore_files(tar, str(data), set())
+    assert [path.name for path in files] == ["flags.txt"]
+
+
+
 def _tar(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
