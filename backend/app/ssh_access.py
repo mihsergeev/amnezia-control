@@ -13,7 +13,7 @@ import asyncssh
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from app import audit, bulk_issue_state, nodelock, ssh_firewall, ssh_policy, sshops
+from app import audit, bulk_issue_state, nodelock, ssh_firewall, ssh_host, ssh_policy, sshops
 from app.models import Server, SshAccessChange
 from app.sshkeys import ensure_jump_key, ensure_panel_key, jump_key_path, jump_username, key_paths
 
@@ -329,7 +329,9 @@ async def prepare_jump(session, node, settings):
         observed = await conn.run("printf '%s\\n' \"${SSH_CONNECTION%% *}\"", check=True, timeout=10)
         # The forwarding key is narrower than the management key policy, even
         # when the jump card explicitly permits management from any source.
-        addresses = [str(ipaddress.ip_address(observed.stdout.strip()))]
+        # ip_literal: an IPv6 zone after "%" may carry quotes and spaces, and the
+        # address goes into from="..." and the sshd Match of the jump script
+        addresses = [ssh_host.ip_literal(observed.stdout.strip())]
         await _run(conn, jump_script(public, node, addresses, jump_username(key, node.id)), "ACONTROL_JUMP_READY")
 
 

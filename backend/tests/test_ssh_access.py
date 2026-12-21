@@ -233,6 +233,27 @@ async def test_forwarding_identity_uses_observed_source_even_when_management_is_
     assert 'PermitListen none' in commands[1]
 
 
+@pytest.mark.parametrize('observed', ["fe80::1%eth0", "fe80::1%x\" ,command=\"id", "fe80::1%$(id)", "not-an-ip"])
+async def test_forwarding_identity_refuses_a_zone_in_the_observed_source(tmp_path, monkeypatch, observed):
+    ensure_panel_key(str(tmp_path))
+    settings = SimpleNamespace(data_dir=str(tmp_path), panel_ip='203.0.113.7', ssh_connect_timeout=10)
+    jump = Server(id=1, host='192.0.2.1', ssh_port=22, ssh_user='service', ssh_source_mode='any')
+    target = Server(id=2, host='192.0.2.2', ssh_port=2222, ssh_user='service', ssh_jump_server_id=1)
+    target.ssh_jump_server = jump
+    commands = []
+    class Conn:
+        async def run(self, command, **kwargs):
+            commands.append(command)
+            return SimpleNamespace(exit_status=0, stdout=observed, stderr='')
+    @asynccontextmanager
+    async def connect(*args, **kwargs): yield Conn()
+    monkeypatch.setattr(sshops, 'connect', connect)
+    with pytest.raises(ValueError):
+        await ssh_access.prepare_jump(None, target, settings)
+    # nothing reaches the jump script
+    assert len(commands) == 1
+
+
 async def test_not_prepared_jump_is_an_offline_check_not_an_api_failure(tmp_path):
     ensure_panel_key(str(tmp_path))
     key, _ = key_paths(str(tmp_path))
