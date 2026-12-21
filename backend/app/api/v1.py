@@ -32,6 +32,7 @@ from app.config import get_settings
 from app.deps import ApiClient, SessionDep
 from app.models import AuditLog, AwgConfig, Server
 from app.schemas import (
+    CLIENT_ID_MAX,
     AwgClientOut,
     ConfigTextResponse,
     CreateClientRequest,
@@ -44,6 +45,7 @@ router = APIRouter(prefix="/v1", tags=["integration-v1"])
 _PK = Query(
     ...,
     min_length=1,
+    max_length=CLIENT_ID_MAX,
     description="WireGuard public key клиента (url-encoded: «/» → %2F, «+» → %2B, «=» → %3D)",
 )
 

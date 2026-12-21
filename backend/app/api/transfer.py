@@ -285,6 +285,9 @@ async def import_server_file(
     host, name = spec.get("host"), spec.get("name")
     if not host or not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "в файле нет адреса сервера")
+    note, group_name = spec.get("note") or "", spec.get("group_name") or ""
+    if not all(isinstance(value, str) for value in (name, note, group_name)):
+        raise HTTPException(400, "В файле название, заметка или группа сервера не строка")
 
     ssh_user = spec.get("ssh_user") or "root"
     if not sshops.valid_ssh_user(ssh_user):
@@ -324,8 +327,8 @@ async def import_server_file(
         ssh_user=ssh_user,
         ssh_jump_server_id=jump_id,
         **access_policy,
-        note=spec.get("note") or "",
-        group_name=(spec.get("group_name") or "")[:64],
+        note=note,
+        group_name=group_name[:64],
         country=override or geo.normalize_country_code(spec.get("country")),
         country_override=override,
         torrent_block=torrent_block,

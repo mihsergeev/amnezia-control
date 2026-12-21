@@ -274,3 +274,20 @@ async def test_reissue_paused_client_with_occupied_address(
         f"{base}/config", json={"public_key": "REPLACEMENT"}, headers=auth_headers,
     )
     assert saved.json()["config"] == repaired.json()["config"]
+
+
+async def test_overlong_client_ids_are_refused_with_422(
+    client: httpx.AsyncClient, auth_headers
+) -> None:
+    """Ключ клиента в базе - String(64): длиннее раньше ронял запись в 500."""
+    sid = await _make_server(client, auth_headers)
+    long = "A" * 65
+    for path, body in (
+        (f"/api/servers/{sid}/awg/note", {"public_key": long, "note": "x"}),
+        (f"/api/servers/{sid}/awg/config", {"public_key": long}),
+        (f"/api/servers/{sid}/awg/pause", {"public_key": long}),
+        (f"/api/servers/{sid}/awg/revoke", {"public_key": long}),
+        (f"/api/servers/{sid}/limit", {"protocol": "awg", "client_id": long}),
+    ):
+        r = await client.post(path, json=body, headers=auth_headers)
+        assert r.status_code == 422, (path, r.status_code, r.text)

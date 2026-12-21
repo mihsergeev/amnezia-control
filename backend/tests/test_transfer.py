@@ -419,3 +419,15 @@ async def test_import_drops_past_limits_and_runtime(
             )
         ]
     assert ids == ["new"]
+
+
+@pytest.mark.parametrize("field, value", [("name", 5), ("name", ["vpn"]), ("note", {"a": 1}), ("group_name", 7)])
+async def test_import_rejects_non_string_names_with_400(client, auth_headers, session_factory, field, value):
+    payload = {
+        "format": "acontrol-server-export", "format_version": 1,
+        "server": {**SERVER, field: value}, "tables": {},
+    }
+    response = await client.post("/api/servers/import-file", headers=auth_headers, json=payload)
+    assert response.status_code == 400, response.text
+    async with session_factory() as session:
+        assert await session.scalar(select(Server)) is None

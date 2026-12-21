@@ -186,3 +186,9 @@ def test_invalid_bulk_line_error_omits_credentials(target) -> None:
     with pytest.raises(ImportParseError, match="строке 2") as caught:
         amnezia_import.parse_bulk(f"# first line\n{target} {secret}")
     assert secret not in str(caught.value)
+
+
+def test_parse_amnezia_cuts_a_long_name() -> None:
+    """Название сервера в базе - String(128): длинное описание из ссылки обрезается."""
+    spec = amnezia_import.parse_amnezia_link(_make_vpn_link(dict(AMNEZIA_CONFIG, description="x" * 300)))
+    assert spec.name == "x" * 128

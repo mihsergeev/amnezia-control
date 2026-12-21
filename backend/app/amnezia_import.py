@@ -161,6 +161,7 @@ def parse_amnezia_link(text: str) -> ServerSpec:
     name = name or creds.get("description") or host
     if not isinstance(name, str):
         raise ImportParseError("в конфиге неверное название сервера")
+    name = name[:128]  # как Server.name в базе
 
     return ServerSpec(
         host=host,

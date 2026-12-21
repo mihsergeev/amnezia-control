@@ -261,3 +261,28 @@ async def test_expired_key_rejected(client, auth_headers):
         headers=auth_headers,
     )
     assert (await client.get("/api/v1/servers", headers=h)).status_code == 401
+
+
+async def test_key_term_is_stored_in_utc(client, auth_headers):
+    """Срок с поясом хранится в UTC: SQLite отбрасывает пояс, и прошедший срок
+    в +05:00 раньше превращался в будущий."""
+    from datetime import datetime, timedelta, timezone
+
+    key = await _make_key(client, auth_headers)
+    key_id = (await client.get("/api/apikeys", headers=auth_headers)).json()[0]["id"]
+    h = {"X-API-Key": key}
+    # длинный public_key - 422, а не 500 при записи
+    r = await client.get(f"/api/v1/servers/1/clients/config?public_key={'A' * 65}", headers=h)
+    assert r.status_code == 422
+    r = await client.put(
+        f"/api/apikeys/{key_id}",
+        json={"expires_at": "2099-01-01T10:00:00+03:00", "password": "testpass"},
+        headers=auth_headers,
+    )
+    assert r.status_code == 200 and r.json()["expires_at"].startswith("2099-01-01T07:00:00")
+    past = (datetime.now(timezone(timedelta(hours=5))) - timedelta(hours=1)).isoformat()
+    r = await client.put(
+        f"/api/apikeys/{key_id}", json={"expires_at": past, "password": "testpass"}, headers=auth_headers,
+    )
+    assert r.status_code == 200
+    assert (await client.get("/api/v1/servers", headers=h)).status_code == 401

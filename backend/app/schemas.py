@@ -18,23 +18,34 @@ from app.xray import STATS_API_PORT
 from app.ssh_policy import normalize_sources
 
 
-def _client_expiry(value: datetime | None) -> datetime | None:
-    """A client's term is stored in UTC and is never already over.
-
-    SQLite drops the offset, so 10:00+03:00 would be kept as 10:00 UTC, and a
-    past date would revoke the client on the next expiry pass.
-    """
+def _utc(value: datetime | None) -> datetime | None:
+    """A term is stored in UTC: SQLite drops the offset, so 10:00+03:00 would be
+    kept as 10:00 UTC. A value without an offset is UTC already."""
     if value is None:
         return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
-    value = value.astimezone(timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _client_expiry(value: datetime | None) -> datetime | None:
+    """A client's term is stored in UTC and is never already over: a past date
+    would revoke the client on the next expiry pass."""
+    value = _utc(value)
+    if value is None:
+        return None
     if value <= datetime.now(timezone.utc):
         raise ValueError("срок действия уже прошел")
     return value
 
 
 ClientExpiry = Annotated[datetime | None, AfterValidator(_client_expiry)]
+# An API key term may be in the past: that is how a key is stopped for now.
+UtcTerm = Annotated[datetime | None, AfterValidator(_utc)]
+
+# Ключ клиента (WireGuard) или его id (Xray, OpenVPN): в базе String(64). Длиннее
+# не бывает, а запись такого значения роняла запрос в 500.
+CLIENT_ID_MAX = 64
 
 SshSources = Annotated[list[str], Field(max_length=32), AfterValidator(normalize_sources)]
 
@@ -344,7 +355,7 @@ class CreateClientRequest(ClientLabels):
 
 
 class NoteRequest(BaseModel):
-    public_key: str = Field(min_length=1)
+    public_key: str = Field(min_length=1, max_length=CLIENT_ID_MAX)
     note: str = Field(default="", max_length=512)
 
 
@@ -355,11 +366,11 @@ class CreateClientResponse(BaseModel):
 
 
 class RevokeClientRequest(BaseModel):
-    public_key: str = Field(min_length=1)
+    public_key: str = Field(min_length=1, max_length=CLIENT_ID_MAX)
 
 
 class PublicKeyRequest(BaseModel):
-    public_key: str = Field(min_length=1)
+    public_key: str = Field(min_length=1, max_length=CLIENT_ID_MAX)
 
 
 class ConfigTextResponse(BaseModel):
@@ -856,7 +867,7 @@ class AlertTestResult(BaseModel):
 
 class SetLimitRequest(BaseModel):
     protocol: str = Field(pattern="^(awg|awg3|awglegacy|openvpn|xray|wireguard|openvpn-native)$")
-    client_id: str = Field(min_length=1)
+    client_id: str = Field(min_length=1, max_length=CLIENT_ID_MAX)
     name: str = Field(default="", max_length=128)
     expires_at: ClientExpiry = None
 
@@ -909,7 +920,8 @@ class ApiKeyCreateRequest(BaseModel):
 class ApiKeyUpdateRequest(BaseModel):
     """Ограничения ключа целиком: срок (null = бессрочно) и серверы (пусто = все)."""
 
-    expires_at: datetime | None = None
+    # в UTC, как срок клиента: SQLite хранит дату без пояса
+    expires_at: UtcTerm = None
     server_ids: list[int] = Field(default_factory=list, max_length=500)
     # явное "все серверы": пустой список без него раньше молча давал доступ ко
     # всем. None - старое поведение (пусто = все), False с пустым списком - 400
