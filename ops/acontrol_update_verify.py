@@ -162,6 +162,12 @@ def _tag_source(tag: str) -> tuple[str, str]:
     return ref_sha, sha
 
 
+def _require_main(sha: str) -> None:
+    """The release commit must be in main: a tag can be pushed on any commit."""
+    if _github(f"/compare/main...{sha}?per_page=1", "release commit").get("status") not in ("identical", "behind"):
+        raise ReleaseVerificationError("Release commit is not in the main branch")
+
+
 def _command_output(
     command: list[str], work: Path, env: dict[str, str], *, timeout: int, limit: int, description: str,
 ) -> bytes:
@@ -322,6 +328,7 @@ def verify_release(version: str) -> tuple[dict[str, str], str]:
     _validate_repository()
     release_id = _latest_release(tag)
     source = _tag_source(tag)
+    _require_main(source[1])
     with tempfile.TemporaryDirectory(prefix="acontrol-verifier-", dir="/tmp") as directory:
         work = Path(directory)
         env = _clean_environment(work)

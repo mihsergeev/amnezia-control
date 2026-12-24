@@ -71,6 +71,7 @@ class VerifyReleaseTests(unittest.TestCase):
         self.repo = {"id": 1292799501, "owner": {"id": 71547423}, "full_name": verifier._REPO,
                      "private": False, "fork": False}
         self.proofs = {service: proof(service, digest) for service, digest in self.digests.items()}
+        self.compare = {"status": "behind"}
         self.checked = []
 
     def github(self, path, description, *, limit=None):
@@ -82,6 +83,8 @@ class VerifyReleaseTests(unittest.TestCase):
             return self.tag
         if path == f"/git/tags/{OTHER_COMMIT}":
             return {"sha": OTHER_COMMIT, "object": {"type": "commit", "sha": COMMIT}}
+        if path == f"/compare/main...{COMMIT}?per_page=1":
+            return self.compare
         if path in (f"/attestations/{digest}" for digest in self.digests.values()):
             return {"attestations": [{"bundle": {"mediaType": "bundle"}}]}
         self.fail(f"Unexpected GitHub path {path}")
@@ -131,6 +134,15 @@ class VerifyReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(verifier.ReleaseVerificationError, "latest published"):
                     self.verify()
         self.assertEqual(self.checked, [])
+
+    def test_tag_on_a_commit_outside_main_fails_before_docker(self):
+        for status in ("ahead", "diverged", None):
+            self.compare = {"status": status}
+            with self.subTest(status=status), self.assertRaisesRegex(verifier.ReleaseVerificationError, "main branch"):
+                self.verify()
+        self.assertEqual(self.checked, [])
+        self.compare = {"status": "identical"}
+        self.assertEqual(self.verify()[1], COMMIT)
 
     def test_changed_repository_identity_fails(self):
         self.repo["id"] += 1

@@ -33,9 +33,11 @@ jobs:
       - name: Dependency audit (pip-audit)
         run: |
           pip install pip-audit
-          pip-audit
+          # GHSA-rr9w-vmjp-9cg9: pillow, исправления пока нет. Ошибка в ImageMath на
+          # чужих картинках, панель через pillow только рисует свои QR-коды
+          pip-audit --ignore-vuln GHSA-rr9w-vmjp-9cg9
           # то, что реально едет в образ
-          pip-audit --require-hashes -r requirements.lock
+          pip-audit --ignore-vuln GHSA-rr9w-vmjp-9cg9 --require-hashes -r requirements.lock
 
   frontend:
     runs-on: ubuntu-latest
