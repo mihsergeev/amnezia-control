@@ -1,8 +1,9 @@
 import asyncssh
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import delete
+from sqlalchemy.exc import SQLAlchemyError
 
-from app import client_metadata, audit, awg, bulk_issue_state, deploy, deploywatch, limits, nodelock, notes, pausestore, sshops, xray, xray_reality
+from app import client_metadata, client_records, audit, awg, bulk_issue_state, deploy, deploywatch, limits, nodelock, notes, pausestore, sshops, xray, xray_reality
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
 from app.models import ClientLimit, Server
@@ -65,6 +66,8 @@ def _xray_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"Ошибка SSH: {exc or type(exc).__name__}"
         )
+    if isinstance(exc, SQLAlchemyError):
+        return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, client_records.DB_ERROR)
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc))
 
 
@@ -159,14 +162,17 @@ async def create_client(
             client, configs = await xray.issue_client(
                 conn, container, body.name, server.host, server.name, dns1, dns2,
             )
+            async with client_records.committed(
+                session, lambda: xray.revoke_client(conn, container, client.client_id)
+            ):
+                if body.expires_at:
+                    await limits.set_limit(
+                        session, server_id, "xray", client.client_id, client.name,
+                        body.expires_at, commit=False,
+                    )
+                await client_metadata.set_labels(session, server_id, "xray", client.client_id, body.group_name, body.device_name)
     except Exception as exc:  # noqa: BLE001
         raise _xray_error(exc) from exc
-    if body.expires_at:
-        await limits.set_limit(
-            session, server_id, "xray", client.client_id, client.name,
-            body.expires_at,
-        )
-    await client_metadata.set_labels(session, server_id, "xray", client.client_id, body.group_name, body.device_name)
     await audit.record(session, user.username, "xray_issue", server.name, body.name)
     return XrayCreateResponse(
         client=XrayClientOut(**client.__dict__, expires_at=body.expires_at, group_name=body.group_name, device_name=body.device_name),
@@ -223,13 +229,16 @@ async def pause_client(
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
             name = match.name
             entry = await xray.pause_client(conn, container, body.client_id)
+            async with client_records.committed(
+                session, lambda: xray.resume_client(conn, container, entry, name)
+            ):
+                await pausestore.add(
+                    session, server_id, "xray", body.client_id, name, {"entry": entry}, commit=False
+                )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise _xray_error(exc) from exc
-    await pausestore.add(
-        session, server_id, "xray", body.client_id, name, {"entry": entry}
-    )
     await audit.record(
         session, user.username, "xray_pause", server.name, name or body.client_id
     )
@@ -296,7 +305,8 @@ async def revoke_client(
 async def reissue_client(
     server_id: int, body: XrayRevokeRequest, user: CurrentUser, session: SessionDep
 ) -> XrayCreateResponse:
-    """Перевыпуск: отзывает старый UUID и выдаёт новый с тем же именем/сроком."""
+    """Перевыпуск: выдаёт новый UUID с тем же именем, сроком и заметкой, потом
+    отзывает старый. Сбой посередине не оставляет клиента ни без ключа, ни без срока."""
     server = await _get_or_404(server_id, session)
     dns1, dns2 = _dns_pair()
     old_exp = (await limits.limits_map(session, server_id, "xray")).get(body.client_id)
@@ -312,26 +322,28 @@ async def reissue_client(
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
             name = target.name if target.name and target.name != "—" else "client"
             await bulk_issue_state.request_cancel(session, server_id, "xray", [body.client_id])
-            await xray.revoke_client(conn, container, body.client_id)
-            await bulk_issue_state.cancel_clients(session, server_id, "xray", [body.client_id])
-            await session.commit()
             client, configs = await xray.issue_client(
                 conn, container, name, server.host, server.name, dns1, dns2,
+            )
+            async with client_records.committed(
+                session, lambda: xray.revoke_client(conn, container, client.client_id)
+            ):
+                await notes.set_note(session, server_id, "xray", body.client_id, "", commit=False)
+                if old_note:
+                    await notes.set_note(session, server_id, "xray", client.client_id, old_note, commit=False)
+                if old_exp:
+                    await limits.set_limit(session, server_id, "xray", client.client_id,
+                                           client.name, old_exp, commit=False)
+                await client_metadata.move(session, server_id, "xray", body.client_id, client.client_id)
+                await client_records.expire_old(session, server_id, "xray", body.client_id, name)
+            await client_records.retire_old(
+                session, server_id, "xray", body.client_id,
+                lambda: xray.revoke_client(conn, container, body.client_id),
             )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise _xray_error(exc) from exc
-    # переносим срок и заметку со старого UUID на новый
-    await limits.drop_limit(session, server_id, "xray", body.client_id)
-    await notes.set_note(session, server_id, "xray", body.client_id, "")
-    if old_note:
-        await notes.set_note(session, server_id, "xray", client.client_id, old_note)
-    if old_exp:
-        await limits.set_limit(
-            session, server_id, "xray", client.client_id, client.name, old_exp
-        )
-    await client_metadata.move(session, server_id, "xray", body.client_id, client.client_id)
     await audit.record(session, user.username, "xray_reissue", server.name, client.name)
     return XrayCreateResponse(
         client=XrayClientOut(**client.__dict__, expires_at=old_exp, note=old_note, **(await client_metadata.labels_map(session, server_id, "xray")).get(client.client_id, {})),

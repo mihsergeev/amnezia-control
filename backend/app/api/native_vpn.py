@@ -6,8 +6,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
-from app import client_metadata, audit, bulk_issue_state, client_endpoint, deploy, deploywatch, expiry, limits, native_deploy, native_snapshots, native_vpn, nodelock, notes, pausestore, sshops
+from app import client_metadata, client_records, audit, bulk_issue_state, client_endpoint, deploy, deploywatch, expiry, limits, native_deploy, native_snapshots, native_vpn, nodelock, notes, pausestore, sshops
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
 from app.models import NativeVpnConfig, Server
@@ -45,6 +46,8 @@ def failure(exc):
         return HTTPException(404, str(exc))
     if isinstance(exc, native_vpn.NativeError):
         return HTTPException(502, str(exc))
+    if isinstance(exc, SQLAlchemyError):
+        return HTTPException(500, client_records.DB_ERROR)
     return HTTPException(502, "Не удалось выполнить операцию нативного VPN")
 
 
@@ -138,16 +141,16 @@ def build_router(protocol: str) -> APIRouter:
                 reserved = await pausestore.paused_ips(session, server_id, protocol)
                 client, config = await native_vpn.issue(conn, protocol, body.name, server.host,
                     body.dns or get_settings().awg_client_dns, reserved=reserved)
+                cid = client["public_key" if protocol == "wireguard" else "client_id"]
+                async with client_records.committed(session, lambda: native_vpn.revoke(conn, protocol, cid)):
+                    await store(session, server_id, protocol, cid, body.name, config)
+                    if body.note:
+                        await notes.set_note(session, server_id, protocol, cid, body.note, commit=False)
+                    if body.expires_at:
+                        await limits.set_limit(session, server_id, protocol, cid, body.name, body.expires_at, commit=False)
+                    await client_metadata.set_labels(session, server_id, protocol, cid, body.group_name, body.device_name)
         except Exception as exc:
             raise failure(exc) from None
-        cid = client["public_key" if protocol == "wireguard" else "client_id"]
-        await store(session, server_id, protocol, cid, body.name, config)
-        if body.note:
-            await notes.set_note(session, server_id, protocol, cid, body.note)
-        if body.expires_at:
-            await limits.set_limit(session, server_id, protocol, cid, body.name, body.expires_at)
-        await client_metadata.set_labels(session, server_id, protocol, cid, body.group_name, body.device_name)
-        await session.commit()
         await audit.record(session, user.username, f"{protocol}_issue", server.name, body.name)
         config = client_endpoint.peer_config(config, endpoint)
         return export(protocol, body.name, config, cid) | {"client": client | {
@@ -186,10 +189,14 @@ def build_router(protocol: str) -> APIRouter:
                 target = next((value for value in current["clients"] if value[key] == cid), None)
                 if target is None:
                     raise LookupError("Клиент не найден")
-                data = await native_vpn.pause(conn, protocol, cid, server.host)
+                host = server.host
+                data = await native_vpn.pause(conn, protocol, cid, host)
+                async with client_records.committed(
+                    session, lambda: native_vpn.resume(conn, protocol, cid, target["name"], data, host)
+                ):
+                    await pausestore.add(session, server_id, protocol, cid, target["name"], data, commit=False)
         except Exception as exc:
             raise failure(exc) from None
-        await pausestore.add(session, server_id, protocol, cid, target["name"], data)
         await audit.record(session, user.username, f"{protocol}_pause", server.name, target["name"])
 
     @router.post("/resume", status_code=204)
@@ -251,19 +258,19 @@ def build_router(protocol: str) -> APIRouter:
                 client, text = await native_vpn.issue(conn, protocol, target["name"], server.host,
                     get_settings().awg_client_dns,
                     fixed_ip=target.get("address", "").split("/")[0] or None)
-                await native_vpn.revoke(conn, protocol, cid)
+                new_id = client["public_key" if protocol == "wireguard" else "client_id"]
+                async with client_records.committed(session, lambda: native_vpn.revoke(conn, protocol, new_id)):
+                    await client_metadata.set_labels(session, server_id, protocol, new_id, **old_labels)
+                    await store(session, server_id, protocol, new_id, target["name"], text)
+                    if old_note:
+                        await notes.set_note(session, server_id, protocol, new_id, old_note, commit=False)
+                    if old_limit:
+                        await limits.set_limit(session, server_id, protocol, new_id, target["name"], old_limit, commit=False)
+                    await client_records.expire_old(session, server_id, protocol, cid, target["name"])
+                await client_records.retire_old(session, server_id, protocol, cid,
+                                                lambda: native_vpn.revoke(conn, protocol, cid))
         except Exception as exc:
             raise failure(exc) from None
-        new_id = client["public_key" if protocol == "wireguard" else "client_id"]
-        await expiry.cleanup_client_db(session, server_id, protocol, cid)
-        await notes.clear_note(session, server_id, protocol, cid)
-        await client_metadata.set_labels(session, server_id, protocol, new_id, **old_labels)
-        await store(session, server_id, protocol, new_id, target["name"], text)
-        if old_note:
-            await notes.set_note(session, server_id, protocol, new_id, old_note)
-        if old_limit:
-            await limits.set_limit(session, server_id, protocol, new_id, target["name"], old_limit)
-        await session.commit()
         await audit.record(session, user.username, f"{protocol}_reissue", server.name, target["name"])
         text = client_endpoint.peer_config(text, endpoint)
         return export(protocol, target["name"], text, new_id) | {"client": client | {

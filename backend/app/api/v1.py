@@ -24,6 +24,7 @@ from app.api import awg3
 from app.api.awg import (
     _amnezia_link,
     _connect,
+    _pause_peer,
     _get_or_404,
     _ssh_error,
     build_client_list,
@@ -276,18 +277,11 @@ async def _pause(server, client, session, public_key) -> None:
     try:
         async with _connect(server) as conn:
             state = await awg.read_state(conn, server.host)
-            target = next(
-                (c for c in state.clients if c.public_key == public_key), None
-            )
-            if target is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
-            name = target.name
-            data = await awg.pause_client(conn, state, public_key)
+            name = await _pause_peer(session, server_id, "awg", conn, state, public_key)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise _ssh_error(exc) from exc
-    await pausestore.add(session, server_id, "awg", public_key, name, data)
     await audit.record(
         session, _actor(client), "awg_pause", server.name, name or public_key
     )

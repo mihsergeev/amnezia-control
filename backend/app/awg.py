@@ -539,10 +539,12 @@ def _names_from_table(table_text: str) -> dict[str, str]:
     except (json.JSONDecodeError, ValueError):
         return {}
     names = {}
-    for entry in data:
-        cid = entry.get("clientId")
-        name = entry.get("userData", {}).get("clientName")
-        if cid and name:
+    for entry in data if isinstance(data, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        cid, user = entry.get("clientId"), entry.get("userData")
+        name = user.get("clientName") if isinstance(user, dict) else None
+        if isinstance(cid, str) and isinstance(name, str) and cid and name:
             names[cid] = name
     return names
 

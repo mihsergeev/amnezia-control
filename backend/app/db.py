@@ -25,7 +25,9 @@ def create_engine_and_factory(
     # Postgres: соединение из пула могло умереть (рестарт БД, обрыв сети) -
     # проверяем перед выдачей, иначе первый запрос после сбоя падал с 500
     kwargs = {"pool_pre_ping": True} if url.get_backend_name() == "postgresql" else {}
-    engine = create_async_engine(db_url, **kwargs)
+    # параметры запросов в тексте ошибки - это конфиги и ключи клиентов: в логах
+    # и ответах API им не место
+    engine = create_async_engine(db_url, hide_parameters=True, **kwargs)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     return engine, factory
 

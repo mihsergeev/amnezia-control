@@ -18,6 +18,7 @@ import asyncssh
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import (
     audit, cascade, cascade_awg, cascade_awg_probe_state, cascade_endpoints, cascade_exit, cascade_http, cascade_lock,
@@ -110,6 +111,8 @@ def _ssh_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"Ошибка SSH: {exc or type(exc).__name__}"
         )
+    if isinstance(exc, SQLAlchemyError):
+        return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, "Ошибка базы данных")
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc))
 
 

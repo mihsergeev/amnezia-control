@@ -2,8 +2,9 @@ import asyncssh
 import httpx
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
-from app import client_metadata, audit, awg, client_endpoint, deploy, deploywatch, limits, nodelock, notes, pausestore, sshops
+from app import client_metadata, client_records, audit, awg, client_endpoint, deploy, deploywatch, limits, nodelock, notes, pausestore, sshops
 from app import bulk_issue_state, awg_settings
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -62,6 +63,21 @@ async def _guard_foreign_awg(conn) -> None:
         )
 
 
+async def _inplace_31_script(conn, server) -> str | None:
+    """amnezia-awg2, обновленный до 3.1 на месте, пересобирать образом 2.x нельзя:
+    конфиг сохранится, а движок 2.x его не поднимет, и отвалятся все клиенты ноды.
+    Такой контейнер пересобираем движком 3.1 с тем же конфигом - заодно он
+    получает свежий движок. None - контейнера 3.1 нет."""
+    conts = await awg.detect_awg_containers(conn)
+    if conts["new"] != deploy.CONTAINER:
+        return None
+    state = await awg.read_state(conn, server.host, container=deploy.CONTAINER)
+    if not all(state.params.get(k) for k in ("RandomTrailers", "DisableCookies")):
+        return None
+    conf = await awg.read_awg_conf(conn, state.container, state.interface)
+    return deploy.build_script_upgrade31(conf, rebuild=True)
+
+
 def _ssh_error(exc: Exception) -> HTTPException:
     if isinstance(exc, HTTPException):
         return exc  # например, "нода занята" от nodelock
@@ -73,11 +89,13 @@ def _ssh_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"Ошибка SSH: {exc or type(exc).__name__}"
         )
+    if isinstance(exc, SQLAlchemyError):
+        return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, client_records.DB_ERROR)
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc))
 
 
 async def _store_config(
-    session, server_id, public_key, name, config, protocol: str = "awg"
+    session, server_id, public_key, name, config, protocol: str = "awg", *, commit: bool = True
 ) -> None:
     await session.execute(
         delete(AwgConfig).where(
@@ -91,7 +109,49 @@ async def _store_config(
             protocol=protocol,
         )
     )
-    await session.commit()
+    if commit:
+        await session.commit()
+
+
+async def _issue_peer(session, server, protocol, conn, state, body, dns):
+    """Пир на ноде и все записи о нем - вместе: сбой записи снимает пира, иначе он
+    работал бы без срока и сохраненного конфига."""
+    server_id = server.id
+    # адреса клиентов на паузе читаем под блокировкой ноды: пауза пишет
+    # запись тоже под ней, иначе ее адрес успевал уйти новому клиенту
+    reserved = await pausestore.paused_ips(session, server_id, protocol)
+    async with awg.client_changes(conn, state):
+        try:
+            client, config = await awg.create_client(conn, state, body.name, dns, reserved=reserved)
+            key = client.public_key
+            await _store_config(session, server_id, key, client.name, config, protocol, commit=False)
+            if body.note:
+                await notes.set_note(session, server_id, protocol, key, body.note, commit=False)
+            if body.expires_at:
+                await limits.set_limit(session, server_id, protocol, key, client.name,
+                                       body.expires_at, commit=False)
+            await client_metadata.set_labels(session, server_id, protocol, key,
+                                             body.group_name, body.device_name)
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+    return client, config
+
+
+async def _pause_peer(session, server_id, protocol, conn, state, public_key) -> str:
+    """Снимает пира и запоминает паузу (с адресом): не сохранилась - пир вернется."""
+    target = next((c for c in state.clients if c.public_key == public_key), None)
+    if target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
+    async with awg.client_changes(conn, state):
+        try:
+            data = await awg.pause_client(conn, state, public_key)
+            await pausestore.add(session, server_id, protocol, public_key, target.name, data)
+        except BaseException:
+            await session.rollback()
+            raise
+    return target.name
 
 
 async def _reissue_peer(session, server_id, protocol, conn, state, public_key, dns):
@@ -277,22 +337,9 @@ async def create_client(
     try:
         async with _connect(server) as conn:
             state = await awg.read_state(conn, server.host)
-            # адреса клиентов на паузе читаем под блокировкой ноды: пауза пишет
-            # запись тоже под ней, иначе ее адрес успевал уйти новому клиенту
-            reserved = await pausestore.paused_ips(session, server_id, "awg")
-            client, config = await awg.create_client(
-                conn, state, body.name, dns, reserved=reserved
-            )
+            client, config = await _issue_peer(session, server, "awg", conn, state, body, dns)
     except Exception as exc:  # noqa: BLE001
         raise _ssh_error(exc) from exc
-    await _store_config(session, server_id, client.public_key, client.name, config)
-    if body.note:
-        await _set_note(session, server_id, client.public_key, body.note)
-    if body.expires_at:
-        await limits.set_limit(
-            session, server_id, "awg", client.public_key, client.name, body.expires_at
-        )
-    await client_metadata.set_labels(session, server_id, "awg", client.public_key, body.group_name, body.device_name)
     await audit.record(session, user.username, "awg_issue", server.name, body.name)
     config = client_endpoint.peer_config(config, server.client_endpoint)
     return CreateClientResponse(
@@ -401,7 +448,8 @@ async def deploy_awg(
                 port, _subnet, address, params = await awg_settings.choose(conn, body, "2.0")
             body = body.model_copy(update={"port": port})
             cfg = deploy.generate_server_config(port, address, params)
-            script = deploy.build_script("deploy", port, cfg)
+            script = (current and await _inplace_31_script(conn, server)) or deploy.build_script(
+                "deploy", port, cfg)
             # Занятый порт ловим до запуска: сценарий сносит того, кто держит
             # целевой UDP-порт (так заменяется свой же контейнер), и чужой рабочий
             # протокол на этом порту погиб бы вместе с клиентами.
@@ -449,17 +497,9 @@ async def update_awg(
         async with _connect(server) as conn:
             await deploy.ensure_idle(conn, tag="awg")
             await _guard_foreign_awg(conn)
-            # amnezia-awg2, обновленный до 3.1 на месте, пересобирать образом 2.x
-            # нельзя: конфиг сохранится, а движок 2.x его не поднимет, и отвалятся
-            # все клиенты ноды. Такой контейнер пересобираем движком 3.1 с тем же
-            # конфигом - заодно он получает свежий движок.
-            conts = await awg.detect_awg_containers(conn)
-            if conts["new"] == deploy.CONTAINER:
-                state = await awg.read_state(conn, server.host, container=deploy.CONTAINER)
-                if all(state.params.get(k) for k in ("RandomTrailers", "DisableCookies")):
-                    conf = await awg.read_awg_conf(conn, state.container, state.interface)
-                    script = deploy.build_script_upgrade31(conf, rebuild=True)
-                    detail = "rebuild 3.1"
+            rebuild = await _inplace_31_script(conn, server)
+            if rebuild:
+                script, detail = rebuild, "rebuild 3.1"
             # пре-оп бэкап: снимок КАЖДОГО awg-контейнера ДО пересборки — для отката
             await deploy.snapshot_all(conn, "awg")
             await deploy.launch(conn, script, tag="awg")
@@ -604,7 +644,7 @@ async def upgrade_to_31(
             new_conf = deploy.upgrade_conf_to_31(conf, deploy.generate_awg3_params())
             # пре-оп бэкап: снимок ДО замены протокола — откат возможен
             await deploy.snapshot_all(conn, "awg")
-            script = deploy.build_script_upgrade31(new_conf)
+            script = deploy.build_script_upgrade31(new_conf, source=conf)
             await deploy.launch(conn, script, tag="awg")
     except HTTPException:
         raise
@@ -683,15 +723,7 @@ async def pause_client(
     try:
         async with _connect(server) as conn:
             state = await awg.read_state(conn, server.host)
-            target = next(
-                (c for c in state.clients if c.public_key == body.public_key), None
-            )
-            if target is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
-            name = target.name
-            data = await awg.pause_client(conn, state, body.public_key)
-            # запись о паузе (с адресом) - до снятия блокировки, см. create_client
-            await pausestore.add(session, server_id, "awg", body.public_key, name, data)
+            name = await _pause_peer(session, server_id, "awg", conn, state, body.public_key)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

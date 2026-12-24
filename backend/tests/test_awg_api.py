@@ -21,6 +21,12 @@ def _mock_detect(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_node_snapshot(monkeypatch):
+    """The snapshot of the node files is covered by test_awg_client_changes."""
+    monkeypatch.setattr(awg, "client_changes", lambda conn, state: _DummyConn())
+
+
 class _DummyConn:
     async def __aenter__(self):
         return self

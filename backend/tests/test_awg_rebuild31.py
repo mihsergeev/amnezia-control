@@ -69,12 +69,13 @@ class _DummyConn:
         return False
 
 
+@pytest.mark.parametrize("action", ["update", "deploy"])
 @pytest.mark.parametrize("conf,rebuild31", [
     (CONF_31, True),
     ("[Interface]\nListenPort = 47180\nJc = 4\nS1 = 116\n", False),
 ])
 async def test_update_on_inplace_31_uses_31_engine(
-    client, auth_headers, monkeypatch, conf, rebuild31
+    client, auth_headers, monkeypatch, conf, rebuild31, action
 ) -> None:
     r = await client.post("/api/servers", json={
         "name": "vpn-a", "host": "203.0.113.10", "ssh_port": 2221, "ssh_user": "amn",
@@ -102,6 +103,11 @@ async def test_update_on_inplace_31_uses_31_engine(
         launched.append(script)
 
     monkeypatch.setattr(awg_api, "_connect", lambda server: _DummyConn())
+    async def fake_port(conn):
+        return 47180
+
+    monkeypatch.setattr(deploy, "existing_port", fake_port)
+    monkeypatch.setattr(deploy, "port_owner", fake_none)
     monkeypatch.setattr(deploy, "foreign_awg_container", fake_none)
     monkeypatch.setattr(deploy, "hub_info", fake_hub)
     monkeypatch.setattr(deploy, "snapshot_all", fake_none)
@@ -112,7 +118,7 @@ async def test_update_on_inplace_31_uses_31_engine(
     monkeypatch.setattr(awg, "read_awg_conf", fake_conf)
     monkeypatch.setattr(deploywatch, "spawn", lambda *a, **kw: None)
 
-    r = await client.post(f"/api/servers/{sid}/awg/update", headers=auth_headers)
+    r = await client.post(f"/api/servers/{sid}/awg/{action}", json={}, headers=auth_headers)
     assert r.status_code == 202
     (script,) = launched
     assert (f"IMG={deploy.IMAGE_INPLACE_31}" in script) is rebuild31

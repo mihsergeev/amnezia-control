@@ -1,9 +1,10 @@
 import asyncssh
 from fastapi import APIRouter, Body, HTTPException, Request, Response, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import (
-    audit, client_metadata, awg, deploy, deploywatch, limits, nodelock, notes, openvpn,
+    audit, client_metadata, client_records, awg, deploy, deploywatch, limits, nodelock, notes, openvpn,
     openvpn_settings, pausestore, sshops, torrent,
 )
 from app.config import get_settings
@@ -69,10 +70,12 @@ def _ovpn_error(exc: Exception) -> HTTPException:
         return HTTPException(
             status.HTTP_502_BAD_GATEWAY, f"Ошибка SSH: {exc or type(exc).__name__}"
         )
+    if isinstance(exc, SQLAlchemyError):
+        return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, client_records.DB_ERROR)
     return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(exc))
 
 
-async def _store_config(session, server_id, client_id, name, link) -> None:
+async def _store_config(session, server_id, client_id, name, link, *, commit: bool = True) -> None:
     await session.execute(
         delete(OvpnConfig).where(
             OvpnConfig.server_id == server_id, OvpnConfig.client_id == client_id
@@ -83,7 +86,8 @@ async def _store_config(session, server_id, client_id, name, link) -> None:
             server_id=server_id, client_id=client_id, name=name, config_amnezia=link
         )
     )
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 @router.get("", response_model=OvpnStateOut)
@@ -159,15 +163,18 @@ async def create_client(
             client, link = await openvpn.issue_client(
                 conn, container, body.name, server.host, server.name, dns1, dns2,
             )
+            async with client_records.committed(
+                session, lambda: openvpn.revoke_client(conn, container, client.client_id)
+            ):
+                await _store_config(session, server_id, client.client_id, client.name, link, commit=False)
+                if body.expires_at:
+                    await limits.set_limit(
+                        session, server_id, "openvpn", client.client_id, client.name,
+                        body.expires_at, commit=False,
+                    )
+                await client_metadata.set_labels(session, server_id, "openvpn", client.client_id, body.group_name, body.device_name)
     except Exception as exc:  # noqa: BLE001
         raise _ovpn_error(exc) from exc
-    await _store_config(session, server_id, client.client_id, client.name, link)
-    if body.expires_at:
-        await limits.set_limit(
-            session, server_id, "openvpn", client.client_id, client.name,
-            body.expires_at,
-        )
-    await client_metadata.set_labels(session, server_id, "openvpn", client.client_id, body.group_name, body.device_name)
     await audit.record(session, user.username, "openvpn_issue", server.name, body.name)
     return OvpnCreateResponse(
         client=OvpnClientOut(
@@ -202,9 +209,27 @@ async def reissue_client(
             if old is None:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
             name = old.name if old.name and old.name != "—" else "client"
-            client, link = await openvpn.reissue_client(
-                conn, container, body.client_id, name,
-                server.host, server.name, dns1, dns2,
+            # Сначала выдаем, потом отзываем (как в AWG): если выдача упадет
+            # (оборвался SSH, CA не подписал), старый клиент останется рабочим
+            client, link = await openvpn.issue_client(
+                conn, container, name, server.host, server.name, dns1, dns2,
+            )
+            async with client_records.committed(
+                session, lambda: openvpn.revoke_client(conn, container, client.client_id)
+            ):
+                await _store_config(session, server_id, client.client_id, client.name, link, commit=False)
+                # срок и заметка переходят со старого clientId на новый (id меняется)
+                await notes.set_note(session, server_id, "openvpn", body.client_id, "", commit=False)
+                if old_note:
+                    await notes.set_note(session, server_id, "openvpn", client.client_id, old_note, commit=False)
+                if old_exp:
+                    await limits.set_limit(session, server_id, "openvpn", client.client_id,
+                                           client.name, old_exp, commit=False)
+                await client_metadata.move(session, server_id, "openvpn", body.client_id, client.client_id)
+                await client_records.expire_old(session, server_id, "openvpn", body.client_id, name)
+            await client_records.retire_old(
+                session, server_id, "openvpn", body.client_id,
+                lambda: openvpn.revoke_client(conn, container, body.client_id),
             )
             # отзыв старого мог перезапустить контейнер (клиент был онлайн)
             await _torrent_after_restart(conn, container, server)
@@ -212,23 +237,6 @@ async def reissue_client(
         raise
     except Exception as exc:  # noqa: BLE001
         raise _ovpn_error(exc) from exc
-    await session.execute(
-        delete(OvpnConfig).where(
-            OvpnConfig.server_id == server_id,
-            OvpnConfig.client_id == body.client_id,
-        )
-    )
-    await _store_config(session, server_id, client.client_id, client.name, link)
-    # переносим срок и заметку со старого clientId на новый (id меняется)
-    await limits.drop_limit(session, server_id, "openvpn", body.client_id)
-    await notes.set_note(session, server_id, "openvpn", body.client_id, "")
-    if old_note:
-        await notes.set_note(session, server_id, "openvpn", client.client_id, old_note)
-    if old_exp:
-        await limits.set_limit(
-            session, server_id, "openvpn", client.client_id, client.name, old_exp
-        )
-    await client_metadata.move(session, server_id, "openvpn", body.client_id, client.client_id)
     await audit.record(
         session, user.username, "openvpn_reissue", server.name, client.name
     )

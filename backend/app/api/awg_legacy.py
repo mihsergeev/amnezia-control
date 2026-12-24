@@ -15,6 +15,8 @@ from app.api.awg import (
     _amnezia_link,
     _connect,
     _get_or_404,
+    _issue_peer,
+    _pause_peer,
     _reissue_peer,
     _ssh_error,
     _store_config,
@@ -127,26 +129,11 @@ async def create_client(
     try:
         async with _connect(server) as conn:
             state = await _legacy_state(conn, server.host)
-            # адреса клиентов на паузе читаем под блокировкой ноды: пауза пишет
-            # запись тоже под ней, иначе ее адрес успевал уйти новому клиенту
-            reserved = await pausestore.paused_ips(session, server_id, PROTO)
-            client, config = await awg.create_client(
-                conn, state, body.name, dns, reserved=reserved
-            )
+            client, config = await _issue_peer(session, server, PROTO, conn, state, body, dns)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise _ssh_error(exc) from exc
-    await _store_config(
-        session, server_id, client.public_key, client.name, config, PROTO
-    )
-    if body.note:
-        await _set_note(session, server_id, client.public_key, body.note)
-    if body.expires_at:
-        await limits.set_limit(
-            session, server_id, PROTO, client.public_key, client.name, body.expires_at
-        )
-    await client_metadata.set_labels(session, server_id, PROTO, client.public_key, body.group_name, body.device_name)
     await audit.record(session, user.username, "awglegacy_issue", server.name, body.name)
     config = client_endpoint.peer_config(config, server.client_endpoint)
     return CreateClientResponse(
@@ -232,15 +219,7 @@ async def pause_client(
     try:
         async with _connect(server) as conn:
             state = await _legacy_state(conn, server.host)
-            target = next(
-                (c for c in state.clients if c.public_key == body.public_key), None
-            )
-            if target is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Клиент не найден")
-            name = target.name
-            data = await awg.pause_client(conn, state, body.public_key)
-            # запись о паузе (с адресом) - до снятия блокировки, см. create_client
-            await pausestore.add(session, server_id, PROTO, body.public_key, name, data)
+            name = await _pause_peer(session, server_id, PROTO, conn, state, body.public_key)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
