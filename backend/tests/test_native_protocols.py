@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import shutil
 import subprocess
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -23,6 +25,32 @@ def test_native_deployment_is_valid_shell_and_uses_separate_owned_resources(prot
     assert "OLD_RENAMED=no" in script and "NEW_ATTEMPT=no" in script
     assert "org.amnezia.control.native" in script
     assert "amnezia-awg2" not in script and "amnezia-openvpn-cloak" not in script
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("flock")), reason="bash and flock required")
+@pytest.mark.parametrize("protocol", ["wireguard", "openvpn-native"])
+def test_failed_image_build_ends_with_an_error_marker(protocol, tmp_path):
+    script = native_deploy.build_script(protocol, native_deploy.SPECS[protocol].port, "udp", "1.1.1.1")
+    stubs = {
+        "docker": """case "$1 $2" in
+  "container inspect") echo "No such container: x"; exit 1 ;;
+  build*) echo "ERROR: failed to solve" >&2; exit 1 ;;
+esac
+echo "unexpected docker $*"
+""",
+        "sudo": """case "$1" in docker) exec "$@" ;; test) [ "$2" = "!" ] ;; tee|sh) cat >/dev/null ;; esac
+""",
+    }
+    for name, body in stubs.items():
+        (tmp_path / name).write_text("#!/bin/sh\n" + body, newline="\n")
+        (tmp_path / name).chmod(0o755)
+    result = subprocess.run(["bash"], input=script, text=True, capture_output=True, timeout=30,
+                            env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "HOME": str(tmp_path)})
+    lines = result.stdout.strip().splitlines()
+    assert result.returncode != 0
+    assert "docker build" in lines
+    assert lines[-1] == "DEPLOY_ERROR: native_deploy_failed", result.stdout + result.stderr
+    assert "unexpected docker" not in result.stdout
 
 
 def test_native_runtime_uses_interface_independent_nat_and_standard_engines():

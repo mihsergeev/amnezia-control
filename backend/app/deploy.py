@@ -9,6 +9,7 @@ Amnezia `amneziavpn/amneziawg-go:latest` (Docker Hub) + наш start.sh. По SS
 """
 
 import base64
+import hashlib
 import ipaddress
 import random
 import re
@@ -18,7 +19,7 @@ import shlex
 import asyncssh
 import httpx
 
-from app import awg, registry_pull
+from app import awg, docker_install, registry_pull
 
 BASE_REPO = "amneziavpn/amneziawg-go"
 # Известный рабочий digest базового образа. НОВЫЕ развёртывания (deploy/adopt)
@@ -52,12 +53,13 @@ SUBNET = "10.8.1.0/24"
 # v3.1.20260828: при DisableCookies = on сервер под нагрузкой молча терял
 # рукопожатия (проверял MAC2 и не мог ответить cookie), а случайный padding
 # мог раздуть пакет больше UDP-окна. v3.1.20261116: I1-I5 и S4 безопасно меняются
-# на ходу, jmin > jmax и отрицательная длина тегов отвергаются, а не переполняются
-AWG3_GO_TAG = "v3.1.20261116"  # amneziawg-go (движок)
+# на ходу, jmin > jmax и отрицательная длина тегов отвергаются, а не переполняются.
+# v3.1.20261221: добавлен только необязательный relay_key/relay_path, панель его не задает
+AWG3_GO_TAG = "v3.1.20261221"  # amneziawg-go (движок)
 AWG3_TOOLS_TAG = "v3.1.20260812"  # amneziawg-tools (awg / awg-quick)
 # Коммиты этих тегов: тег в git можно переставить, поэтому после clone сверяем
 # HEAD (код собирается и запускается в privileged-контейнере)
-AWG3_GO_COMMIT = "08fe3d33bbb116be09a6183d02609311b8b0c9e8"
+AWG3_GO_COMMIT = "1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11"
 AWG3_TOOLS_COMMIT = "ee0f0a9aa34ff0a0da4b3433b9512781cfe02843"
 # Версия протокола в vpn://-ссылке. У приложения это СТРОКА «3.1»
 # (protocolConstants.h: awgV3[] = "3.1"), а не «3»: наши прежние ссылки с "3"
@@ -74,7 +76,11 @@ SUBNET_V3 = "10.8.3.0/24"  # НЕ пересекается с 2.0 (10.8.1.0/24) 
 # штатный путь — иначе два контейнера делили бы один awg0.conf и затирали друг друга
 HOST_DIR_V3 = "/opt/amnezia/awg3"
 # образы, которые собирает САМА панель (для отличия своих контейнеров от чужих)
-_PANEL_AWG_IMAGES = {IMAGE, IMAGE_V3}
+# образ amnezia-awg2, обновленного панелью с 2.0 до 3.1 на месте. Без него в списке
+# своих панель считала такой контейнер чужим: "Переустановить" отвечала 409, а
+# "взять под управление" поставила бы на конфиг 3.1 движок 2.x
+IMAGE_INPLACE_31 = "acontrol-awg31"
+_PANEL_AWG_IMAGES = {IMAGE, IMAGE_V3, IMAGE_INPLACE_31}
 # Каталог рабочих файлов деплоя — в $HOME текущего ssh-пользователя (всегда наш,
 # без коллизий владельца в общем /tmp) и СВОЙ у каждого протокола (tag), чтобы
 # лог одного деплоя не подменял другой на сервере с несколькими протоколами.
@@ -546,7 +552,7 @@ def build_script(
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
         "",
         'log "[1/6] docker"',
-        "command -v docker >/dev/null || { curl -fsSL https://get.docker.com | sudo sh >/dev/null; }",
+        docker_install.command(),
         "",
         'log "[2/6] tun + ip_forward + фаервол"',
         "sudo modprobe tun || true",
@@ -559,7 +565,8 @@ def build_script(
         'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
         'if command -v firewall-cmd >/dev/null 2>&1; then '
         'sudo firewall-cmd --permanent --add-port=$PORT/udp >/dev/null 2>&1 && '
-        'sudo firewall-cmd --reload >/dev/null 2>&1 || true; fi',
+        # не --reload: он сбрасывает чужие runtime-правила
+        'sudo firewall-cmd --add-port=$PORT/udp >/dev/null 2>&1 || true; fi',
         "",
         'log "[3/6] Dockerfile + start.sh"',
         'sudo mkdir -p "$BUILD" "$D" /opt/acontrol',
@@ -595,7 +602,10 @@ def build_script(
         'wireguard_server_public_key.key wireguard_psk.key; do',
         '    B=$(sudo docker exec "$SRC" cat "/opt/amnezia/awg/$f" 2>/dev/null '
         '| base64 -w0 2>/dev/null || true);',
-        '    [ -n "$B" ] && echo "$B" | base64 -d | sudo tee "$D/$f" >/dev/null || true;',
+        # через временный файл: полный диск не должен обнулить рабочий конфиг
+        '    [ -z "$B" ] || { echo "$B" | base64 -d | sudo tee "$D/$f.new" >/dev/null '
+        '&& sudo mv -f "$D/$f.new" "$D/$f"; } || { sudo rm -f "$D/$f.new"; '
+        'echo "DEPLOY_ERROR: не удалось сохранить $f на диск"; exit 1; }',
         '  done',
         # Старые сборки Amnezia держат конфиг в wg0.conf (интерфейс wg0), а не
         # awg0.conf — это тот же AmneziaWG. Нормализуем имя в awg0.conf (панель
@@ -617,7 +627,7 @@ def build_script(
         # чтобы неизвестный апстрим-формат не был затёрт нашим (защита от потери).
         'if sudo test -f "$D/awg0.conf" && ! sudo grep -qE "^#? *I1" "$D/awg0.conf"; then',
         '  if sudo grep -qE "^H1 *= *[0-9]+ *$" "$D/awg0.conf"; then',
-        '    PEERS=$(sudo grep -c "^\\[Peer\\]" "$D/awg0.conf" 2>/dev/null || echo 0)',
+        '    PEERS=$(sudo grep -c "^\\[Peer\\]" "$D/awg0.conf" 2>/dev/null || true)',
         '    if [ "$PEERS" = "0" ]; then',
         '      sudo rm -f "$D/awg0.conf"',
         '      log "legacy 1.0 без клиентов — пересоздаю как AmneziaWG 2.0"',
@@ -628,7 +638,9 @@ def build_script(
         '    log "конфиг без I1 и не legacy 1.0 — формат не распознан, НЕ переписываю"',
         '  fi',
         'fi',
-        'if [ ! -f "$D/awg0.conf" ]; then',
+        # только через sudo: у пользователя без прав на /opt/amnezia (0700) простая
+        # проверка не видела конфиг, и обновление писало новый поверх клиентов
+        'if ! sudo test -f "$D/awg0.conf"; then',
         f'  echo {_b64(cfg["conf"])} | base64 -d | sudo tee "$D/awg0.conf" >/dev/null',
         f'  echo {_b64(cfg["pub"])} | base64 -d | sudo tee "$D/wireguard_server_public_key.key" >/dev/null',
         f'  echo {_b64(cfg["priv"])} | base64 -d | sudo tee "$D/wireguard_server_private_key.key" >/dev/null',
@@ -716,7 +728,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
         "",
         'log "[1/6] docker"',
-        "command -v docker >/dev/null || { curl -fsSL https://get.docker.com | sudo sh >/dev/null; }",
+        docker_install.command(),
         "",
         'log "[2/6] tun + ip_forward + фаервол"',
         "sudo modprobe tun || true",
@@ -727,7 +739,8 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
         'if command -v firewall-cmd >/dev/null 2>&1; then '
         'sudo firewall-cmd --permanent --add-port=$PORT/udp >/dev/null 2>&1 && '
-        'sudo firewall-cmd --reload >/dev/null 2>&1 || true; fi',
+        # не --reload: он сбрасывает чужие runtime-правила
+        'sudo firewall-cmd --add-port=$PORT/udp >/dev/null 2>&1 || true; fi',
         "",
         'log "[3/6] Dockerfile + start.sh"',
         'sudo mkdir -p "$BUILD" "$D" /opt/acontrol',
@@ -743,7 +756,9 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'log "[5/6] конфиг + контейнер"',
         # конфиг 3.0 живёт в своём каталоге, поэтому спасать его из контейнера
         # (как у 2.0) не требуется — он и так на хост-маунте и переживает пересборку
-        'if [ ! -f "$D/awg0.conf" ]; then',
+        # только через sudo: у пользователя без прав на /opt/amnezia (0700) простая
+        # проверка не видела конфиг, и обновление писало новый поверх клиентов
+        'if ! sudo test -f "$D/awg0.conf"; then',
         f'  echo {_b64(cfg["conf"])} | base64 -d | sudo tee "$D/awg0.conf" >/dev/null',
         f'  echo {_b64(cfg["pub"])} | base64 -d | sudo tee "$D/wireguard_server_public_key.key" >/dev/null',
         f'  echo {_b64(cfg["priv"])} | base64 -d | sudo tee "$D/wireguard_server_private_key.key" >/dev/null',
@@ -1043,7 +1058,7 @@ def _parse_foreign_awg(stdout: str) -> list[str]:
         if not name:
             continue
         # свои контейнеры — образы панели (acontrol-awg для 2.0, acontrol-awg3
-        # для 3.0) с любым тегом; всё прочее чужое. ВАЖНО: 3.0 обязан быть в
+        # для 3.0, acontrol-awg31 для 3.1 на месте) с любым тегом; всё прочее чужое. ВАЖНО: 3.0 обязан быть в
         # этом списке — иначе панельный amnezia-awg3 считался бы чужим и
         # блокировал бы deploy/update AmneziaWG 2.0 на той же ноде (409).
         if image.split(":", 1)[0] not in _PANEL_AWG_IMAGES:
@@ -1464,7 +1479,6 @@ async def hub_info() -> dict:
 # Клиенты СОХРАНЯЮТСЯ в конфиге и clientsTable (имена и адреса на месте), но
 # подключаться перестают: обфускация сменилась. Их нужно перевыпустить — зато
 # перевыпуск сохраняет имя и IP, а не заводит всё заново.
-IMAGE_INPLACE_31 = "acontrol-awg31"
 
 
 def upgrade_conf_to_31(conf_text: str, params: dict[str, object]) -> str:
@@ -1516,7 +1530,7 @@ def subnet_from_conf(conf_text: str, default: str = SUBNET) -> str:
         return default
 
 
-def build_script_upgrade31(conf_text: str, *, rebuild: bool = False) -> str:
+def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str | None = None) -> str:
     """Скрипт обновления контейнера amnezia-awg2 до протокола 3.1 на месте.
 
     Образ собирается из исходников 3.1 (в готовом образе Amnezia бинарей 3.1
@@ -1525,7 +1539,13 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False) -> str:
 
     rebuild=True - контейнер уже на 3.1, conf_text - его текущий конфиг как
     есть: пересобираем движок, клиенты остаются рабочими.
+
+    source - конфиг, из которого собран conf_text. Сборка идет минуты, и клиента
+    за это время могли выдать или отозвать: если конфиг в контейнере уже другой,
+    замена отменяется, иначе вернулись бы отозванные и пропали новые.
     """
+    source = conf_text if source is None else source
+    digest = hashlib.sha256(source.strip().encode()).hexdigest()
     if rebuild:
         done = [
             'log "готово: amnezia-awg2 пересобран, конфиг 3.1 прежний"',
@@ -1564,6 +1584,14 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False) -> str:
         f'echo {_b64(_start_sh(subnet))} | base64 -d | sudo tee "$BUILD/start.sh" >/dev/null',
         *_v3_build_lines(3),
         "",
+        'NOW=$(sudo docker exec "$CONT" sh -c "cat /opt/amnezia/awg/awg0.conf 2>/dev/null '
+        '|| cat /opt/amnezia/awg/wg0.conf") '
+        '|| { echo "DEPLOY_ERROR: не прочитал конфиг контейнера"; exit 1; }',
+        # как strip() на панели: края без пробельных символов
+        'NOW=$(printf "%s" "$NOW" | sed -e "1s/^[[:space:]]*//" -e "\$s/[[:space:]]*$//")',
+        f'[ "$(printf "%s" "$NOW" | sha256sum | cut -d" " -f1)" = {digest} ] '
+        '|| { echo "DEPLOY_ERROR: клиенты изменились во время сборки, повторите обновление"; exit 1; }',
+        "",
         'log "[3/5] вытаскиваю ключи и таблицу клиентов из живого контейнера"',
         # конфиг мог лежать ВНУТРИ контейнера, а не на хост-маунте — забираем
         # оттуда, иначе после пересоздания потеряли бы ключ сервера и клиентов
@@ -1571,11 +1599,14 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False) -> str:
         'wireguard_server_public_key.key wireguard_psk.key; do',
         '    B=$(sudo docker exec "$CONT" cat "/opt/amnezia/awg/$f" 2>/dev/null '
         '| base64 -w0 2>/dev/null || true);',
-        '    [ -n "$B" ] && echo "$B" | base64 -d | sudo tee "$D/$f" >/dev/null || true;',
+        '    [ -z "$B" ] || { echo "$B" | base64 -d | sudo tee "$D/$f.new" >/dev/null '
+        '&& sudo mv -f "$D/$f.new" "$D/$f"; } || { sudo rm -f "$D/$f.new"; '
+        'echo "DEPLOY_ERROR: не удалось сохранить $f на диск"; exit 1; }',
         '  done',
         "",
         'log "[4/5] ставлю конфиг 3.1 (ключ сервера, порт и клиенты сохранены)"',
-        f'echo {_b64(conf_text)} | base64 -d | sudo tee "$D/awg0.conf" >/dev/null',
+        f'echo {_b64(conf_text)} | base64 -d | sudo tee "$D/awg0.conf.new" >/dev/null '
+        '&& sudo mv -f "$D/awg0.conf.new" "$D/awg0.conf"',
         'sudo docker rm -f "$CONT" >/dev/null 2>&1 || true',
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",

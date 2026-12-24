@@ -45,7 +45,7 @@ _NO_ARGS = frozenset({
     "nobind", "persist-key", "persist-tun", "persist-remote-ip", "persist-local-ip",
     "float", "block-outside-dns", "block-ipv6", "register-dns", "mute-replay-warnings",
     "auth-nocache", "tcp-nodelay", "fast-io", "push-peer-info", "suppress-timestamps",
-    "ping-timer-rem", "pull", "mtu-test",
+    "ping-timer-rem", "pull", "mtu-test", "allow-recursive-routing", "disable-dco",
 })
 # name: (min, max) count of integer arguments
 _NUMBERS = {
@@ -63,6 +63,7 @@ _WORDS = {
     "remap-usr1": {"SIGHUP", "SIGTERM"},
     "mtu-disc": {"no", "maybe", "yes"},
     "socket-flags": {"TCP_NODELAY"},
+    "topology": {"subnet", "net30", "p2p"},
     "redirect-gateway": {"local", "autolocal", "def1", "bypass-dhcp", "bypass-dns", "block-local",
                          "ipv6", "!ipv4"},
 }
@@ -87,10 +88,15 @@ def _ip(value: str, version: int | None = None) -> bool:
 
 
 def _route(args: list[str]) -> bool:
-    # route network [netmask [gateway [metric]]], addresses only (no DNS names)
-    if not 1 <= len(args) <= 4 or not _ip(args[0], 4):
+    # route network [netmask [gateway [metric]]]; network can be a DNS name, a
+    # single host then
+    if not 1 <= len(args) <= 4:
         return False
-    if len(args) > 1:
+    if not _ip(args[0], 4):
+        if (re.fullmatch(r"[0-9.]+", args[0]) or not _DOMAIN.fullmatch(args[0])
+                or len(args) > 1 and args[1] != "255.255.255.255"):
+            return False
+    elif len(args) > 1:
         try:
             ipaddress.IPv4Network(f"{args[0]}/{args[1]}", strict=False)
         except ValueError:
@@ -126,7 +132,9 @@ def _dhcp_option(args: list[str]) -> bool:
         return _ip(value)
     if kind in ("WINS", "NTP", "NBDD"):
         return _ip(value, 4)
-    if kind in ("DOMAIN", "DOMAIN-SEARCH", "ADAPTER_DOMAIN_SUFFIX"):
+    if kind == "DOMAIN-ROUTE" and value == ".":  # systemd-resolved: all names go to this DNS
+        return True
+    if kind in ("DOMAIN", "DOMAIN-SEARCH", "DOMAIN-ROUTE", "ADAPTER_DOMAIN_SUFFIX"):
         return bool(_DOMAIN.fullmatch(value))
     return False
 
@@ -239,8 +247,9 @@ def _extra_lines(text: str, strict: bool, rejected: list[str] | None = None) -> 
         return []
     lines = []
     for raw in text.split("\n"):
-        line = raw.strip()
-        if not line or line.startswith(("#", ";")):
+        # OpenVPN treats "#" and ";" after a space as a comment
+        line = re.split(r"(?:^|\s)[#;]", raw.strip(), maxsplit=1)[0].strip()
+        if not line:
             continue
         if not _allowed(line):
             if strict:

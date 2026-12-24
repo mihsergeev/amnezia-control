@@ -82,9 +82,15 @@ def public_route(config):
     stream=first.get('streamSettings') or {}
     network=stream.get('network','tcp');security=stream.get('security','none')
     if network not in ('tcp','raw','xhttp','ws','grpc','http','h2','httpupgrade') or security not in ('none','tls','reality'): return {}
-    peers=(first.get('settings') or {}).get('vnext')
-    if not isinstance(peers,list) or len(peers)!=1 or not isinstance(peers[0],dict): return {}
-    peer=peers[0];port=peer.get('port')
+    settings=first.get('settings')
+    if not isinstance(settings,dict): return {}
+    if 'vnext' in settings:
+        peers=settings['vnext']
+        if not isinstance(peers,list) or len(peers)!=1 or not isinstance(peers[0],dict): return {}
+        peer=peers[0]
+    else:
+        peer=settings  # flat form, the only one since Xray 26.12.22
+    port=peer.get('port')
     if type(port) is not int or not 1<=port<=65535: return {}
     return {'transport':'vless','security':security,'network':network,
             'exit_host':host(peer.get('address')),'exit_port':port}

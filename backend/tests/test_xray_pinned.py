@@ -71,7 +71,7 @@ def test_no_github_lookup_left() -> None:
 
 
 def test_mptcp_security_release_preserves_issued_fingerprint() -> None:
-    assert xray.XRAY_RELEASE == "v26.11.9"
+    assert xray.XRAY_RELEASE == "v26.12.22"
     assert xray.FINGERPRINT == "firefox"
     script = xray.build_deploy_script(8443, "www.example.com")
     dockerfile = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d.*Dockerfile", script)
@@ -199,7 +199,7 @@ async def test_update_does_not_launch_for_an_alternate_container(client, auth_he
     ("25.8.3", True),     # старее закрепленной - предлагаем обновить
     (PINNED, False),      # уже на ней
     ("26.10.31", True),   # предыдущее ядро - предлагаем обновить
-    ("26.12.1", False),   # новее pin - не зовем "обновлять"
+    ("27.1.1", False),   # новее pin - не зовем "обновлять"
 ])
 async def test_update_offered_only_up_to_pinned(
     client, auth_headers, node, monkeypatch, current, offer

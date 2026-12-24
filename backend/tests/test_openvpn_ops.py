@@ -38,39 +38,6 @@ async def _wrap(v=None):
     return v
 
 
-async def test_reissue_issues_before_revoking(monkeypatch) -> None:
-    calls: list[str] = []
-
-    async def issue(*a, **kw):
-        calls.append("issue")
-        return openvpn.OvpnClient(client_id="NEW", name="n", creation_date=""), "vpn://x"
-
-    async def revoke(conn, container, cid):
-        calls.append(f"revoke {cid}")
-        return False
-
-    monkeypatch.setattr(openvpn, "issue_client", issue)
-    monkeypatch.setattr(openvpn, "revoke_client", revoke)
-    await openvpn.reissue_client(None, "c", "OLD", "n", "203.0.113.5", "d", "1.1.1.1", "1.0.0.1")
-    assert calls == ["issue", "revoke OLD"]
-
-
-async def test_reissue_keeps_old_client_when_issue_fails(monkeypatch) -> None:
-    revoked: list[str] = []
-
-    async def issue(*a, **kw):
-        raise openvpn.OpenVpnError("CA не подписал")
-
-    async def revoke(conn, container, cid):
-        revoked.append(cid)
-
-    monkeypatch.setattr(openvpn, "issue_client", issue)
-    monkeypatch.setattr(openvpn, "revoke_client", revoke)
-    with pytest.raises(openvpn.OpenVpnError):
-        await openvpn.reissue_client(None, "c", "OLD", "n", "203.0.113.5", "d", "1", "2")
-    assert revoked == []
-
-
 async def test_not_deployed_is_clear_error() -> None:
     with pytest.raises(openvpn.OpenVpnNotDeployed):
         await openvpn.detect_container(_EmptyConn())

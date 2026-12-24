@@ -52,7 +52,7 @@ _REMOVE_SCRIPT = (
     # while directories are staged, so the container can keep serving traffic.
     'TS=$(date +%Y%m%d-%H%M%S)-$$; MOVED=""; '
     'rollback() {{ for d in $MOVED; do sudo mv "$d.removed-$TS" "$d" || echo ROLLBACK_FAIL; done; }}; '
-    'stage() {{ [ -d "$1" ] || return 0; '
+    'stage() {{ sudo test -d "$1" || return 0; '
     'sudo mv "$1" "$1.removed-$TS" || {{ rollback; echo MOVE_FAIL; exit 1; }}; '
     'MOVED="$1 $MOVED"; }}; '
     'for d in $MNT; do case "$d" in /opt/amnezia) for s in $SUB; do stage "$s"; done ;; '
@@ -60,7 +60,7 @@ _REMOVE_SCRIPT = (
     'sudo docker rm -f "$C" >/dev/null || {{ rollback; echo RM_FAIL; exit 1; }}; '
     'echo REMOVED; for d in $MOVED; do echo "MOVED $d.removed-$TS"; done; '
     'for u in /etc/systemd/system/awg-up.service /etc/systemd/system/awg3-up.service; do '
-    '[ -f "$u" ] && grep -qw -- "$C" "$u" && {{ sudo systemctl disable --now "${{u##*/}}" >/dev/null 2>&1; '
+    'sudo grep -qsw -- "$C" "$u" && {{ sudo systemctl disable --now "${{u##*/}}" >/dev/null 2>&1; '
     'sudo rm -f "$u"; sudo systemctl daemon-reload; echo "UNIT ${{u##*/}}"; }}; done; '
     'sudo docker image rm "$IMG" >/dev/null 2>&1 && echo "IMAGE $IMG"; true'
 )

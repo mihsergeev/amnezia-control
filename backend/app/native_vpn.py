@@ -278,7 +278,7 @@ async def revoke(conn, protocol: str, cid: str):
     status = f"awk -F '\\t' '$NF == \"/CN={cid}\" {{print $1}}' {pki}/index.txt | tail -1"
     command = (f"cd /usr/share/easy-rsa && STATUS=$({status}) && "
                f"{{ [ \"$STATUS\" = R ] || EASYRSA_PKI={pki} EASYRSA_BATCH=1 ./easyrsa revoke {shlex.quote(cid)} >/dev/null 2>&1; }} && "
-               f"EASYRSA_PKI={pki} EASYRSA_BATCH=1 ./easyrsa gen-crl >/dev/null 2>&1 && "
+               f"EASYRSA_PKI={pki} EASYRSA_BATCH=1 {openvpn.PKI_DAYS} ./easyrsa gen-crl >/dev/null 2>&1 && "
                f"cp {pki}/crl.pem {spec.data_path}/crl.pem && chmod 644 {spec.data_path}/crl.pem")
     await run(conn, exec_command(spec.container, command))
     await disconnect(conn, cid)

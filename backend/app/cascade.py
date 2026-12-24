@@ -33,7 +33,7 @@ import asyncssh
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from app import cascade_awg, cascade_exit, cascade_gateway, cascade_routes, registry_pull, ssh_host
+from app import cascade_awg, cascade_exit, cascade_gateway, cascade_routes, docker_install, registry_pull, ssh_host
 from app.cascade_underlay import CASCADE_PROBE_COMMAND
 from app.config import get_settings
 
@@ -41,8 +41,8 @@ from app.config import get_settings
 # X25519MLKEM768. UUID и ключи каскада при обновлении сохраняются.
 # Tag plus digest: a tag on GHCR can be moved, the digest cannot. The digest is the
 # one already running on production cascades (checked 2026-11-24).
-XRAY_VERSION = "26.11.9"
-XRAY_DIGEST = "sha256:9812e382e229e9ed63fd179bf1a4e3fe244c12ff3ae4fd8128745d79c87575ab"
+XRAY_VERSION = "26.12.22"
+XRAY_DIGEST = "sha256:79bff179bca033e4ffd65b44ff194561330e1514ebf55a9da44aadd6a195afb7"
 XRAY_IMAGE = f"ghcr.io/xtls/xray-core:{XRAY_VERSION}@{XRAY_DIGEST}"
 XRAY_PULL_SECONDS = (55, 45, 35)
 
@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "12"
+SCRIPTS_REV = "13"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -310,10 +310,27 @@ bridges() {
 
 up() {
   modprobe xt_TPROXY 2>/dev/null || true
-  ip rule show | grep -q "fwmark $MARK lookup $TABLE" || ip rule add fwmark $MARK lookup $TABLE || return 1
+  policy_ok || policy || return 1
   ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1
   chain || return 1
   jumps
+}
+
+# Метка ведет пакет клиента в шлюз (таблица $TABLE). wg-quick и Tailscale включают на
+# хосте src_valid_mark=1: ядро ищет с этой меткой и обратный путь к клиенту, видит
+# вместо моста lo и молча отбрасывает пакет. Обратный поиск ядро делает с iif lo,
+# его и отправляем в main. Правило без pref встает перед остальными, порядок важен
+policy_ok() {
+  ip rule show | awk -v m="$MARK" -v t="$TABLE" '
+    $0 ~ "fwmark " m " iif lo lookup (main|254)" && !gw { src=1 }
+    $0 ~ "fwmark " m " lookup " t "([^0-9]|$)" { gw=1 }
+    END { exit !(src && gw) }'
+}
+
+policy() {
+  ip rule show | grep -q "fwmark $MARK lookup $TABLE" || ip rule add fwmark $MARK lookup $TABLE || return 1
+  ip rule del fwmark $MARK iif lo lookup main 2>/dev/null
+  ip rule add fwmark $MARK iif lo lookup main
 }
 
 # цепочка с нуля (-F): из up, а из heal - только если ее содержимого нет
@@ -354,7 +371,7 @@ heal() {
   ok=1
   # ставим только недостающее и без -F: up сбрасывал цепочку и заполнял ее по
   # правилу, и в это окно клиенты выходили мимо выхода каскада
-  ip rule show | grep -q "fwmark $MARK lookup $TABLE" || { ok=0; ip rule add fwmark $MARK lookup $TABLE || return 1; }
+  policy_ok || { ok=0; policy || return 1; }
   ip route show table $TABLE | grep -q "^local default" || { ok=0; ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1; }
   # цепочку собираем заново, только если в ней нет заворота в шлюз (пропала или
   # чужой iptables-restore): тогда и переходов через нее в шлюз уже нет
@@ -455,6 +472,10 @@ down() {
   printf '%s\n' "$policy_rules" | sed -n "s/$policy_pattern/\1/p" | while read -r priority; do
     ip -4 rule del pref "$priority" from all fwmark "$MARK" lookup "$TABLE" || exit 1
   done || return 1
+  printf '%s\n' "$policy_rules" | sed -n "s/^\([0-9][0-9]*\):[[:space:]]*from all fwmark $MARK iif lo lookup 254[[:space:]]*$/\1/p" |
+    while read -r priority; do
+      ip -4 rule del pref "$priority" from all fwmark "$MARK" iif lo lookup main || exit 1
+    done || return 1
   if printf '%s\n' "$routes" | grep -Eq "$local_route_pattern"; then
     ip -4 route del local default dev lo table "$TABLE" || return 1
   fi
@@ -641,6 +662,12 @@ else
   # installation (config passed as an argument) or no gateway running: nothing
   # else holds the databases, test them with the config before use
   @XRAY_CACHED@
+  if [ "$#" -eq 0 ]; then
+    # the installed config belongs to the stopped gateway: a newer image may
+    # refuse its format, so test with the image the gateway will start with
+    OWN=$(docker container inspect -f '{{.Image}}' @GATEWAY@ 2>/dev/null || true)
+    [ -z "$OWN" ] || XRAY_REF=$OWN
+  fi
   cp geoip.dat geosite.dat "$TMP/geo/"
   docker run --rm --user 0:0 -e GODEBUG=multipathtcp=0 -e XRAY_LOCATION_ASSET=/geo -v "$TMP/geo:/geo:ro" -v "$CONF:/cfg:ro" \
     "$XRAY_REF" run -test -confdir /cfg >/dev/null
@@ -711,8 +738,7 @@ log(){ echo "[$(date +%H:%M:%S)] $*"; }
 """
 
 _DOCKER = (
-    "command -v docker >/dev/null 2>&1 || { curl -fsSL https://get.docker.com "
-    "| sudo sh >/dev/null || fail 'docker install'; }"
+    docker_install.command() + " || fail 'docker install'"
 )
 
 _SRC_OF = "sed -n 's/.* src \\([^ ]*\\).*/\\1/p'"
@@ -814,7 +840,9 @@ def build_exit_script(transport: str, entry_ip: str, cascade_id: int, params: di
             f"sudo ufw allow from {entry_ip} to any port {port} proto tcp >/dev/null 2>&1 || true; fi",
             "if command -v firewall-cmd >/dev/null 2>&1; then sudo firewall-cmd --permanent "
             f"--add-rich-rule='rule family=ipv{ipaddress.ip_address(entry_ip).version} source address={entry_ip} port port={port} "
-            "protocol=tcp accept' >/dev/null 2>&1 && sudo firewall-cmd --reload >/dev/null 2>&1; fi",
+            "protocol=tcp accept' >/dev/null 2>&1 && sudo firewall-cmd "
+            f"--add-rich-rule='rule family=ipv{ipaddress.ip_address(entry_ip).version} source address={entry_ip} port port={port} "
+            "protocol=tcp accept' >/dev/null 2>&1; fi",
         ]
     lines += ['echo "DEPLOY_DONE"']
     return "\n".join(lines) + "\n"
@@ -899,13 +927,13 @@ def entry_gateway_config(transport: str, exit_ip: str, params: dict, bootstrap: 
     else:
         out = {
             "tag": "exit", "protocol": "vless",
-            "settings": {"vnext": [{
+            # flat form: Xray 26.12.22 refuses the nested "vnext" one, older
+            # pinned releases read both
+            "settings": {
                 "address": exit_ip, "port": int(params["port"]),
-                "users": [{
-                    "id": params["uuid"], "encryption": "none",
-                    "flow": "xtls-rprx-vision-udp443",
-                }],
-            }]},
+                "id": params["uuid"], "encryption": "none",
+                "flow": "xtls-rprx-vision-udp443",
+            },
             "streamSettings": {
                 "network": "tcp", "security": "reality",
                 "realitySettings": {

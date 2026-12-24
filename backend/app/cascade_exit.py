@@ -255,11 +255,20 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
     lines = [preflight(cid, transport, params).replace("exit 73", "fail 'exit ownership'"),
              network_preflight(cid, transport, params, "exit").replace("exit 73", "fail 'cascade subnet overlaps an existing route'")]
     if transport == "vless":
-        lines += ['CREATE_XRAY=0', registry_pull.SHELL,
+        # Переустановка раньше оставляла контейнер выхода как есть, и он навсегда
+        # застревал на версии Xray, с которой каскад создали. Старый работает, пока
+        # новый образ не загружен и не принял его конфиг
+        lines += ['CREATE_XRAY=0', 'REPLACE_XRAY=0', registry_pull.SHELL,
                   "NAMES=$(sudo docker container ls -a --format '{{.Names}}') || fail 'exit containers'",
                   f"if ! printf '%s\\n' \"$NAMES\" | grep -Fxq {p['container_xray']}; then",
                   "  " + cascade.xray_install_image(),
                   '  CREATE_XRAY=1',
+                  f"elif ! sudo docker container inspect -f '{{{{.Config.Image}}}}' {p['container_xray']} | grep -Fq '@{cascade.XRAY_DIGEST}'; then",
+                  "  " + cascade.xray_install_image(),
+                  f"  sudo docker run --rm --network none --user 0:0 -v {p['base']}/xray:/usr/local/etc/xray:ro "
+                  '"$XRAY_REF" run -test -confdir /usr/local/etc/xray >/dev/null 2>&1 '
+                  "|| fail 'the new Xray version rejected the exit configuration'",
+                  '  REPLACE_XRAY=1',
                   "fi"]
     lines += [f"sudo install -d -m 700 {p['base']}",
               cascade._put(p["base"] + "/owner.json", json.dumps(owner), "600")]
@@ -295,6 +304,9 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
     timer = f"[Timer]\nOnBootSec=20\nOnUnitActiveSec=20\nUnit={p['heal']}\n[Install]\nWantedBy=timers.target\n"
     for name, text in ((p["unit"],unit),(p["heal"],heal),(p["timer"],timer)):
         lines.append(cascade._put("/etc/systemd/system/" + name, text))
+    if transport == "vless":
+        # владелец контейнера проверен в preflight, создаст его снова exit.sh up
+        lines += [f"[ \"$REPLACE_XRAY\" -eq 0 ] || sudo docker rm -f {p['container_xray']} >/dev/null || fail 'exit container'"]
     lines += ["sudo systemctl daemon-reload",
               f"sudo systemctl enable {p['unit']} {p['timer']} >/dev/null 2>&1 || fail 'exit enable'",
               f"sudo systemctl restart {p['unit']} || fail 'exit start'",

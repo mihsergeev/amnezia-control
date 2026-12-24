@@ -121,11 +121,20 @@ REFUSED_EXTRA = [
     "engine dynamic", "iproute /tmp/ip", "setenv FORWARD_COMPATIBLE 1", "setenv opt up /bin/sh",
     "route-nopull", "capath /tmp", "--up /bin/sh", "plugin /tmp/x.so", "tls-verify /bin/sh",
     "Sndbuf 0", "sndbuf x", "sndbuf 99999999999", "keepalive 10", "remap-usr1 SIGKILL",
-    "route example.com", "route 10.0.0.0 24", "route 10.0.0.0 255.0.0.0 gw.example",
+    "route exa$mple.com", "route 10.0.0.0 24", "route 10.0.0.0 255.0.0.0 gw.example",
     "route-ipv6 fe80::/64%eth0", "dhcp-option DNS dns.example", "dhcp-option PROXY_HTTP 10.0.0.1 80",
-    "dhcp-option DNS 1.1.1.1 1.0.0.1", "pull-filter drop route", "verb 3 # loud", "mssfix 1400 up",
+    "dhcp-option DNS 1.1.1.1 1.0.0.1", "pull-filter drop route", "up /bin/sh # verb 3", "mssfix 1400 up",
     "sndbuf\u00a00",
 ]
+
+
+@pytest.mark.parametrize("line, kept", [
+    ("verb 3 # loud", "verb 3"), ("route vpn.example.com", "route vpn.example.com"),
+    ("topology subnet", "topology subnet"), ("disable-dco", "disable-dco"),
+])
+def test_harmless_directives_and_trailing_comments_are_accepted(line, kept) -> None:
+    out = openvpn_settings.normalize_profile({"extra": line}, strict=True)
+    assert kept in out["extra"] and "#" not in out["extra"]
 
 
 @pytest.mark.parametrize("line", REFUSED_EXTRA)

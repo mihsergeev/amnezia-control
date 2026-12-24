@@ -55,6 +55,14 @@ def test_running_mounted_default_reality_carrier_exports_only_route(monkeypatch,
     assert len(calls) == 1
 
 
+def test_flat_vless_outbound_is_the_same_manual_cascade(monkeypatch, capsys, tmp_path):
+    value = config()
+    value["outbounds"][0]["settings"] = {"address": "203.0.113.20", "port": 443,
+                                         "id": "never-export-client-id", "encryption": "none"}
+    result, _ = run_probe(monkeypatch, capsys, tmp_path, body=value)
+    assert (result["exit_host"], result["exit_port"]) == ("203.0.113.20", 443)
+
+
 @pytest.mark.parametrize("case", ["stopped", "foreign_entrypoint", "unmounted", "other_config",
                                  "multiple_fragments", "multiple_targets", "secondary_route", "timeout"])
 def test_unrelated_stale_or_ambiguous_config_is_not_a_manual_cascade(monkeypatch, capsys, tmp_path, case):

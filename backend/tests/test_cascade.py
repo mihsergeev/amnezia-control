@@ -154,8 +154,8 @@ def test_mptcp_optout_covers_gateway_exit_and_geo_check() -> None:
 
 def test_cascade_security_release_keeps_reality_identity() -> None:
     assert cascade.XRAY_IMAGE == (
-        "ghcr.io/xtls/xray-core:26.11.9"
-        "@sha256:9812e382e229e9ed63fd179bf1a4e3fe244c12ff3ae4fd8128745d79c87575ab"
+        "ghcr.io/xtls/xray-core:26.12.22"
+        "@sha256:79bff179bca033e4ffd65b44ff194561330e1514ebf55a9da44aadd6a195afb7"
     )
     entry = json.loads(cascade.entry_gateway_config("vless", "198.51.100.20", VLESS))
     exit_cfg = json.loads(cascade.exit_vless_config(VLESS))
@@ -165,7 +165,7 @@ def test_cascade_security_release_keeps_reality_identity() -> None:
         "serverName": VLESS["sni"], "fingerprint": "chrome",
         "publicKey": VLESS["public_key"], "shortId": VLESS["short_id"],
     }
-    assert out["settings"]["vnext"][0]["users"][0]["id"] == VLESS["uuid"]
+    assert out["settings"]["id"] == VLESS["uuid"]
     inbound = exit_cfg["inbounds"][0]
     assert inbound["settings"]["clients"][0]["id"] == VLESS["uuid"]
     assert inbound["streamSettings"]["realitySettings"]["privateKey"] == VLESS["private_key"]
@@ -194,9 +194,10 @@ def test_gateway_default_route_is_exit() -> None:
     vless = json.loads(cascade.entry_gateway_config("vless", "198.51.100.20", VLESS, country="RU"))
     out = vless["outbounds"][0]
     assert out["tag"] == "exit" and out["protocol"] == "vless"
-    assert out["settings"]["vnext"][0] == {
-        "address": "198.51.100.20", "port": 443,
-        "users": [{"id": VLESS["uuid"], "encryption": "none", "flow": "xtls-rprx-vision-udp443"}],
+    # Xray 26.12.22 refuses the nested "vnext" form
+    assert out["settings"] == {
+        "address": "198.51.100.20", "port": 443, "id": VLESS["uuid"],
+        "encryption": "none", "flow": "xtls-rprx-vision-udp443",
     }
     rules = vless["routing"]["rules"]
     assert {"ip": ["geoip:ru"], "outboundTag": "direct"} in rules
@@ -829,7 +830,7 @@ ip() {
       ;;
     '-N -4 rule show')
       printf '%s\n' '100: from all fwmark 0x100 lookup 241' '101: from all fwmark 0x100 lookup 241' \
-        '102: from 192.0.2.10 fwmark 0x100 lookup 242'
+        '102: from 192.0.2.10 fwmark 0x100 lookup 242' '99: from all fwmark 0x100 iif lo lookup 254'
       if [ "$FOREIGN" = foreign-policy ]; then echo '103: from 192.0.2.10 lookup 241'; fi
       ;;
     '-N -4 route show table all type local')
@@ -859,10 +860,11 @@ ip() {
             "iptables -w -t mangle -X ACONTROL_CASCADE",
             "ip -4 rule del pref 100 from all fwmark 0x100 lookup 241",
             "ip -4 rule del pref 101 from all fwmark 0x100 lookup 241",
+            "ip -4 rule del pref 99 from all fwmark 0x100 iif lo lookup main",
             "ip -4 route del local default dev lo table 241",
     ]
     if conflict == "foreign-chain-race":
-        deletions = deletions[:-3]
+        deletions = deletions[:-4]
     elif conflict:
         deletions = []
     assert result.stdout.splitlines() == deletions
@@ -892,6 +894,46 @@ iptables() {
     )
     assert result.returncode == int(fails), result.stderr
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("action", ["up", "heal"])
+@pytest.mark.parametrize("before, changed", [
+    ([], True),
+    (["100: from all fwmark 0x100 lookup 241"], True),  # an entry with the previous scripts
+    (["98: from all fwmark 0x100 lookup 241", "99: from all fwmark 0x100 iif lo lookup main"], True),
+    (["99: from all fwmark 0x100 iif lo lookup main", "100: from all fwmark 0x100 lookup 241"], False),
+])
+def test_marked_packets_pass_the_reverse_path_check(action, before, changed, tmp_path) -> None:
+    """With src_valid_mark=1 on the host (wg-quick, Tailscale) the kernel looks up the
+    way back to the client with the same mark and drops the packet as martian."""
+    rules = tmp_path / "rules"
+    rules.write_text("".join(f"{line}\n" for line in before), encoding="utf-8", newline="\n")
+    commands = r'''
+export PATH="/usr/bin:/bin:$PATH"
+modprobe() { return 0; }
+docker() { return 1; }
+logger() { return 0; }
+iptables() { return 0; }
+ip() {
+  case "$*" in
+    'rule show') cat rules ;;
+    'rule add '*)
+      echo "$*" >> calls; shift 2
+      # without pref a rule goes in front of the others
+      { echo "50: from all $*"; cat rules; } > rules.new; mv rules.new rules ;;
+    'rule del '*) shift 2; grep -v "from all $*\$" rules > rules.new; mv rules.new rules ;;
+  esac
+}
+'''
+    result = subprocess.run(
+        [shutil.which("bash"), "-s", "--", action], cwd=tmp_path,
+        input=commands + cascade._fill(cascade._TPROXY_SH), capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    after = [line.split("from all ")[1] for line in rules.read_text().splitlines()]
+    assert after == ["fwmark 0x100 iif lo lookup main", "fwmark 0x100 lookup 241"]
+    assert (tmp_path / "calls").exists() is changed
+
+
 _TPROXY_FAKES = r'''
 export PATH="/usr/bin:/bin:$PATH"
 modprobe() { return 0; }
@@ -899,7 +941,7 @@ docker() { return 1; }
 logger() { return 0; }
 ip() {
   case "$*" in
-    'rule show') echo '100: from all fwmark 0x100 lookup 241' ;;
+    'rule show') printf '%s\n' '99: from all fwmark 0x100 iif lo lookup main' '100: from all fwmark 0x100 lookup 241' ;;
     'route show table 241') echo 'local default dev lo scope host' ;;
     '-4 -o addr show scope global') echo '2: eth0 inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0' ;;
     *) return 0 ;;

@@ -132,7 +132,7 @@ def test_build_script_deploy() -> None:
     cfg = deploy.generate_server_config(47180)
     script = deploy.build_script("deploy", 47180, cfg)
     assert "docker build -t $IMG" in script
-    assert 'if [ ! -f "$D/awg0.conf" ]; then' in script  # сохранение конфига
+    assert 'if ! sudo test -f "$D/awg0.conf"; then' in script  # сохранение конфига
     assert "DEPLOY_DONE" in script
     assert "trap 'echo DEPLOY_ERROR' ERR" in script
 
@@ -276,6 +276,8 @@ async def test_foreign_awg_container_detection():
     ) == ["amnezia-awg", "amnezia-awg2"]
     # только панельный (образ acontrol-awg) → безопасно, чужих нет
     assert await deploy.foreign_awg_container(C("amnezia-awg2\tacontrol-awg\n")) is None
+    # amnezia-awg2 upgraded to 3.1 in place by the panel is its own too
+    assert await deploy.foreign_awg_container(C("amnezia-awg2\tacontrol-awg31\n")) is None
     assert await deploy.foreign_awg_container(C("")) is None
 
 
@@ -347,9 +349,9 @@ def test_build_script_preserves_live_config_before_guard():
     s = deploy.build_script("update", 47180, deploy.generate_server_config(47180))
     assert 'grep -ix "amnezia-awg"' in s  # приоритет клиентскому контейнеру
     assert 'docker exec "$SRC" cat "/opt/amnezia/awg/$f"' in s
-    assert 'base64 -d | sudo tee "$D/$f"' in s
+    assert 'base64 -d | sudo tee "$D/$f.new"' in s
     # preserve идёт ДО guard [ ! -f awg0.conf ]
-    assert s.index('docker exec "$SRC" cat') < s.index('if [ ! -f "$D/awg0.conf" ]')
+    assert s.index('docker exec "$SRC" cat') < s.index('if ! sudo test -f "$D/awg0.conf"; then')
 
 
 def test_build_script_adopt_detects_port_and_removes_only_target():

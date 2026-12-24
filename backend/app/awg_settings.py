@@ -508,7 +508,7 @@ rollback() {{
   if [ -f "$T/ufw-added" ]; then ufw delete allow {port}/udp >/dev/null || return 1; fi
   if [ -f "$T/firewalld-added" ]; then
     firewall-cmd --permanent --remove-port={port}/udp >/dev/null || return 1
-    firewall-cmd --reload >/dev/null || return 1
+    firewall-cmd --remove-port={port}/udp >/dev/null || return 1
   fi
   mark rolledback
 }}
@@ -573,7 +573,7 @@ case "$1" in
   if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
     [ -f "$T/firewalld-existed" ] || touch "$T/firewalld-added"
     firewall-cmd --permanent --add-port={port}/udp >/dev/null
-    firewall-cmd --reload >/dev/null
+    firewall-cmd --add-port={port}/udp >/dev/null
   fi
   mark applied;;
  rollback)

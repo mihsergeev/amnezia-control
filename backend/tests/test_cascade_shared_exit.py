@@ -20,7 +20,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import select
 
-from app import cascade, cascade_awg, cascade_exit, cascade_lock, cascadejob, deploy, nodelock, server_ops
+from app import cascade, cascade_awg, cascade_exit, cascade_lock, cascadejob, deploy, nodelock, server_ops, docker_install
 from app.api import cascades as api
 from app.models import Cascade, Server
 from test_cascade_address_family import mock_unavailable_network_inventory
@@ -78,10 +78,22 @@ def test_vless_exits_fetch_pinned_images_before_writing_configuration(monkeypatc
     assert scoped_script.index(pull) < scoped_script.index(f"sudo install -d -m 700 {cascade_exit.paths(7)['base']}")
     scripts = [base64.b64decode(blob).decode()
                for blob in re.findall(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", scoped_script)]
-    runtime, = [data for data in scripts if data.startswith("#!/bin/bash")]
+    runtime, = [data for data in scripts if data.startswith("#!/bin/bash") and data != docker_install.SCRIPT]
     assert f"ac_image_cached {cascade.XRAY_IMAGE} {ref}) || XRAY_REF={cascade.XRAY_IMAGE}" in runtime
     assert '"$XRAY_REF" >/dev/null' in runtime
     assert "docker pull" not in runtime
+
+
+def test_reinstall_moves_the_exit_to_the_pinned_xray_only_after_a_config_check():
+    script = cascade.build_exit_script("vless", params("vless")["entry_ip"], 7, params("vless"))
+    name = cascade_exit.paths(7)["container_xray"]
+    outdated = script.index("elif ! sudo docker container inspect -f '{{.Config.Image}}' " + name
+                            + f" | grep -Fq '@{cascade.XRAY_DIGEST}'; then")
+    check = script.index("run -test -confdir /usr/local/etc/xray", outdated)
+    replace = script.index(f'[ "$REPLACE_XRAY" -eq 0 ] || sudo docker rm -f {name} ')
+    assert outdated < check < replace < script.index("sudo systemctl restart", replace)
+    assert script.count("docker rm -f " + name) == 1
+    assert "REPLACE_XRAY" not in cascade.build_exit_script("gre", params()["entry_ip"], 7, params())
 
 
 def test_legacy_layout_does_not_migrate_or_remove_scoped_siblings():

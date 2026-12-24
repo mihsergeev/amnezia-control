@@ -77,7 +77,7 @@ exec openvpn --config /opt/amnezia/openvpn/server.conf
 
 OVPN_GEN = r'''set -eu
 umask 077
-export EASYRSA_PKI=/opt/amnezia/openvpn/pki EASYRSA_BATCH=1
+export EASYRSA_PKI=/opt/amnezia/openvpn/pki EASYRSA_BATCH=1 EASYRSA_CRL_DAYS=3650 EASYRSA_CERT_EXPIRE=3650
 cd /usr/share/easy-rsa
 ./easyrsa init-pki >/dev/null 2>&1
 EASYRSA_REQ_CN=NativeVPN ./easyrsa build-ca nopass >/dev/null 2>&1
@@ -145,6 +145,8 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
     # may be replaced. No legacy container, PKI, interface, or client is adopted.
     lines = ["#!/bin/bash", "set -Eeuo pipefail", "umask 077",
              "fail(){ echo \"DEPLOY_ERROR: $1\"; exit 1; }",
+             # без маркера упавшая сборка образа навсегда оставалась "выполняется"
+             "trap 'echo DEPLOY_ERROR: native_deploy_failed' ERR",
              f"C={spec.container}; D={spec.directory}; A=$D/data; IMAGE={spec.image}",
              f"OWNER={shlex.quote(LABEL)}; PROTO={protocol}",
              "mkdir -p \"$HOME/.acontrol\"; exec 9>\"$HOME/.acontrol/$PROTO.install.lock\"",
@@ -164,6 +166,7 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
              'BUILD=$(mktemp -d); STAGE=""; '
              'cleanup(){ rm -rf "$BUILD"; if [ -n "$STAGE" ]; then case "$STAGE" in "$D"/.initial.*) sudo rm -rf "$STAGE" ;; esac; fi; }; trap cleanup EXIT',
              _put("$BUILD/Dockerfile", dockerfile),
+             'echo "docker build"',
              f'sudo docker build --pull -q -t "$IMAGE" "$BUILD" >/dev/null',
              'if sudo test -f ' + shlex.quote(spec.script) + '; then sudo cp ' + shlex.quote(spec.script) + ' "$D/start.previous"; fi',
              _put(spec.script, start, "755"),

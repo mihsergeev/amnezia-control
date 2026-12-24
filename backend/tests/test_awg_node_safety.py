@@ -198,6 +198,7 @@ async def test_reserved_ips_and_pause_record_under_node_lock(
         clients=[target],
     )
     monkeypatch.setattr(awg, "read_state", lambda conn, host, container=None: _wrap(state))
+    monkeypatch.setattr(awg, "client_changes", lambda conn, st: _DummyConn())
     monkeypatch.setattr(awg, "pause_client", lambda conn, st, pk: _wrap({"ip": "10.8.1.2"}))
     held: dict[str, bool] = {}
     real_add, real_ips = pausestore.add, pausestore.paused_ips

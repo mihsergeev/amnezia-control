@@ -28,6 +28,8 @@ from urllib.parse import quote
 import asyncssh
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
+from app import docker_install
+
 # Версия xray-core, которую ставит панель: установка, обновление и переустановка.
 # Закреплена, а не releases/latest. В 26.10.31 MPTCP выключен по умолчанию
 # (CVE-2026-98432); GODEBUG и sysctl ниже сохраняют защиту при пересоздании.
@@ -36,7 +38,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 # профиль firefox с клиентом 26.3.27 (FirefoxAuto148) проверен на 26.10.31
 # реальным трафиком; серверный конфиг, UUID и ключи при обновлении сохраняются.
 # Это не подтверждает совместимость более старых XRay и клиентов на sing-box.
-XRAY_RELEASE = "v26.11.9"
+XRAY_RELEASE = "v26.12.22"
 DEFAULT_REALITY_SITE = "www.googletagmanager.com"
 XRAY_DIR = "/opt/amnezia/xray"
 SERVER_JSON = f"{XRAY_DIR}/server.json"
@@ -738,16 +740,16 @@ async def issue_client(
     _client_list(server, create=True).append(entry)
     _update_extra_client(server, cid, entry)
     ensure_stats_config(server)  # самолечение: включаем статистику, если ещё нет
-    await _write_server(conn, container, server)
-
+    # все чтения до первой записи: битая таблица или обрыв не оставят
+    # клиента в server.json без записи в списке
     date = (await _run(conn, 'date "+%a %b %e %H:%M:%S %Y"')).strip()
     table = await _read_table(conn, container)
     table.append(
         {"clientId": cid, "userData": {"clientName": name, "creationDate": date}}
     )
-    await _write_table(conn, container, table)
-
     bits = await read_server_bits(conn, container)
+    await _write_server(conn, container, server)
+    await _write_table(conn, container, table)
     await _restart(conn, container)
 
     configs = client_configs(
@@ -780,8 +782,8 @@ async def pause_client(
     ]
     _update_extra_client(server, client_id)
     ensure_stats_config(server)
-    await _write_server(conn, container, server)
     table = await _read_table(conn, container)
+    await _write_server(conn, container, server)
     await _write_table(
         conn, container, [e for e in table if e.get("clientId") != client_id]
     )
@@ -809,13 +811,13 @@ async def resume_client(
         clients.append(client_entry)
     _update_extra_client(server, cid, client_entry)
     ensure_stats_config(server)
-    await _write_server(conn, container, server)
     date = (await _run(conn, 'date "+%a %b %e %H:%M:%S %Y"')).strip()
     table = await _read_table(conn, container)
     if not any(e.get("clientId") == cid for e in table):
         table.append(
             {"clientId": cid, "userData": {"clientName": name, "creationDate": date}}
         )
+    await _write_server(conn, container, server)
     await _write_table(conn, container, table)
     await _restart(conn, container)
 
@@ -833,10 +835,9 @@ async def revoke_client(
     ]
     _update_extra_client(server, client_id)
     ensure_stats_config(server)  # самолечение статистики при любой правке клиентов
-    await _write_server(conn, container, server)
-
     table = await _read_table(conn, container)
     table = [e for e in table if e.get("clientId") != client_id]
+    await _write_server(conn, container, server)
     await _write_table(conn, container, table)
 
     await _restart(conn, container)
@@ -844,14 +845,14 @@ async def revoke_client(
 
 _XRAY_DOCKERFILE = """FROM alpine:3.25
 LABEL maintainer="AmneziaVPN"
-ARG XRAY_RELEASE="v26.11.9"
+ARG XRAY_RELEASE="v26.12.22"
 RUN apk add --no-cache curl unzip bash openssl netcat-openbsd dumb-init rng-tools xz jq
 RUN apk --update upgrade --no-cache
 RUN mkdir -p /opt/amnezia/xray
 RUN curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \\
   https://github.com/XTLS/Xray-core/releases/download/${XRAY_RELEASE}/Xray-linux-64.zip -o /root/xray.zip \\
   && case "$XRAY_RELEASE" in \\
-    v26.11.9) SUM=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;; \\
+    v26.12.22) SUM=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e ;; \\
     *) echo "no pinned sha256 for $XRAY_RELEASE" >&2; exit 1 ;; \\
   esac \\
   && echo "$SUM  /root/xray.zip" | sha256sum -c - \\
@@ -987,7 +988,7 @@ done | head -1)
 [ -n "$OTHER" ] && fail "port $XRAY_SERVER_PORT/tcp busy: $OTHER"
 
 log "[1/5] docker"
-command -v docker >/dev/null 2>&1 || {{ curl -fsSL https://get.docker.com | sudo sh >/dev/null || fail "docker install"; }}
+{docker_install.command()} || fail "docker install"
 
 log "[2/5] Dockerfile"
 sudo mkdir -p "$BUILD" "$D" || fail mkdir
@@ -1074,9 +1075,13 @@ if [ -n "$STATS_FILE" ]; then
   sudo cp -a -- "$D/server.json" "$STATS_BACKUP" || fail "could not keep previous Xray configuration"
   CHECK_CONFIG=${{STATS_DIR##*/}}/server.json
 fi
-sudo docker run --rm -v "$D":/opt/amnezia/xray:ro --entrypoint xray "$IMG" \\
-  run -test -config "/opt/amnezia/xray/$CHECK_CONFIG" >/dev/null \\
-  || fail "Xray rejected the configuration."
+CHECK_OUT=$(sudo docker run --rm -v "$D":/opt/amnezia/xray:ro --entrypoint xray "$IMG" \\
+  run -test -config "/opt/amnezia/xray/$CHECK_CONFIG" 2>&1) || {{
+  # a hand-edited config can use a form this release dropped (nested "vnext"
+  # since 26.12.22): name it. Other errors may quote keys and are not printed
+  printf '%s\\n' "$CHECK_OUT" | grep -oE 'The feature .{{1,200}} has been removed.{{0,200}}' | head -n 1
+  fail "Xray rejected the configuration."
+}}
 
 log "[5/5] контейнер"
 # В bridge-сети свой netns: host sysctl не заменяет его настройку. На ядрах
@@ -1126,7 +1131,7 @@ DEPLOYED=1
 if [ -n "$NEW_CONFIG" ]; then
   log "фаервол: открываю $XRAY_SERVER_PORT/tcp наружу (Docker публикует, но ufw/firewalld могут блочить)"
   if command -v ufw >/dev/null 2>&1; then sudo ufw allow $XRAY_SERVER_PORT/tcp >/dev/null 2>&1 || true; sudo ufw route allow proto tcp from any to any port $XRAY_SERVER_PORT >/dev/null 2>&1 || true; fi
-  if command -v firewall-cmd >/dev/null 2>&1; then sudo firewall-cmd --permanent --add-port=$XRAY_SERVER_PORT/tcp >/dev/null 2>&1 && sudo firewall-cmd --reload >/dev/null 2>&1 || true; fi
+  if command -v firewall-cmd >/dev/null 2>&1; then sudo firewall-cmd --permanent --add-port=$XRAY_SERVER_PORT/tcp >/dev/null 2>&1 && sudo firewall-cmd --add-port=$XRAY_SERVER_PORT/tcp >/dev/null 2>&1 || true; fi
 fi
 if [ -n "$OLD" ]; then sudo docker rm "$OLD" >/dev/null || log "Could not remove previous Xray container."; fi
 OLD=

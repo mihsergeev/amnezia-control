@@ -15,12 +15,15 @@ import string
 import struct
 import zlib
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import asyncssh
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+
+from app import docker_install
 
 OVPN_DIR = "/opt/amnezia/openvpn"
 CCD_DIR = f"{OVPN_DIR}/ccd"  # client-config-dir: файл ccd/<CN> с `disable` = пауза
@@ -33,6 +36,9 @@ CRL_RUN = f"{OVPN_RUN}/crl.pem"
 CLOAK_DIR = "/opt/amnezia/cloak"
 SS_DIR = "/opt/amnezia/shadowsocks"
 PKI = f"{OVPN_DIR}/pki"
+# easy-rsa по умолчанию дает CRL 180 дней, а сертификатам 825: оба срока
+# заканчивались молча, и клиенты переставали подключаться
+PKI_DAYS = "EASYRSA_CRL_DAYS=3650 EASYRSA_CERT_EXPIRE=3650"
 EASYRSA = "/usr/share/easy-rsa"
 CONTAINER_NAME = "amnezia-openvpn-cloak"
 # Client profile of the panel (DNS, routes, extra directives) lives next to the
@@ -366,7 +372,7 @@ async def _sign_csr(
 ) -> str:
     """Импортирует CSR на ноду и подписывает его CA (easy-rsa), возвращает cert."""
     csr_b64 = base64.b64encode(csr_pem.encode()).decode()
-    pki_env = f"EASYRSA_PKI={PKI} EASYRSA_BATCH=1"
+    pki_env = f"EASYRSA_PKI={PKI} EASYRSA_BATCH=1 {PKI_DAYS}"
     inner = (
         f"echo {csr_b64} | base64 -d > /tmp/{cid}.req && "
         f"cd {EASYRSA} && "
@@ -457,27 +463,6 @@ async def issue_client(
     return OvpnClient(client_id=cid, name=name, creation_date=date), link
 
 
-async def reissue_client(
-    conn: asyncssh.SSHClientConnection,
-    container: str,
-    old_client_id: str,
-    name: str,
-    host: str,
-    description: str,
-    dns1: str,
-    dns2: str,
-) -> tuple[OvpnClient, str]:
-    """Перевыпуск: выдача нового сертификата (новый clientId) + отзыв старого.
-
-    Сначала выдаем, потом отзываем (как в AWG): если выдача упадет (оборвался
-    SSH, CA не подписал), старый клиент останется рабочим."""
-    if not old_client_id or "/" in old_client_id or ".." in old_client_id:
-        raise OpenVpnError("некорректный clientId")
-    issued = await issue_client(conn, container, name, host, description, dns1, dns2)
-    await revoke_client(conn, container, old_client_id)
-    return issued
-
-
 async def revoke_client(
     conn: asyncssh.SSHClientConnection, container: str, client_id: str
 ) -> bool:
@@ -486,7 +471,7 @@ async def revoke_client(
     if not client_id or "/" in client_id or ".." in client_id:
         raise OpenVpnError("некорректный clientId")
     cid = shlex.quote(client_id)
-    pki_env = f"EASYRSA_PKI={PKI} EASYRSA_BATCH=1"
+    pki_env = f"EASYRSA_PKI={PKI} EASYRSA_BATCH=1 {PKI_DAYS}"
     inner = (
         f"cd {EASYRSA} && "
         f"STATUS=$(ACONTROL_CN={cid} awk -F '\\t' "
@@ -521,6 +506,41 @@ async def revoke_client(
     if online or "CRL_LIVE" not in await _run(conn, _docker_exec(container, _CRL_CHECK)):
         await _restart_ovpn(conn, container)
     return online
+
+
+# с каким запасом перевыпускаем CRL; openvpn, который не перечитывает CRL сам,
+# придется перезапустить, поэтому его трогаем только перед самым сроком
+CRL_RENEW_DAYS = 60
+CRL_RESTART_DAYS = 14
+
+
+async def renew_crl(conn, container: str, directory: str = OVPN_DIR, *, native: bool = False) -> bool:
+    """Перевыпускает CRL, если срок подходит. easy-rsa дает ему 180 дней, а с
+    просроченным CRL openvpn отклоняет всех клиентов: сервер, где полгода никого
+    не отзывали, переставал работать. True - перевыпущен."""
+    crl, pki = f"{directory}/crl.pem", f"{directory}/pki"
+    out = await _run(conn, _docker_exec(
+        container, f"openssl crl -in {crl} -noout -nextupdate" + ("" if native else f"; {_CRL_CHECK}")))
+    match = re.search(r"nextUpdate=(.+)", out)
+    if not match:
+        raise OpenVpnError("не удалось прочитать срок CRL")
+    expires = datetime.strptime(" ".join(match.group(1).split()), "%b %d %H:%M:%S %Y GMT")
+    left = expires.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+    live = native or "CRL_LIVE" in out
+    if left > timedelta(days=CRL_RENEW_DAYS if live else CRL_RESTART_DAYS):
+        return False
+    done = await _run(conn, _docker_exec(
+        container,
+        f"cd {EASYRSA} && EASYRSA_PKI={pki} EASYRSA_BATCH=1 {PKI_DAYS} ./easyrsa gen-crl >/dev/null 2>&1 && "
+        f"cp {pki}/crl.pem {crl}.new && chmod 644 {crl}.new && mv -f {crl}.new {crl} && "
+        f"{{ [ ! -d {OVPN_RUN} ] || {{ cp {crl} {CRL_RUN}.new && chmod 644 {CRL_RUN}.new && "
+        f"mv -f {CRL_RUN}.new {CRL_RUN}; }}; }} && echo CRL_RENEWED",
+    ))
+    if "CRL_RENEWED" not in done:
+        raise OpenVpnError("не удалось перевыпустить CRL")
+    if not live:
+        await _restart_ovpn(conn, container)
+    return True
 
 
 async def _restart_ovpn(conn, container) -> None:
@@ -618,7 +638,7 @@ K=/opt/amnezia/cloak
 S=/opt/amnezia/shadowsocks
 mkdir -p "$O" "$K" "$S"
 
-export EASYRSA_PKI="$O/pki" EASYRSA_BATCH=1
+export EASYRSA_PKI="$O/pki" EASYRSA_BATCH=1 EASYRSA_CRL_DAYS=3650 EASYRSA_CERT_EXPIRE=3650
 cd /usr/share/easy-rsa
 ./easyrsa init-pki
 EASYRSA_REQ_CN=AmneziaVPN ./easyrsa build-ca nopass
@@ -843,8 +863,7 @@ def build_deploy_script(
         "D=/opt/amnezia",
         "",
         'log "[1/6] docker"',
-        "command -v docker >/dev/null 2>&1 || "
-        '{ curl -fsSL https://get.docker.com | sudo sh >/dev/null || fail "docker install"; }',
+        docker_install.command() + ' || fail "docker install"',
         'NAMES=$(sudo docker ps -a --format "{{.Names}}") || fail "docker inventory"',
         'SRC=""',
         'if printf "%s\\n" "$NAMES" | grep -Fxq "$C"; then',
@@ -911,7 +930,7 @@ def build_deploy_script(
         'sudo ufw route allow proto tcp from any to any port "$PORT" >/dev/null 2>&1 || true; fi',
         'if command -v firewall-cmd >/dev/null 2>&1; then '
         'sudo firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null 2>&1 && '
-        'sudo firewall-cmd --reload >/dev/null 2>&1 || true; fi',
+        'sudo firewall-cmd --add-port="$PORT"/tcp >/dev/null 2>&1 || true; fi',
         "",
         'log "[6/6] контейнер"',
         'RUN_DIR=$(mktemp -d) || fail "mktemp"',
@@ -926,6 +945,9 @@ def build_deploy_script(
         "sleep 6",
         "sudo docker ps --format '{{.Names}}' | grep -Fx \"$C\" >/dev/null || "
         '{ sudo docker logs "$C" 2>&1 | tail -20; fail notrunning; }',
+        # контейнер держит tail -f: живой контейнер еще не значит живой VPN
+        "sudo docker exec \"$C\" sh -c 'pidof openvpn >/dev/null && pidof ck-server >/dev/null' || "
+        '{ sudo docker logs "$C" 2>&1 | tail -20; fail "openvpn or cloak is not running"; }',
         'log "openvpn-cloak запущен, Cloak на хост-порту $PORT"',
         "echo DEPLOY_DONE",
     ]
