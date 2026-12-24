@@ -57,8 +57,9 @@ json_text(){
   fi
 }
 
+# 0 - сообщение принял хотя бы один канал
 send(){
-  local msg="$1" token chat topic api hook
+  local msg="$1" token chat topic api hook sent=1
   token=$(val tg_token); chat=$(val tg_chat); topic=$(val tg_topic); api=$(val tg_api); hook=$(val webhook)
   [ -z "$api" ] && api="https://api.telegram.org"
   # The heartbeat is written from inside the container and this script runs as
@@ -72,12 +73,15 @@ send(){
     local thread=()
     case "$topic" in ''|*[!0-9]*) ;; *) thread=(--data-urlencode "message_thread_id=$topic") ;; esac
     # -g: скобки и фигурные скобки в адресе - текст, а не шаблон curl
-    curl -q -g -s --max-time 15 --proto =https,http --url "$api/bot$token/sendMessage" \
+    curl -q -g -s -f --max-time 15 --proto =https,http --url "$api/bot$token/sendMessage" \
       --data-urlencode "chat_id=$chat" ${thread[@]+"${thread[@]}"} --data-urlencode "text=$msg" \
-      --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1
+      --data-urlencode "disable_web_page_preview=true" >/dev/null 2>&1 && sent=0
   fi
-  [ -n "$hook" ] && curl -q -g -s --max-time 15 --proto =https,http -H 'Content-Type: application/json' \
-    --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1
+  if [ -n "$hook" ]; then
+    curl -q -g -s -f --max-time 15 --proto =https,http -H 'Content-Type: application/json' \
+      --data "$(json_text "$msg")" --url "$hook" >/dev/null 2>&1 && sent=0
+  fi
+  return "$sent"
 }
 
 # http(s) URL without spaces or quotes: the only form the panel accepts.
@@ -127,14 +131,13 @@ strikes=$(sed -n 2p "$STATE" 2>/dev/null); case "$strikes" in ''|*[!0-9]*) strik
 if [ -n "$problem" ]; then
   strikes=$((strikes + 1))
   if [ "$alerted" != "problem" ] && [ "$strikes" -ge "$STRIKES" ]; then
-    send "$(card "$problem")"
-    alerted=problem
+    # не доставили - состояние не меняем, следующая проверка повторит тревогу
+    send "$(card "$problem")" && alerted=problem
   fi
 else
   strikes=0
   if [ "$alerted" = "problem" ]; then
-    send "$(card "✅|$(say 'Панель снова в норме' 'The panel is fine again')|")"
-    alerted=ok
+    send "$(card "✅|$(say 'Панель снова в норме' 'The panel is fine again')|")" && alerted=ok
   fi
 fi
 mkdir -p "$(dirname "$STATE")" 2>/dev/null

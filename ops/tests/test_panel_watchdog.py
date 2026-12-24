@@ -13,13 +13,14 @@ SCRIPT = Path(__file__).resolve().parents[1] / "panel-watchdog.sh"
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs bash")
 
 
-def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1, prepare=None) -> tuple[list[str], Path]:
+def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1, prepare=None,
+                 curl_exit: int = 0) -> tuple[list[str], Path]:
     """Run the script with a fake curl that records its arguments."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     calls = tmp_path / "curl.calls"
     fake = bin_dir / "curl"
-    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {calls}\necho ---- >> {calls}\n')
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {calls}\necho ---- >> {calls}\nexit {curl_exit}\n')
     fake.chmod(0o755)
     hb = tmp_path / "heartbeat"
     hb.write_text(heartbeat)
@@ -67,6 +68,17 @@ def test_valid_channels_get_the_alert_with_topic(tmp_path):
     assert "--url\nhttps://hooks.example/h?x=1\n" in calls[1]
 
 
+def test_undelivered_alert_is_repeated_until_a_channel_accepts_it(tmp_path):
+    bad = f"ts={int(time.time())}\nalerts_ok=0\nwebhook=https://hooks.example/h\n"
+    good = bad.replace("alerts_ok=0", "alerts_ok=1")
+    assert len(run_watchdog(tmp_path, bad, curl_exit=22)[0]) == 1
+    assert "-f\n" in run_watchdog(tmp_path, bad)[0][1]  # HTTP errors are failures; sent now
+    assert len(run_watchdog(tmp_path, bad)[0]) == 2  # delivered: no repeat
+    assert len(run_watchdog(tmp_path, good, curl_exit=7)[0]) == 3
+    assert len(run_watchdog(tmp_path, good)[0]) == 4  # the recovery is repeated too
+    assert len(run_watchdog(tmp_path, good)[0]) == 4
+
+
 def test_curl_does_not_glob_the_url(tmp_path):
     beat = f"ts={int(time.time())}\nalerts_ok=0\nwebhook=https://hooks.example/h?a[0]={{x,y}}\n"
     calls, _ = run_watchdog(tmp_path, beat)
@@ -91,4 +103,5 @@ def test_heartbeat_is_read_only_from_a_regular_file(tmp_path, kind):
     calls, root = run_watchdog(tmp_path, "", prepare=swap)
     # no values from the link target, the missing heartbeat is the problem
     assert calls == []
-    assert (root / "state").read_text().startswith("problem\n")
+    # and with no channel known the alert stays undelivered
+    assert (root / "state").read_text() == "ok\n1\n"

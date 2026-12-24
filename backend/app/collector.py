@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -9,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import (
-    alerts, audit, awg, awg_heal, deploy, geo, native_vpn, nodestat, onlinedrop, openvpn, server_ops,
+    alerts, audit, awg, awg_heal, deploy, geo, native_vpn, nodelock, nodestat, onlinedrop, openvpn, server_ops,
     settings_store, sshops, torrent, xray,
 )
 from app.config import Settings
@@ -254,6 +255,69 @@ async def _native_part(conn, host) -> tuple[dict, list[dict]]:
     return totals | {"parts": parts, "known": known, "nets": nets}, rows
 
 
+# больше этого счетчик клиента быть не может (эксабайт); колонки - bigint
+_MAX_COUNTER = 2**60
+_MAX_TOTAL = 2**63 - 1
+
+
+def _counter(value) -> int:
+    return value if isinstance(value, int) and 0 <= value <= _MAX_COUNTER else 0
+
+
+def _known_id(cid) -> bool:
+    return isinstance(cid, str) and 0 < len(cid) <= 64 and "\x00" not in cid
+
+
+def _sanitize(sample: dict) -> dict:
+    """Данные приходят от ноды: одно кривое значение срывало общую запись снимков,
+    и мониторинг с алертами останавливался для всех серверов."""
+    rows = [c for c in sample["clients"] if _known_id(c["client_id"])]
+    for c in rows:
+        c["rx"], c["tx"] = _counter(c["rx"]), _counter(c["tx"])
+        c["name"] = str(c.get("name") or "").replace("\x00", "")[:128]
+    sample["clients"] = rows
+    sample["known"] = [(proto, cid) for proto, cid in sample["known"] if _known_id(cid)]
+    sample["torrent"] = [
+        h | {"hits": min(_counter(h["hits"]), 10**6), "name": str(h.get("name") or "").replace("\x00", "")}
+        for h in sample["torrent"] if _known_id(h["client_id"])
+    ]
+    for key in ("rx_total", "tx_total"):
+        sample[key] = min(max(int(sample[key]), 0), _MAX_TOTAL)
+    if sample["xray_counters"] is not None:
+        sample["xray_counters"] = {
+            cid: (_counter(rx), _counter(tx)) for cid, (rx, tx) in sample["xray_counters"].items()
+        }
+    res = sample["resources"]
+    if res is not None and (res.cpu_count > 2**31 - 1 or any(
+        isinstance(v, int) and not 0 <= v <= _MAX_TOTAL or isinstance(v, float) and not math.isfinite(v)
+        for v in vars(res).values()
+    )):
+        sample["resources"] = None
+    return sample
+
+
+# раз в сутки на сервер: CRL живет месяцами, а проверка - лишний docker exec
+_CRL_EVERY = 86400
+_crl_checked: dict[tuple[int, str], float] = {}
+
+
+async def _renew_crl(conn, server: Server, nets: list[dict]) -> None:
+    for net in nets:
+        protocol = net["protocol"]
+        if protocol not in ("openvpn", "openvpn-native"):
+            continue
+        key, mono = (server.id, protocol), time.monotonic()
+        if mono - _crl_checked.get(key, -_CRL_EVERY) < _CRL_EVERY:
+            continue
+        try:
+            async with nodelock.hold(protocol, server.id, wait=torrent.LOCK_WAIT):
+                _crl_checked[key] = mono
+                if await openvpn.renew_crl(conn, net["container"], native=protocol == "openvpn-native"):
+                    log.info("CRL %s на %s перевыпущен", protocol, server.name)
+        except Exception as exc:  # noqa: BLE001 - до срока еще будут попытки
+            log.warning("CRL %s на %s не проверен: %s", protocol, server.name, type(exc).__name__)
+
+
 async def _sample_server(
     server: Server, key_path, timeout: int, hostkey_changed: set[int], session_factory=None
 ) -> dict | None:
@@ -293,6 +357,7 @@ async def _sample_server(
                 except Exception:  # noqa: BLE001 - не критично для метрик
                     log.warning("торренты на %s не проверены", server.name, exc_info=True)
                     torrent_hits = []
+                await _renew_crl(conn, server, nets)
                 try:
                     res = await nodestat.read_resources(conn)
                 except Exception:  # noqa: BLE001 — ресурсы не критичны
@@ -328,7 +393,7 @@ async def _sample_server(
         return None
     except Exception:  # noqa: BLE001 — сервер офлайн/завис, пропускаем
         return None
-    return {
+    return _sanitize({
         "server_id": server.id,
         "rx_total": agg["rx"],
         "tx_total": agg["tx"],
@@ -344,7 +409,7 @@ async def _sample_server(
         "egress": egress,  # str | None (None = в этот раз не спрашивали)
         "host_egress": host_egress,
         "torrent": torrent_hits,  # [{protocol, client_id, name, hits}]
-    }
+    })
 
 
 async def collect_once(
@@ -412,20 +477,23 @@ async def collect_once(
                 _pending[sid] = (pend[0] + delta[0], pend[1] + delta[1])
     if samples:
         if stable:
-            async with session_factory() as session:
-                session.add_all(
-                    TrafficSample(
-                        server_id=s["server_id"],
-                        rx_total=s["rx_total"],
-                        tx_total=s["tx_total"],
-                        clients_total=s["clients_total"],
-                        clients_online=s["clients_online"],
-                        rx_delta=s["delta"][0] if s["delta"] else None,
-                        tx_delta=s["delta"][1] if s["delta"] else None,
+            try:
+                async with session_factory() as session:
+                    session.add_all(
+                        TrafficSample(
+                            server_id=s["server_id"],
+                            rx_total=s["rx_total"],
+                            tx_total=s["tx_total"],
+                            clients_total=s["clients_total"],
+                            clients_online=s["clients_online"],
+                            rx_delta=min(s["delta"][0], _MAX_TOTAL) if s["delta"] else None,
+                            tx_delta=min(s["delta"][1], _MAX_TOTAL) if s["delta"] else None,
+                        )
+                        for s in stable
                     )
-                    for s in stable
-                )
-                await session.commit()
+                    await session.commit()
+            except Exception:  # noqa: BLE001 - статусы и алерты важнее снимка
+                log.exception("ошибка сохранения трафика серверов")
         try:
             await _store_node_metrics(
                 session_factory, settings, samples, names, enabled_server_ids

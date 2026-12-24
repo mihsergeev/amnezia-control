@@ -26,7 +26,7 @@ from sqlalchemy import delete, select
 
 from app import alerts, audit, awg, deploy, native_vpn, nodelock, openvpn, pausestore, settings_store, sshops
 from app.config import Settings
-from app.models import Server, TorrentHit
+from app.models import AwgSettingsChange, Server, TorrentHit
 from app.sshkeys import ensure_panel_key, key_paths
 
 log = logging.getLogger("acontrol.torrent")
@@ -181,15 +181,19 @@ LOCK_WAIT = 5
 async def sample(conn, server: Server, nets: list[dict], session_factory=None) -> list[dict]:
     # Нужен ли шаг вообще, решаем до блокировки: без контейнеров с клиентами
     # и при выключенной блокировке с уже снятыми правилами на ноду не ходим.
-    if not nets:
-        return []
-    enabled = server.torrent_block
+    # Незавершенную смену настроек AWG доводим всегда: коллектор - единственный,
+    # кто делает это в фоне, а после обрыва контейнер может и не работать.
+    enabled, unfinished = server.torrent_block, False
     if session_factory is not None:
         async with session_factory() as session:
             enabled = await session.scalar(
                 select(Server.torrent_block).where(Server.id == server.id)
             )
-    if not enabled and server.id in _cleared:
+            unfinished = await session.scalar(select(AwgSettingsChange.id).where(
+                AwgSettingsChange.server_id == server.id,
+                AwgSettingsChange.phase.in_(("prepared", "applied")),
+            ).limit(1)) is not None
+    if not unfinished and (not nets or (not enabled and server.id in _cleared)):
         return []
     entered = False
     try:

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import asyncssh
+from fastapi import HTTPException
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -221,13 +222,13 @@ async def _xray_revoke_restart(conn, container: str, client_ids: list[str]) -> N
         return isinstance(value, str) and value in selected
 
     server = await xray._read_server(conn, container)
+    table = await xray._read_table(conn, container)
     clients = xray._client_list(server, create=True)
     clients[:] = [c for c in clients if not (isinstance(c, dict) and chosen(c.get("id")))]
     for client_id in selected:
         xray._update_extra_client(server, client_id)
     xray.ensure_stats_config(server)  # самолечение статистики при любой правке клиентов
     await xray._write_server(conn, container, server)
-    table = await xray._read_table(conn, container)
     await xray._write_table(conn, container, [e for e in table if not chosen(e.get("clientId"))])
     await xray._restart(conn, container)
 
@@ -410,8 +411,12 @@ async def expiry_once(
                     session_factory, settings, server_id, protocol,
                     [lim.id for lim in lims], key_path, unreachable, failed,
                 )
-        except Exception:  # noqa: BLE001 - занятая/плохая нода не задерживает остальные
+        except Exception as exc:  # noqa: BLE001 - занятая/плохая нода не задерживает остальные
             log.exception("ошибка отзыва истекших %s на сервере %s", protocol, server_id)
+            # 409 - нода занята другой операцией, это пройдет само. Остальное
+            # повторялось каждый проход, а владелец об этом не узнавал
+            if not (isinstance(exc, HTTPException) and exc.status_code == 409):
+                await _note_failed_group(session_factory, server_id, lims, failed)
     if revoked:
         log.info("авто-отзыв истёкших клиентов: %d", revoked)
     if failed:
@@ -420,6 +425,19 @@ async def expiry_once(
         except Exception:  # noqa: BLE001 - алерт не должен ронять проход
             log.exception("алерт о неотозванных истекших не отправлен")
     return revoked
+
+
+async def _note_failed_group(session_factory, server_id, lims, failed: dict[int, _Failed]) -> None:
+    try:
+        async with session_factory() as session:
+            server = await session.get(Server, server_id)
+    except Exception:  # noqa: BLE001 - БД недоступна, скажет следующий проход
+        return
+    if server is None:
+        return
+    entry = failed.setdefault(server_id, _Failed(server.name, server.alerts_enabled))
+    known = {limit_id for limit_id, _ in entry.items}
+    entry.items.extend((lim.id, lim.name or lim.client_id[:12]) for lim in lims if lim.id not in known)
 
 
 async def _alert_failed(session_factory, settings, failed: dict[int, _Failed], now) -> None:
@@ -433,8 +451,8 @@ async def _alert_failed(session_factory, settings, failed: dict[int, _Failed], n
     for server_id, entry in failed.items():
         if not entry.alerts_enabled:
             continue
-        fresh = [label for limit_id, label in entry.items if str(limit_id) not in deferred]
-        deferred.update((str(limit_id), today) for limit_id, _ in entry.items)
+        new = [(str(limit_id), label) for limit_id, label in entry.items if str(limit_id) not in deferred]
+        fresh = [label for _, label in new]
         if not fresh:
             continue
         if len(fresh) == 1:
@@ -445,12 +463,16 @@ async def _alert_failed(session_factory, settings, failed: dict[int, _Failed], n
             detail = alerts.t("{client}: сервер недоступен, повторю позже", client=_names(fresh))
         else:
             detail = alerts.t("{client}: отзыв не удался, повторю позже", client=_names(fresh))
-        cards.append((server_id, alerts.Card("warn", "⏳", title, detail, subject=entry.name)))
+        cards.append((server_id, [key for key, _ in new],
+                      alerts.Card("warn", "⏳", title, detail, subject=entry.name)))
+    # отметку ставим только после доставки: без канала или при сбое Telegram
+    # предупреждение повторится следующим проходом, а не пропадет
+    for server_id, keys, card in cards:
+        if await alerts.maybe_alert(session_factory, settings, card, server_id=server_id):
+            deferred.update(dict.fromkeys(keys, today))
     if deferred != marks["deferred"]:
         marks["deferred"] = deferred
         await _save_marks(session_factory, marks)
-    for server_id, card in cards:
-        await alerts.maybe_alert(session_factory, settings, card, server_id=server_id)
 
 
 async def _expire_group(session_factory, settings, server_id, protocol, limit_ids,
@@ -498,12 +520,12 @@ async def _expire_group(session_factory, settings, server_id, protocol, limit_id
             if isinstance(exc, (OSError, asyncssh.Error)):
                 unreachable.add(server_id)
     revoked = 0
-    deferred = 0
+    deferred: list[tuple[int, str]] = []
     for lim in lims:
         detail = lim.name or lim.client_id
         exc = errors.get(lim.client_id)
         if isinstance(exc, RevokeDeferred):
-            deferred += 1
+            deferred.append((lim.id, detail))
             continue
         if exc is not None:
             log.warning("истёкший %s/%s на %s не отозван, отложил: %s",
@@ -522,7 +544,12 @@ async def _expire_group(session_factory, settings, server_id, protocol, limit_id
         revoked += 1
     if deferred:
         log.info("истекшие %s на %s: не успели %d, продолжу следующим проходом",
-                 protocol, server.name, deferred)
+                 protocol, server.name, len(deferred))
+        if not revoked:
+            # Проход не отозвал никого (команда на ноде зависает): следующий
+            # кончится тем же, и без алерта клиенты работали бы бессрочно
+            entry = failed.setdefault(server_id, _Failed(server.name, server.alerts_enabled))
+            entry.items.extend(deferred)
     return revoked
 
 
@@ -558,18 +585,18 @@ async def warn_expiring(
     marks = await _load_marks(session_factory)
     # храним только актуальные отметки: продленные, истекшие и удаленные выпадают
     current: dict[str, str] = {}
+    stamps: dict[int, str] = {}
     pending: dict[int, list[ClientLimit]] = {}
     for lim in soon:
         server = servers.get(lim.server_id)
         if server is None or not server.alerts_enabled:
             continue
         key, stamp = str(lim.id), lim.expires_at.isoformat()
-        current[key] = stamp
-        if marks["warned"].get(key) != stamp:
+        if marks["warned"].get(key) == stamp:
+            current[key] = stamp
+        else:
+            stamps[lim.id] = stamp
             pending.setdefault(server.id, []).append(lim)
-    if current != marks["warned"]:
-        marks["warned"] = current
-        await _save_marks(session_factory, marks)
     warned = 0
     for server_id, lims in pending.items():
         server = servers[server_id]
@@ -591,8 +618,13 @@ async def warn_expiring(
                 ])),
                 subject=server.name,
             )
-        await alerts.maybe_alert(session_factory, settings, card, server_id=server.id)
-        warned += len(lims)
+        # как в _alert_failed: недоставленное предупреждение повторит следующий проход
+        if await alerts.maybe_alert(session_factory, settings, card, server_id=server.id):
+            current.update((str(lim.id), stamps[lim.id]) for lim in lims)
+            warned += len(lims)
+    if current != marks["warned"]:
+        marks["warned"] = current
+        await _save_marks(session_factory, marks)
     return warned
 
 

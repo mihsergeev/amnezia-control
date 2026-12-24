@@ -281,6 +281,7 @@ async def test_warn_expiring_on_sqlite(factory, monkeypatch):
 
     async def fake_alert(session_factory, settings, card, **_kwargs):
         cards.append(card)
+        return True
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
     assert await expiry.warn_expiring(factory, settings) == 1
@@ -297,6 +298,7 @@ async def test_warn_expiring_disabled_server_is_silent(factory, monkeypatch):
 
     async def fake_alert(session_factory, settings, card, **_kwargs):
         cards.append(card)
+        return True
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
     assert await expiry.warn_expiring(factory, settings) == 0
@@ -349,6 +351,7 @@ def _capture_alerts(monkeypatch):
 
     async def fake_alert(session_factory, settings, card, **_kwargs):
         cards.append(card)
+        return True
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
     return cards
@@ -580,6 +583,7 @@ async def test_failed_alerts_are_one_per_server_outside_lock_and_survive_restart
     async def fake_alert(session_factory, settings, card, **_kwargs):
         locked.append(any(lk.lock.locked() for lk in nodelock._locks.values()))
         cards.append(card)
+        return True
 
     monkeypatch.setattr(expiry.alerts, "maybe_alert", fake_alert)
 

@@ -1,5 +1,6 @@
 """Алерты о падении/восстановлении серверов (Telegram / вебхук)."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -85,6 +86,7 @@ EN = {
     "Изменен API-ключ «{name}»": "API key \"{name}\" changed",
     "Изменены каналы алертов": "Alert channels changed",
     "Выгружен сервер {name}": "Server {name} exported",
+    "Выдан ключ полного доступа к серверу {name}": "Full access key for {name} issued",
     "Выгружены профили клиентов {name}: {count}": "Client profiles of {name} exported: {count}",
     "Авто-бэкап снова проходит": "Auto-backup works again",
     "самопроверка ок": "self-test passed",
@@ -195,6 +197,11 @@ async def server_alerts_enabled(session: AsyncSession, server_id: int) -> bool:
     return bool(value)
 
 
+# потолок на весь запрос: таймаут httpx действует на каждую фазу, и канал,
+# отдающий ответ по байту, держал бы сборщик сколько угодно
+SEND_TIMEOUT = 20
+
+
 async def send_alert(cfg: dict, text: str, *, html_text: str | None = None) -> list[str]:
     """Шлёт текст во все настроенные каналы. Возвращает список ошибок (пустой = ок).
 
@@ -211,7 +218,7 @@ async def send_alert(cfg: dict, text: str, *, html_text: str | None = None) -> l
         base = (cfg.get("telegram_api") or "https://api.telegram.org").rstrip("/")
         url = f"{base}/bot{token}/sendMessage"
         try:
-            async with httpx.AsyncClient(timeout=10) as http:
+            async with asyncio.timeout(SEND_TIMEOUT), httpx.AsyncClient(timeout=10) as http:
                 payload = {
                     "chat_id": chat,
                     "text": html_text or text,
@@ -233,7 +240,7 @@ async def send_alert(cfg: dict, text: str, *, html_text: str | None = None) -> l
 
     if cfg.get("webhook"):
         try:
-            async with httpx.AsyncClient(timeout=10) as http:
+            async with asyncio.timeout(SEND_TIMEOUT), httpx.AsyncClient(timeout=10) as http:
                 r = await http.post(cfg["webhook"], json={"text": text})
                 r.raise_for_status()
         except Exception as exc:  # noqa: BLE001
@@ -248,21 +255,24 @@ async def send_alert(cfg: dict, text: str, *, html_text: str | None = None) -> l
 
 async def maybe_alert(
     session_factory, settings: Settings, card: Card, *, server_id: int | None = None
-) -> None:
+) -> bool:
     """Разовый алерт (бэкап упал, отзыв отложен, клиент скоро истекает и т.п.):
-    открывает свою сессию, шлёт если каналы настроены. Best-effort."""
+    открывает свою сессию, шлёт если каналы настроены. Best-effort. True -
+    сообщение приняли хотя бы в одном канале."""
     try:
         async with session_factory() as session:
             if (
                 server_id is not None
                 and not await server_alerts_enabled(session, server_id)
             ):
-                return
+                return False
             cfg = await settings_store.get_alert_config(session, settings)
-        if alerts_enabled(cfg):
-            await send_card(cfg, settings, card)
+        channels = bool(cfg.get("telegram_token") and cfg.get("telegram_chat")) + bool(cfg.get("webhook"))
+        if channels:
+            return len(await send_card(cfg, settings, card) or []) < channels
     except Exception:  # noqa: BLE001 — алерт не должен ронять вызывающий цикл
         log.warning("разовый алерт не отправлен", exc_info=True)
+    return False
 
 
 async def security_alert(
