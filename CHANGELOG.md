@@ -4,6 +4,42 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.111] - 2026-12-24
+
+### Security
+
+- Docker is installed on a new node from the official package repository with the signing key checked against its known fingerprint, instead of running the `get.docker.com` script as root. Supported: Debian, Ubuntu, Fedora, RHEL, CentOS Stream, Rocky, AlmaLinux, Oracle Linux and their derivatives; on other systems install Docker manually first.
+- The panel process can no longer replace the database and Caddy directories inside `/data` with links to other host directories: `/data` itself now belongs to root, the panel keeps write access to its own files.
+- Database errors no longer carry client configs into logs and API responses.
+- Issuing a full access key for a server sends a security alert.
+- `ops/acontrol_update_verify.py` refuses a release whose commit is not on `main`.
+
+### Fixed
+
+- OpenVPN: the revocation list was valid for 180 days, and after that the server refused every client. The panel now renews it in time on existing servers and issues it for 10 years. On an older OpenVPN over Cloak container the renewal restarts the container once.
+- Updating AmneziaWG as a non-root user with a restrictive umask no longer overlooks the existing server config, which could replace it and drop the clients. A full disk no longer empties config files during an update.
+- The in-place upgrade of AmneziaWG stops if clients were issued or revoked while the new image was being built, instead of restoring the old list.
+- Issuing, pausing and reissuing a client is saved together with its expiry date, note and pause record. If the panel cannot save them, the change on the node is undone, so a client no longer keeps working without its expiry date.
+- A VLESS cascade lost client traffic when the entry server had `net.ipv4.conf.all.src_valid_mark=1`, which `wg-quick` and Tailscale enable. Existing cascade entries get the corrected routing rule automatically, without interrupting clients.
+- Reinstalling a VLESS cascade also updates Xray on its exit server; the exit used to stay on the version it was created with.
+- An AmneziaWG 2.0 container upgraded to 3.1 in place can be reinstalled again; the panel treated it as foreign and even offered to adopt it, which would have replaced the engine with 2.0 and disconnected its clients.
+- A failed image build of native WireGuard or OpenVPN is shown as an error and sends an alert; it used to stay "in progress" forever.
+- One node returning impossible counters no longer stops monitoring and alerts for all servers.
+- Expiry alerts and the host watchdog alert are repeated until a channel accepts them. A node where the revoke keeps failing is reported once a day.
+- An AWG settings change interrupted by a restart is finished even when torrent blocking is off.
+- Opening a port in firewalld no longer reloads it, which dropped runtime rules added by other software.
+- OpenVPN over Cloak is reported as installed only when both OpenVPN and Cloak are running.
+- Password confirmation works with non-Latin passwords for server transfer, backups and client archives.
+- Server limits, client labels, the egress check and cascade creation no longer fail with 504 while they wait for a busy node.
+- OpenVPN extra directives accept `topology`, `disable-dco`, `allow-recursive-routing`, host names in `route` and trailing comments.
+- The client list is refreshed after an issue or reissue that ended with an error, a note is not lost when saving fails, menus stay within the screen, and node errors are shown in the interface language.
+
+### Changed
+
+- Xray 26.12.22 on Xray nodes and cascade exits. Cascade configs use the flat VLESS settings that this version requires; existing nodes are offered the update.
+- AmneziaWG 3.1 is built from `amneziawg-go` v3.1.20261221.
+- Updated Python base image and backend libraries.
+
 ## [0.84.110] - 2026-12-21
 
 ### Security
