@@ -19,7 +19,7 @@ import shlex
 import asyncssh
 import httpx
 
-from app import awg, docker_install, registry_pull
+from app import awg, docker_install, image_build, registry_pull
 
 BASE_REPO = "amneziavpn/amneziawg-go"
 # Известный рабочий digest базового образа. НОВЫЕ развёртывания (deploy/adopt)
@@ -172,11 +172,11 @@ def _dockerfile_v3() -> str:
         f"ARG AWG_GO_IMAGE={_V3_GO_IMAGE}\n"
         f"ARG AWG_ALPINE_IMAGE={_V3_TOOLS_IMAGE}\n"
         "FROM ${AWG_GO_IMAGE} AS go-build\n"
-        f"RUN apk add --no-cache {_V3_GO_PKGS}\n"
+        f"RUN {image_build.apk_add(_V3_GO_PKGS)}\n"
         f"RUN {_V3_GO_MAKE}\n"
         "\n"
         "FROM ${AWG_ALPINE_IMAGE} AS tools-build\n"
-        f"RUN apk add --no-cache {_V3_TOOLS_PKGS}\n"
+        f"RUN {image_build.apk_add(_V3_TOOLS_PKGS)}\n"
         f"RUN {_V3_TOOLS_MAKE}\n"
         "\n"
         + _dockerfile_v3_final(
@@ -198,7 +198,7 @@ def _dockerfile_v3_prebuilt() -> str:
 def _dockerfile_v3_final(go_src: str, awg_src: str, quick_src: str) -> str:
     return (
         "FROM ${AWG_ALPINE_IMAGE}\n"
-        "RUN apk add --no-cache bash iptables iproute2 openresolv\n"
+        f"RUN {image_build.apk_add('bash iptables iproute2 openresolv')}\n"
         f"COPY {go_src} /usr/bin/amneziawg-go\n"
         f"COPY {awg_src} /usr/bin/awg\n"
         f"COPY {quick_src} /usr/bin/awg-quick\n"
@@ -234,9 +234,13 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
     (поймано на Ubuntu 20.04 с Docker 19.03 и с 20.10.1). Поэтому проба: make в
     Alpine под обычным seccomp, секунды две.
     """
-    check = "[ ${PIPESTATUS[0]} -eq 0 ] || { echo DEPLOY_ERROR; exit 1; }"
+    check = (
+        "case ${PIPESTATUS[0]} in 0) ;; "
+        f'124|137) echo "DEPLOY_ERROR: {image_build.TIMED_OUT}"; exit 1 ;; '
+        "*) echo DEPLOY_ERROR; exit 1 ;; esac"
+    )
     seccomp_test = (
-        "apk add --no-cache make >/dev/null 2>&1 || exit 70; "
+        f"{image_build.apk_add('make')} >/dev/null 2>&1 || exit 70; "
         'printf "all:\\n\\t@true && true\\n" > /tmp/m || exit 72; '
         'if output=$(LC_ALL=C make -s -f /tmp/m 2>&1); then exit 0; fi; '
         'case "$output" in *"/bin/sh: Operation not permitted"*) exit 71;; esac; '
@@ -247,7 +251,8 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
     if probe:
         docker_run += ' --name "$BUILDER" --label "$BUILDER_LABEL"'
     run = docker_run + ' --security-opt seccomp=unconfined -v "$BIN":/res'
-    build = 'sudo docker build --force-rm' if probe else 'sudo docker build'
+    # the probe worker already has a deadline of its own
+    build = 'sudo docker build --force-rm' if probe else image_build.DOCKER_BUILD
     # The probe worker has a separate overall deadline for downloading and building.
     pull = "ac_image_pull 45 45 0" if probe else "ac_image_pull 120 45 40"
     registries = "Docker Hub, Amazon ECR Public (IPv4) или mirror.gcr.io"
@@ -257,11 +262,11 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
     )
     want = f"go={AWG3_GO_TAG} tools={AWG3_TOOLS_TAG}"
     go = (
-        f"apk add --no-cache {_V3_GO_PKGS} >/dev/null && {_V3_GO_MAKE} "
+        f"{image_build.apk_add(_V3_GO_PKGS)} >/dev/null && {_V3_GO_MAKE} "
         "&& cp /src/amneziawg-go /res/"
     )
     tools = (
-        f"apk add --no-cache {_V3_TOOLS_PKGS} >/dev/null && {_V3_TOOLS_MAKE} "
+        f"{image_build.apk_add(_V3_TOOLS_PKGS)} >/dev/null && {_V3_TOOLS_MAKE} "
         "&& cp /out/usr/bin/awg /out/usr/bin/awg-quick /res/"
     )
     preserve_previous = [] if probe else [
@@ -303,7 +308,7 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
         "  fi",
         f'  echo {_b64(_dockerfile_v3_prebuilt())} | base64 -d '
         '| sudo tee "$BUILD/Dockerfile.prebuilt" >/dev/null',
-        '  sudo docker build --force-rm --build-arg AWG_ALPINE_IMAGE="$ALPINE_IMAGE" '
+        f'  {image_build.DOCKER_BUILD} --force-rm --build-arg AWG_ALPINE_IMAGE="$ALPINE_IMAGE" '
         '-f "$BUILD/Dockerfile.prebuilt" -t "$IMG" "$BUILD" '
         f"2>&1 | tail -{tail}; {check}",
         "else",
@@ -578,7 +583,7 @@ def build_script(
         # `| tail` маскирует код возврата build → без проверки PIPESTATUS битая
         # сборка прошла бы дальше к rm+run (снос рабочего контейнера ради
         # несобравшегося образа). Прерываемся ДО удаления контейнера.
-        'sudo docker build -t $IMG "$BUILD" 2>&1 | tail -3; '
+        f'{image_build.DOCKER_BUILD} -t $IMG "$BUILD" 2>&1 | tail -3; '
         '[ ${PIPESTATUS[0]} -eq 0 ] || { echo DEPLOY_ERROR; exit 1; }',
         # запоминаем точный digest базового образа, на котором собрались, — детект
         # версий читает этот маркер (не зависит от того, пином или тегом тянули).

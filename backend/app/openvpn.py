@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from app import docker_install
+from app import docker_install, image_build
 
 OVPN_DIR = "/opt/amnezia/openvpn"
 CCD_DIR = f"{OVPN_DIR}/ccd"  # client-config-dir: файл ccd/<CN> с `disable` = пауза
@@ -617,11 +617,11 @@ async def resume_client(conn, container, client_id: str) -> None:
 
 # Свой Alpine-образ: openvpn + easy-rsa + shadowsocks-rust(ssserver) + ck-server
 # (Cloak). ifconfig — из net-tools, killall — из psmisc.
-_OVPN_DOCKERFILE = """FROM alpine:3.25
+_OVPN_DOCKERFILE = f"""FROM alpine:3.25
 LABEL maintainer="AmneziaVPN"
-RUN apk add --no-cache openvpn easy-rsa iptables ip6tables net-tools psmisc \\
-  dumb-init shadowsocks-rust openssl bash curl ca-certificates jq
-RUN curl -fsSL -o /usr/local/bin/ck-server \\
+RUN {image_build.apk_add("openvpn easy-rsa iptables ip6tables net-tools psmisc "
+                         "dumb-init shadowsocks-rust openssl bash curl ca-certificates jq")}
+RUN curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 -o /usr/local/bin/ck-server \\
   https://github.com/cbeuw/Cloak/releases/download/v2.12.0/ck-server-linux-amd64-v2.12.0 \\
   && echo 'f2bea92c99195ac26cd5749e80d07339d5582c103f73934b414150c6070dae4e  /usr/local/bin/ck-server' | sha256sum -c - \\
   && chmod +x /usr/local/bin/ck-server
@@ -882,8 +882,8 @@ def build_deploy_script(
         'log "[3/6] docker build"',
         # `| tail` маскирует код build → проверяем PIPESTATUS, иначе битая сборка
         # прошла бы к rm+run (снос рабочего контейнера ради несобравшегося образа)
-        'sudo docker build -t "$IMG" "$BUILD" 2>&1 | tail -3',
-        '[ ${PIPESTATUS[0]} -eq 0 ] || fail build',
+        f'{image_build.DOCKER_BUILD} -t "$IMG" "$BUILD" 2>&1 | tail -3',
+        f'case ${{PIPESTATUS[0]}} in 0) ;; 124|137) fail "{image_build.TIMED_OUT}" ;; *) fail build ;; esac',
         "",
         'log "[4/6] конфиг (PKI + Cloak + shadowsocks)"',
         # КРИТИЧНО: вытащить PKI/конфиг из ЖИВОГО контейнера на хост ДО guard.

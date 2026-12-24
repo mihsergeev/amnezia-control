@@ -19,7 +19,7 @@ log = logging.getLogger("acontrol.deploywatch")
 _tasks: set[asyncio.Task] = set()
 
 _POLL_SECONDS = 20
-_MAX_POLLS = 18  # ~6 минут — с запасом на сборку образа
+_MAX_POLLS = 90  # 30 минут: загрузка образов и предел сборки (image_build.BUILD_MINUTES)
 
 
 async def _watch(

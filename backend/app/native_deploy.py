@@ -6,7 +6,7 @@ import secrets
 import shlex
 from dataclasses import dataclass
 
-from app import awg
+from app import awg, image_build
 
 LABEL = "org.amnezia.control.native"
 
@@ -34,12 +34,12 @@ SPECS = {
                            1194, "10.84.0.0/24", "tun0", "/opt/amnezia/openvpn"),
 }
 
-WG_DOCKERFILE = """FROM alpine:3.25
-RUN apk add --no-cache wireguard-go wireguard-tools iproute2 iptables bash dumb-init curl
+WG_DOCKERFILE = f"""FROM alpine:3.25
+RUN {image_build.apk_add('wireguard-go wireguard-tools iproute2 iptables bash dumb-init curl')}
 ENTRYPOINT ["dumb-init","/bin/sh","/entrypoint.sh"]
 """
-OVPN_DOCKERFILE = """FROM alpine:3.25
-RUN apk add --no-cache openvpn easy-rsa openssl iproute2 iptables dumb-init socat curl
+OVPN_DOCKERFILE = f"""FROM alpine:3.25
+RUN {image_build.apk_add('openvpn easy-rsa openssl iproute2 iptables dumb-init socat curl')}
 RUN ln -s /run/openvpn/status.log /openvpn-status.log
 ENTRYPOINT ["dumb-init","/bin/sh","/entrypoint.sh"]
 """
@@ -167,7 +167,8 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
              'cleanup(){ rm -rf "$BUILD"; if [ -n "$STAGE" ]; then case "$STAGE" in "$D"/.initial.*) sudo rm -rf "$STAGE" ;; esac; fi; }; trap cleanup EXIT',
              _put("$BUILD/Dockerfile", dockerfile),
              'echo "docker build"',
-             f'sudo docker build --pull -q -t "$IMAGE" "$BUILD" >/dev/null',
+             f'{image_build.DOCKER_BUILD} --pull -q -t "$IMAGE" "$BUILD" >/dev/null '
+             f'|| {{ [ $? -ne 124 ] || fail "{image_build.TIMED_OUT}"; false; }}',
              'if sudo test -f ' + shlex.quote(spec.script) + '; then sudo cp ' + shlex.quote(spec.script) + ' "$D/start.previous"; fi',
              _put(spec.script, start, "755"),
              'if ! sudo test -f "$A/native.json"; then',

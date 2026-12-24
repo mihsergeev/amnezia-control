@@ -25,17 +25,32 @@ docker() {
       case "$3" in
         *'.State.Running'*) [ "$FAULT" != missing ] && echo true;;
         *'.HostConfig.NetworkMode'*) if [ "$FAULT" = network ]; then echo custom; else echo default; fi;;
-        *'.HostConfig.PortBindings'*) echo '19443/tcp|192.0.2.2|18443';;
+        *'.HostConfig.PortBindings'*)
+          case "$FAULT" in
+            both-families) printf '%s\n' '19443/tcp|0.0.0.0|18443' '19443/tcp|::|18443';;
+            two-addresses) printf '%s\n' '19443/tcp|192.0.2.2|18443' '19443/tcp|::|18443';;
+            two-ports) printf '%s\n' '19443/tcp|0.0.0.0|18443' '19443/tcp|::|18444';;
+            *) echo '19443/tcp|192.0.2.2|18443';;
+          esac;;
         *'.Mounts'*)
           echo "$D $D bind true"
           if [ "$FAULT" = mounts ]; then echo '/lab/tls /certs bind false'; fi;;
         *'.State.Status'*) echo 'running|0';;
         *'with index .NetworkSettings.Networks'*) echo '172.17.0.2';;
-        *'.NetworkSettings.Networks'*) echo bridge;;
+        *'.NetworkSettings.Networks'*)
+          case "$FAULT" in
+            dns-network|dns-connect) printf '%s\n' amnezia-dns-net bridge '';;
+            other-network) printf '%s\n' bridge custom '';;
+            *) echo bridge;;
+          esac;;
         *) return 99;;
       esac;;
     'ps --filter') :;;
-    'build --build-arg') [ "$FAULT" != build ];;
+    'build --build-arg')
+      [ "$FAULT" != build-timeout ] || return 124
+      [ "$FAULT" != build ];;
+    'network connect')
+      [ "$3 $4" = 'amnezia-dns-net amnezia-xray' ] && [ -e "$TEST_DIR/next" ] && [ "$FAULT" != dns-connect ];;
     'run --rm')
       case "$*" in
         *'--entrypoint jq'*) echo 19443;;
@@ -46,7 +61,8 @@ docker() {
     'rename amnezia-xray-previous-'*) printf '%s\n' "$3" > "$TEST_DIR/old-name";;
     'stop amnezia-xray-previous-'*) rm "$TEST_DIR/old-running";;
     'run -d')
-      [[ "$*" == *'192.0.2.2:18443:19443/tcp'* ]] || return 99
+      if [ "$FAULT" = both-families ]; then [[ "$*" == *' -p 18443:19443/tcp '* ]] || return 99
+      else [[ "$*" == *' -p 192.0.2.2:18443:19443/tcp '* ]] || return 99; fi
       [[ "$*" == *'--tmpfs /run/acontrol:rw,noexec,nosuid,nodev,mode=0700,size=1m'* ]] || return 99
       cmp -s "$D/server.json" "$TEST_DIR/candidate" || return 99
       while [ "$1" != --cidfile ]; do shift; done
@@ -69,7 +85,9 @@ docker() {
   esac
 }
 sleep() { if [ "$FAULT" = interrupted ]; then kill -TERM "$$"; fi; }
-timeout() { echo host-probe >> "$TEST_DIR/calls"; }
+timeout() {
+  if [ "$1" = --foreground ]; then shift 3; "$@"; else echo host-probe >> "$TEST_DIR/calls"; fi
+}
 '''
 
 
@@ -81,6 +99,7 @@ def _bash_path(path):
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required")
 @pytest.mark.parametrize("fault", [
     "missing", "network", "mounts", "build", "config-test", "stale", "run", "listen", "management", "interrupted", "none",
+    "both-families", "two-addresses", "two-ports", "dns-network", "dns-connect", "other-network", "build-timeout",
 ])
 def test_xray_upgrade_keeps_original_config_until_replacement_is_ready(tmp_path, fault):
     config_dir = tmp_path / "config"
@@ -111,12 +130,15 @@ def test_xray_upgrade_keeps_original_config_until_replacement_is_ready(tmp_path,
     output = result.stdout.decode(errors="replace")
     calls = (tmp_path / "calls").read_text()
     assert "firewall-change" not in calls
-    if fault in {"missing", "network", "mounts"}:
+    if fault in {"missing", "network", "mounts", "two-addresses", "two-ports", "other-network"}:
         assert "docker build" not in calls
         assert "docker rename" not in calls
     assert not staged.exists(), (output, result.stderr)
     assert not list(config_dir.glob(".server-*"))
-    if fault == "none":
+    assert ("network connect" in calls) == (fault in {"dns-network", "dns-connect"})
+    if fault == "build-timeout":
+        assert "не уложилась" in output
+    if fault in {"none", "both-families", "dns-network"}:
         assert result.returncode == 0 and "DEPLOY_DONE" in output, (output, result.stderr)
         assert server.read_bytes() == candidate
         assert not (tmp_path / "old-name").exists()

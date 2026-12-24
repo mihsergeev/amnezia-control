@@ -40,6 +40,7 @@ record() { printf '%s\n' "$*" >> "$TEST_DIR/calls"; }
 local_image() { grep -Fxq -- "$1" "$TEST_DIR/images"; }
 
 timeout() {
+    case "$1" in 120|240) shift; "$@"; return ;; esac  # apk inside the container
     [ "$1" = --foreground ] || return 98
     if [ "$6" = pull ]; then record timeout "$@"; fi
     shift 3
@@ -116,6 +117,7 @@ docker() {
                 fi
                 shift
             done
+            [ "$TEST_FAULT" != slow ] || return 124
             ;;
         *) record "unexpected docker command $*"; return 98 ;;
     esac
@@ -264,6 +266,13 @@ def test_unrelated_seccomp_probe_failure_does_not_compile_unconfined(run_build, 
     assert result.returncode != 0 and f"DEPLOY_ERROR: {message}" in result.stderr.decode()
     assert not any(line.startswith("build ") or "seccomp=unconfined" in line for line in calls)
     assert ("make" in calls) == (fault == "make")
+
+
+def test_build_that_never_ends_is_reported(run_build):
+    result, calls = run_build(fault="slow")
+    assert result.returncode == 1
+    assert "DEPLOY_ERROR: сборка образа не уложилась" in result.stdout.decode()
+    assert any(line.startswith("build ") for line in calls)
 
 
 @pytest.mark.parametrize("context,cached_binaries", [("deploy", False), ("probe", False), ("deploy", True)])

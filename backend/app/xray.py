@@ -28,7 +28,7 @@ from urllib.parse import quote
 import asyncssh
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from app import docker_install
+from app import docker_install, image_build
 
 # Версия xray-core, которую ставит панель: установка, обновление и переустановка.
 # Закреплена, а не releases/latest. В 26.10.31 MPTCP выключен по умолчанию
@@ -53,6 +53,8 @@ MANAGEMENT_API_SOCKET = f"{MANAGEMENT_API_DIR}/xray-api.sock"
 MANAGEMENT_API_LISTEN = f"{MANAGEMENT_API_SOCKET},0600"
 STATS_QUERY_TIMEOUT = 5
 _DOCKER = 'DOCKER=$({ [ -w /var/run/docker.sock ] || [ -w /run/docker.sock ]; } && echo docker || echo "sudo -n docker"); '
+# created by the Amnezia app for amnezia-dns
+DNS_NETWORK = "amnezia-dns-net"
 _BINDINGS_FORMAT = r'{{range $k, $v := .HostConfig.PortBindings}}{{range $v}}{{printf "%s|%s|%s\n" $k .HostIp .HostPort}}{{end}}{{end}}'
 
 
@@ -121,7 +123,11 @@ async def deployment_bind_ip(conn: asyncssh.SSHClientConnection, port: int) -> s
         check=False,
     )
     if result.exit_status == 0:
-        binding = re.fullmatch(r"[0-9]+/tcp\|([^|\s]*)\|([0-9]+)", (result.stdout or "").strip())
+        lines = (result.stdout or "").split()
+        if len(lines) == 2 and {line.split("|")[1] for line in lines if line.count("|") == 2} == {"0.0.0.0", "::"}:
+            # 0.0.0.0 and :: on one port: published on all addresses
+            lines = list({re.sub(r"\|.*\|", "||", line) for line in lines})
+        binding = re.fullmatch(r"[0-9]+/tcp\|([^|\s]*)\|([0-9]+)", "\n".join(lines))
         if binding and int(binding[2]) == port:
             return binding[1]
     return None
@@ -846,8 +852,8 @@ async def revoke_client(
 _XRAY_DOCKERFILE = """FROM alpine:3.25
 LABEL maintainer="AmneziaVPN"
 ARG XRAY_RELEASE="v26.12.22"
-RUN apk add --no-cache curl unzip bash openssl netcat-openbsd dumb-init rng-tools xz jq
-RUN apk --update upgrade --no-cache
+RUN """ + image_build.apk_add(
+    "curl unzip bash openssl netcat-openbsd dumb-init rng-tools xz jq", upgrade=True) + """
 RUN mkdir -p /opt/amnezia/xray
 RUN curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \\
   https://github.com/XTLS/Xray-core/releases/download/${XRAY_RELEASE}/Xray-linux-64.zip -o /root/xray.zip \\
@@ -953,6 +959,7 @@ trap 'fail "Xray deployment interrupted"' HUP INT TERM
 # У контейнера с нестандартной публикацией не меняем ни внешний порт,
 # ни порт VLESS внутри, ни адрес привязки.
 BIND=
+DNS_NET=
 EXISTING=$(sudo docker inspect -f '{{{{.State.Running}}}}' "$C" 2>/dev/null) || EXISTING=
 if [ {int(preserve_port)} -eq 1 ] && [ -z "$EXISTING" ]; then
   fail "Xray container changed during update. Retry the update."
@@ -964,10 +971,21 @@ if [ -n "$EXISTING" ]; then
     default|bridge) ;;
     *) fail "Unsupported Xray network mode. The existing container was kept." ;;
   esac
-  [ -z "$NETWORKS" ] || [ "$NETWORKS" = bridge ] || fail "Unsupported Xray networks. The existing container was kept."
+  # the Amnezia app also joins its containers to the network of its DNS server
+  case "$NETWORKS" in
+    ''|bridge) ;;
+    {DNS_NETWORK}$'\\n'bridge) DNS_NET={DNS_NETWORK} ;;
+    *) fail "Unsupported Xray networks. The existing container was kept." ;;
+  esac
   MOUNT=$(sudo docker inspect -f '{{{{range .Mounts}}}}{{{{println .Source .Destination .Type .RW}}}}{{{{end}}}}' "$C") || fail "could not read existing mounts"
   [ -z "$MOUNT" ] || [ "$MOUNT" = "$D $D bind true" ] || fail "Unsupported Xray mounts. The existing container was kept."
   BINDING=$(sudo docker inspect -f {shlex.quote(_BINDINGS_FORMAT)} "$C") || fail "could not read existing port bindings"
+  # 0.0.0.0 and :: on one port is the same as publishing on all addresses
+  if [[ "$BINDING" =~ ^([0-9]+)/tcp\\|(0\\.0\\.0\\.0|::)\\|([0-9]+)$'\\n'([0-9]+)/tcp\\|(0\\.0\\.0\\.0|::)\\|([0-9]+)$ ]] \\
+    && [ "${{BASH_REMATCH[2]}}" != "${{BASH_REMATCH[5]}}" ] \\
+    && [ "${{BASH_REMATCH[1]}}|${{BASH_REMATCH[3]}}" = "${{BASH_REMATCH[4]}}|${{BASH_REMATCH[6]}}" ]; then
+    BINDING="${{BASH_REMATCH[1]}}/tcp||${{BASH_REMATCH[3]}}"
+  fi
   [[ "$BINDING" =~ ^([0-9]+)/tcp\\|([^\\|[:space:]]*)\\|([0-9]+)$ ]] || fail "Unsupported Xray port bindings. The existing container was kept."
   INBOUND_PORT=${{BASH_REMATCH[1]}}
   BIND=${{BASH_REMATCH[2]}}
@@ -995,8 +1013,8 @@ sudo mkdir -p "$BUILD" "$D" || fail mkdir
 echo {dockerfile_b64} | base64 -d | sudo tee "$BUILD/Dockerfile" >/dev/null || fail dockerfile
 
 log "[3/5] docker build (xray {xray_release})"
-sudo docker build --build-arg XRAY_RELEASE={xray_release} -t "$IMG" "$BUILD" 2>&1 | tail -3
-[ ${{PIPESTATUS[0]}} -eq 0 ] || fail build
+{image_build.DOCKER_BUILD} --build-arg XRAY_RELEASE={xray_release} -t "$IMG" "$BUILD" 2>&1 | tail -3
+case ${{PIPESTATUS[0]}} in 0) ;; 124|137) fail "{image_build.TIMED_OUT}" ;; *) fail build ;; esac
 
 log "[4/5] конфиг"
 WORK=$(mktemp -d) || fail "could not create Xray working directory"
@@ -1108,6 +1126,9 @@ sudo docker run -d --name "$C" --cidfile "$WORK/container-id" --restart always -
   -v "$D":/opt/amnezia/xray \\
   --entrypoint sh "$IMG" -c "xray -config /opt/amnezia/xray/server.json" >/dev/null \\
   || fail run
+if [ -n "$DNS_NET" ]; then
+  sudo docker network connect "$DNS_NET" "$C" >/dev/null || fail "could not reconnect Xray to $DNS_NET"
+fi
 sleep 4
 STATE=$(sudo docker inspect -f '{{{{.State.Status}}}}|{{{{.RestartCount}}}}' "$C")
 CONTAINER_IP=$(sudo docker inspect -f '{{{{with index .NetworkSettings.Networks "bridge"}}}}{{{{.IPAddress}}}}{{{{end}}}}' "$C")
