@@ -40,7 +40,7 @@ export function ShareServicesModal({ onClose, onUnauthorized }: Props) {
       .then(setServices)
       .catch((err) => {
         if (err instanceof ApiError && err.status === 401) onUnauthorized()
-        else setError(err instanceof Error ? err.message : t('Ошибка'))
+        else setError(err instanceof Error ? t(err.message) : t('Ошибка'))
       })
       .finally(() => setLoading(false))
   }, [onUnauthorized, t])
@@ -54,7 +54,7 @@ export function ShareServicesModal({ onClose, onUnauthorized }: Props) {
       return true
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) onUnauthorized()
-      setError(err instanceof Error ? err.message : t('Ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Ошибка'))
       return false
     } finally {
       setBusy(false)

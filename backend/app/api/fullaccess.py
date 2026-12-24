@@ -1,7 +1,8 @@
 import asyncssh
 from fastapi import APIRouter, HTTPException, Request, status
 
-from app import audit, awg, fullaccess, sshops, stepup
+from app import alerts, audit, awg, fullaccess, sshops, stepup
+from app.clientip import client_ip
 from app.conflict import conflict
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -89,6 +90,11 @@ async def export_full_access(
         container_names=containers, awg2_config=awg2_config,
     )
     await audit.record(session, user.username, "fullaccess_export", server.name)
+    await alerts.security_alert(
+        session, get_settings(),
+        alerts.Card("warn", "🗝", alerts.t("Выдан ключ полного доступа к серверу {name}", name=server.name),
+                    alerts.t("{user} с {ip}", user=user.username, ip=client_ip(request))),
+    )
     return FullAccessOut(config=link, ssh_user=server.ssh_user)
 
 

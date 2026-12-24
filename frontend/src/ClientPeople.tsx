@@ -81,7 +81,7 @@ export function ClientGroupingBar({ serverId, protocol, clients, sel, onDone, on
     } catch (err) {
       if (!alive.current) return
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
-      setError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     } finally { lock.current = false; if (alive.current) setBusy(false) }
   }
   if (!n) return null

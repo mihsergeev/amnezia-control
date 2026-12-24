@@ -744,7 +744,7 @@ export function ServersPage({ onUnauthorized }: Props) {
         onUnauthorized()
         return
       }
-      setError(err instanceof Error ? err.message : translate('Неизвестная ошибка'))
+      setError(err instanceof Error ? translate(err.message) : translate('Неизвестная ошибка'))
     },
     [onUnauthorized],
   )
@@ -965,7 +965,7 @@ export function ServersPage({ onUnauthorized }: Props) {
         await bootstrapCreated(hostKeyConfirm.server, hostKeyConfirm.fingerprint)
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) onUnauthorized()
-        else setFormError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+        else setFormError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
       } finally {
         setBusy(false)
         setBusyLabel('Сохранить')
@@ -1071,7 +1071,7 @@ export function ServersPage({ onUnauthorized }: Props) {
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) onUnauthorized()
-      else setFormError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      else setFormError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     } finally {
       setBusy(false)
       setBusyLabel('Сохранить')
@@ -1097,7 +1097,7 @@ export function ServersPage({ onUnauthorized }: Props) {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
       await load()
-      if (fromEditor) setFormError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      if (fromEditor) setFormError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
       else handleError(err)
     } finally {
       setBusy(false)
@@ -1121,7 +1121,7 @@ export function ServersPage({ onUnauthorized }: Props) {
       setNotice(warning ? t(warning) : t('Настройка SSH завершена восстановлением.'))
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
-      setAbandonError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      setAbandonError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     } finally {
       setBusy(false)
     }

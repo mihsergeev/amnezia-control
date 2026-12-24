@@ -8,6 +8,8 @@
 X-Confirm-OTP (так его передают ручки, у которых тело занято или задано без
 поля кода)."""
 
+from urllib.parse import unquote
+
 from fastapi import HTTPException, Request, status
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_object_session
@@ -19,6 +21,16 @@ from app.security import averify_password
 
 # машиночитаемый признак для фронта: показать поле кода 2FA
 OTP_HEADER = {"X-Need-OTP": "1"}
+
+
+def header_password(request: Request) -> str:
+    """Пароль из X-Confirm-Password. В заголовке допустим только Latin-1, поэтому
+    пароль с кириллицей браузер отправить не мог: фронт шлет его в
+    percent-encoding с признаком X-Confirm-Encoding, остальные - как раньше."""
+    value = request.headers.get("x-confirm-password", "")
+    if request.headers.get("x-confirm-encoding", "") == "percent":
+        return unquote(value)
+    return value
 
 
 def _key(request: Request) -> str:

@@ -58,7 +58,7 @@ export function ClientSearchPage({ onUnauthorized }: Props) {
   const handleError = useCallback(
     (err: unknown) => {
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
-      setError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     },
     [onUnauthorized, t],
   )

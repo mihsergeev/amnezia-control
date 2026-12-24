@@ -410,9 +410,13 @@ async def remove_authorized_key(
         'f="$HOME/.ssh/authorized_keys"; t="$f.acontrol.tmp"; '
         f'if [ -f "$f" ]; then grep -vF {quoted} "$f" > "$t" 2>/dev/null; '
         'if [ $? -le 1 ] && chmod 600 "$t"; then mv -f "$t" "$f"; '
-        'else rm -f "$t"; fi; fi'
+        'else rm -f "$t"; fi; '
+        f'if grep -qF {quoted} "$f"; then echo ACONTROL_KEY_KEPT; fi; fi'
     )
-    await conn.run(cmd, check=False)
+    result = await conn.run(cmd, check=False)
+    if "ACONTROL_KEY_KEPT" in (getattr(result, "stdout", "") or ""):
+        # chattr +i, полный диск: раньше панель все равно сообщала "ключ убран"
+        raise OSError("строка с ключом осталась в authorized_keys")
 
 
 def _sh_quote(s: str) -> str:

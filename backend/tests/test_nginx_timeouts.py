@@ -51,7 +51,9 @@ def test_other_node_lock_operations_wait_for_the_node_lock() -> None:
         "/api/servers/7/openvpn/diagnostics",
         "/api/servers/7/protocols/awg/remove", "/api/servers/7/protocols/openvpn-native/rename",
         "/api/cascades/probe", "/api/cascades/7/install", "/api/cascades/7/check",
-        "/api/cascades/entry-recovery/7",
+        "/api/cascades/entry-recovery/7", "/api/cascades",
+        "/api/servers/7/limit", "/api/servers/7/egress-check",
+        "/api/servers/7/client-metadata", "/api/servers/7/client-metadata/bulk",
     ):
         assert long.fullmatch(path), path
 

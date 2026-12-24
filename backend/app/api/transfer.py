@@ -183,7 +183,7 @@ async def export_server(
 
     В файле приватные ключи всех клиентов сервера, поэтому нужен пароль (и код
     2FA): заголовками X-Confirm-Password и X-Confirm-OTP, как у восстановления."""
-    await stepup.verify(user, request.headers.get("x-confirm-password", ""), request)
+    await stepup.verify(user, stepup.header_password(request), request)
     server, payload = await _export_payload(server_id, session, history)
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode()
 

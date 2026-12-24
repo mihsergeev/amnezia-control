@@ -33,7 +33,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
       .then((s) => setEnabled(s.enabled))
       .catch((err) => {
         if (err instanceof ApiError && err.status === 401) onUnauthorized()
-        else setError(err instanceof Error ? err.message : t('Ошибка'))
+        else setError(err instanceof Error ? t(err.message) : t('Ошибка'))
       })
   }, [onUnauthorized, t])
 
@@ -58,7 +58,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
       setSetup(await setup2FA(password))
       setOtp('')
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('Ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Ошибка'))
     } finally {
       setBusy(false)
     }
@@ -74,7 +74,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
       setOtp('')
       setPassword('')
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('Неверный код'))
+      setError(err instanceof Error ? t(err.message) : t('Неверный код'))
     } finally {
       setBusy(false)
     }
@@ -89,7 +89,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
       setOtp('')
       setPassword('')
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('Неверный код'))
+      setError(err instanceof Error ? t(err.message) : t('Неверный код'))
     } finally {
       setBusy(false)
     }

@@ -49,7 +49,7 @@ export function EgressCheckModal({ server, onClose, onChecked, onUnauthorized }:
           onUnauthorized()
           return
         }
-        setError(err instanceof Error ? err.message : t('Ошибка'))
+        setError(err instanceof Error ? t(err.message) : t('Ошибка'))
       })
       .finally(() => {
         if (!alive) return

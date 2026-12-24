@@ -57,7 +57,7 @@ export function StepUpModal(props: Props) {
             if (props.requiredOtp) await props.onSubmit(password, otp)
             else await withStepUpOtp(otp, () => setNeedOtp(true), () => props.onSubmit(password))
           } catch (err) {
-            setError(err instanceof Error ? err.message : t('Ошибка'))
+            setError(err instanceof Error ? t(err.message) : t('Ошибка'))
             // код одноразовый: после неудачи нужен новый
             setOtp('')
           } finally {

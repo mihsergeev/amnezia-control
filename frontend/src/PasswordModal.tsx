@@ -34,7 +34,7 @@ export function PasswordModal({ onClose, onUnauthorized }: Props) {
         onUnauthorized()
         return
       }
-      setError(err instanceof Error ? err.message : t('Ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Ошибка'))
     } finally {
       setBusy(false)
     }

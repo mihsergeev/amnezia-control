@@ -282,12 +282,18 @@ async def _xray_profiles(server, ids):
 
 
 @router.post("/export")
-@nodelock.operation()
 async def export(server_id: int, protocol: ExportProtocol, body: ExportRequest, request: Request,
                  user: CurrentUser, session: SessionDep) -> Response:
     """В архиве приватные ключи выбранных клиентов, поэтому нужен пароль (и код
     2FA): заголовками X-Confirm-Password и X-Confirm-OTP, как у выгрузки сервера."""
-    await stepup.verify(user, request.headers.get("x-confirm-password", ""), request)
+    # до блокировки ноды: в очереди к занятой ноде код 2FA успевал устареть
+    await stepup.verify(user, stepup.header_password(request), request)
+    async with nodelock.hold(protocol, server_id):
+        return await _export(server_id, protocol, body, request, user, session)
+
+
+async def _export(server_id: int, protocol: str, body: ExportRequest, request: Request,
+                  user: CurrentUser, session: SessionDep) -> Response:
     server = await _server(session, server_id, protocol)
     try:
         async with _EXPORT_SLOTS:

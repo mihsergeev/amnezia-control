@@ -1,3 +1,4 @@
+import { passwordHeaders } from './passwordHeaders'
 import { translate } from './i18n'
 import { downloadResponse } from './download'
 import type { LogoTheme } from './logoAdapt'
@@ -431,7 +432,7 @@ export async function restoreBackup(
       access_token?: string
     }>(await stepUpFetch('/api/backup/restore', {
       method: 'POST',
-      headers: { 'X-Confirm-Password': password },
+      headers: passwordHeaders(password),
       body: file,
     }, false)),
     (r) => { if (r?.access_token) setToken(r.access_token) },
@@ -464,7 +465,7 @@ export async function exportServer(
   password: string,
 ): Promise<void> {
   const res = await stepUpFetch(`/api/servers/${id}/export?history=${history}`, {
-    headers: { 'X-Confirm-Password': password },
+    headers: passwordHeaders(password),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => null)
@@ -1326,7 +1327,7 @@ export async function downloadClientBatch(
     clientBatchPath(serverId, protocol, 'export'),
     { client_ids: clientIds },
     'vpn-clients.zip',
-    { 'X-Confirm-Password': password },
+    passwordHeaders(password),
   )
   return {
     exported: Number(headers.get('X-Bulk-Exported') ?? clientIds.length),

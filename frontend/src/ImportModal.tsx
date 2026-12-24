@@ -33,7 +33,7 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
       onUnauthorized()
       return
     }
-    setError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+    setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
   }
 
   async function runAmnezia() {

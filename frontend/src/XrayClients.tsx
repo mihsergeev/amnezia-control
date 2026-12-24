@@ -130,7 +130,7 @@ export function XrayClients({
         onUnauthorized()
         return
       }
-      setError(err instanceof Error ? err.message : translate('Ошибка'))
+      setError(err instanceof Error ? translate(err.message) : translate('Ошибка'))
     },
     [onUnauthorized],
   )
@@ -219,14 +219,16 @@ export function XrayClients({
           body: JSON.stringify({ name: configName, expires_at: newExpiry, group_name: newGroup.trim(), device_name: newDevice.trim() }),
         },
       )
-      if (generation !== configGeneration.current) return
+      // Клиент уже выдан: другой открытый конфиг не перебиваем, но список обновляем
       setAddOpen(false)
       setNewName('')
       setNewExpiry(null)
-      showConfig(result.client.name, variantsOf(result))
+      if (generation === configGeneration.current) {
+        showConfig(result.client.name, variantsOf(result))
+      }
       await load()
     } catch (err) {
-      if (generation === configGeneration.current) handleError(err)
+      handleError(err)
     } finally {
       creatingRef.current = false
       setCreating(false)
@@ -336,11 +338,13 @@ export function XrayClients({
         `/api/servers/${serverId}/xray/reissue`,
         { method: 'POST', body: JSON.stringify({ client_id: clientId }) },
       )
-      if (generation !== configGeneration.current) return
-      showConfig(result.client.name, variantsOf(result))
+      // Клиент уже выдан: другой открытый конфиг не перебиваем, но список обновляем
+      if (generation === configGeneration.current) {
+        showConfig(result.client.name, variantsOf(result))
+      }
       await load()
     } catch (err) {
-      if (generation === configGeneration.current) handleError(err)
+      handleError(err)
     } finally {
       if (generation === configGeneration.current) setBusy(null)
     }

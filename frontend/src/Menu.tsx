@@ -43,9 +43,13 @@ export function Menu({
     if (!open && fixed && btnRef.current) {
       const r = btnRef.current.getBoundingClientRect()
       const right = window.innerWidth - r.right
+      const roomBelow = window.innerHeight - r.bottom
+      // пункт ~38px: у нижних строк таблицы меню уходило за край экрана, а
+      // прокрутка его закрывает - раскрываем туда, где места больше
+      const above = placement === 'above' || (roomBelow < items.length * 38 + 20 && r.top > roomBelow)
       setPopStyle({
         position: 'fixed',
-        ...(placement === 'above'
+        ...(above
           ? {
               top: 'auto',
               bottom: window.innerHeight - r.top + 4,
@@ -54,7 +58,12 @@ export function Menu({
               maxHeight: Math.max(0, r.top - 12),
               overflow: 'auto',
             }
-          : { top: r.bottom + 4, ...(align === 'right' ? { right } : { left: r.left }) }),
+          : {
+              top: r.bottom + 4,
+              maxHeight: Math.max(0, roomBelow - 12),
+              overflow: 'auto',
+              ...(align === 'right' ? { right } : { left: r.left }),
+            }),
       })
     }
     setOpen((v) => !v)

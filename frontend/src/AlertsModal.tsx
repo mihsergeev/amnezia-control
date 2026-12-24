@@ -155,7 +155,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
       if (r.sent) setMsg(t('Тестовый алерт отправлен — проверьте канал.'))
       else setError(t('Не отправлено: {err}', { err: r.errors.join('; ') }))
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('Ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Ошибка'))
     } finally {
       setTesting(false)
     }

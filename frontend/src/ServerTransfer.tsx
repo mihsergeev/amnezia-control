@@ -176,7 +176,7 @@ export function ServerImportModal({ onClose, onDone, onUnauthorized }: ImportPro
       onDone()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
-      setError(err instanceof Error ? err.message : t('Ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Ошибка'))
     } finally {
       setBusy(false)
     }

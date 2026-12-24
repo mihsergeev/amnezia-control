@@ -73,7 +73,7 @@ export function BulkRevokeBar({
       onDone()
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return onUnauthorized()
-      setError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     } finally {
       setBusy(false)
     }

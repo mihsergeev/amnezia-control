@@ -68,7 +68,7 @@ export function useShareLink(
       const copied = await copyText(r.url)
       if (seq === request.current) setCopied(copied)
     } catch (err) {
-      if (seq === request.current) setError(err instanceof Error ? err.message : t('Ошибка'))
+      if (seq === request.current) setError(err instanceof Error ? t(err.message) : t('Ошибка'))
     } finally {
       if (seq === request.current) setBusy(false)
     }

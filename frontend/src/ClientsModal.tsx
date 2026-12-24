@@ -140,6 +140,8 @@ export function ClientsModal({
   const [sortAsc, setSortAsc] = useState(true)
 
   const [editKey, setEditKey] = useState<string | null>(null)
+  const editKeyRef = useRef(editKey)
+  editKeyRef.current = editKey
   const [draft, setDraft] = useState('')
   const escaping = useRef(false)
   // номер последней загрузки: поздний ответ прошлой вкладки (2.0/3.1/Legacy) не
@@ -155,7 +157,7 @@ export function ClientsModal({
         onUnauthorized()
         return
       }
-      setError(err instanceof Error ? err.message : t('Неизвестная ошибка'))
+      setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     },
     [onUnauthorized, t],
   )
@@ -295,12 +297,14 @@ export function ClientsModal({
           }),
         },
       )
-      if (generation !== configGeneration.current) return
+      // Клиент уже выдан: другой открытый конфиг не перебиваем, но список обновляем
       setAddOpen(false)
-      showConfig(result.client.name, result.config, 'config_amnezia' in result ? result.config_amnezia : undefined, 'filename' in result ? result.filename : undefined)
+      if (generation === configGeneration.current) {
+        showConfig(result.client.name, result.config, 'config_amnezia' in result ? result.config_amnezia : undefined, 'filename' in result ? result.filename : undefined)
+      }
       await loadRef.current()
     } catch (err) {
-      if (generation === configGeneration.current) handleError(err)
+      handleError(err)
     } finally {
       creatingRef.current = false
       setCreating(false)
@@ -331,10 +335,16 @@ export function ClientsModal({
         method: 'POST',
         body: JSON.stringify({ public_key: client.public_key, note: value }),
       })
-      await loadRef.current()
     } catch (err) {
       handleError(err)
+      // возвращаем редактор с введенным текстом, если не открыт другой
+      if (editKeyRef.current === null) {
+        setDraft(value)
+        setEditKey(client.public_key)
+      }
+      return
     }
+    await loadRef.current()
   }
 
   async function viewConfig(client: AwgClient) {
@@ -376,11 +386,13 @@ export function ClientsModal({
         `/api/servers/${server.id}/${awgBase}/reissue`,
         { method: 'POST', body: JSON.stringify({ public_key: client.public_key }) },
       )
-      if (generation !== configGeneration.current) return
-      showConfig(result.client.name, result.config, 'config_amnezia' in result ? result.config_amnezia : undefined, 'filename' in result ? result.filename : undefined)
+      // Клиент уже выдан: другой открытый конфиг не перебиваем, но список обновляем
+      if (generation === configGeneration.current) {
+        showConfig(result.client.name, result.config, 'config_amnezia' in result ? result.config_amnezia : undefined, 'filename' in result ? result.filename : undefined)
+      }
       await loadRef.current()
     } catch (err) {
-      if (generation === configGeneration.current) handleError(err)
+      handleError(err)
     } finally {
       if (generation === configGeneration.current) setBusyKey(null)
     }

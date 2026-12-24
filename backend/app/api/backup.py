@@ -639,7 +639,7 @@ async def restore_backup(
     заголовком X-Confirm-Password (в URL пароль попал бы в логи прокси).
     """
     await _confirm(
-        user, request.headers.get("x-confirm-password", ""), request, session,
+        user, stepup.header_password(request), request, session,
         "restore",
     )
     # ограничение размера тела (бэкапы маленькие; защита от memory-DoS)

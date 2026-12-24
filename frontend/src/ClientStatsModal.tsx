@@ -47,7 +47,7 @@ export function ClientStatsModal({
       .catch((err) => {
         if (cancelled) return
         if (err instanceof ApiError && err.status === 401) onUnauthorized()
-        else setError(err instanceof Error ? err.message : t('Ошибка'))
+        else setError(err instanceof Error ? t(err.message) : t('Ошибка'))
       })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }

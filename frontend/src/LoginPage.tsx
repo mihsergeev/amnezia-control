@@ -43,7 +43,7 @@ export function LoginPage({ onLogin, logoSrc, logoSize, onRetryRestore }: Props)
           setError(t('Неверный логин или пароль'))
         }
       } else {
-        setError(err instanceof Error ? err.message : t('Не удалось войти'))
+        setError(err instanceof Error ? t(err.message) : t('Не удалось войти'))
       }
     } finally {
       setBusy(false)
