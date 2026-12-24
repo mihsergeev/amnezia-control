@@ -4,6 +4,15 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.112] - 2026-12-25
+
+### Fixed
+
+- Building a VPN image on a node no longer hangs when the main Alpine package server is too slow from that network: the build moves on to two other mirrors, and package signatures are still verified. A build that takes more than 20 minutes ends with an error, and the running container is kept.
+- An alert about a failed installation or update is also sent when it fails later than six minutes after the start.
+- Updating Xray no longer refuses a container whose port is published separately for IPv4 and IPv6.
+- Updating Xray no longer refuses a container created by the Amnezia app and connected to `amnezia-dns-net`; the connection is kept.
+
 ## [0.84.111] - 2026-12-24
 
 ### Security
