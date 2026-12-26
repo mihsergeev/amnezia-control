@@ -122,10 +122,10 @@ async def test_bootstrap_success(
     async def fake_bootstrap(
         host, port, username, password, public_key, panel_ip,
         become_password=None, timeout=10, key_path=None, source_ips=None, firewall_mode="add",
-        host_key_fingerprint=None, trust_first_key=False,
+        host_key_fingerprint=None,
     ):
         captured["password"] = password
-        captured["fingerprint"] = (host_key_fingerprint, trust_first_key)
+        captured["fingerprint"] = host_key_fingerprint
         captured["panel_ip"] = panel_ip
         assert source_ips == [panel_ip] and firewall_mode == "add"
         return sshops.BootstrapResult(ok=True, output="ACONTROL SETUP OK: de-hz-vpn")
@@ -149,7 +149,7 @@ async def test_bootstrap_success(
     assert response.json()["last_check_ok"] is True
     assert captured["password"] == "s3cret"
     # ручная настройка не доверяет первому ключу: подтвержденный отпечаток доходит до входа
-    assert captured["fingerprint"] == ("SHA256:fixture", False)
+    assert captured["fingerprint"] == "SHA256:fixture"
     assert captured["panel_ip"] == "203.0.113.7"
 
 

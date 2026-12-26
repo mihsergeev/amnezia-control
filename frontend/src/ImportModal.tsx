@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { api, ApiError, type ImportResult } from './api'
 import { useI18n } from './i18n'
+import { hostKeyId, keyFiles, shownKeys, type ImportHostKey } from './importKeys'
 import { useModalDismiss } from './useModalDismiss'
 
 type Props = {
@@ -19,10 +20,13 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
   const [bulkText, setBulkText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [keys, setKeys] = useState<ImportHostKey[] | null>(null)
+  const [trusted, setTrusted] = useState<Set<string>>(new Set())
   const [results, setResults] = useState<ImportResult[] | null>(null)
 
   function importMore() {
     setResults(null)
+    setKeys(null)
     setError(null)
     setAmneziaText('')
     setBulkText('')
@@ -36,18 +40,43 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
     setError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
   }
 
-  async function runAmnezia() {
-    const links = amneziaText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean)
-    if (links.length === 0) return
+  function source(): { links: string[] } | { text: string } {
+    if (tab === 'bulk') return { text: bulkText }
+    return { links: amneziaText.split('\n').map((l) => l.trim()).filter(Boolean) }
+  }
+
+  // Пароль уходит только серверу, чей отпечаток подтвердил человек: сначала
+  // показываем ключи, импорт идет вторым шагом. Уже закрепленный ключ тоже
+  // показываем: фоновая проверка могла запомнить его сама
+  async function fetchKeys() {
     setBusy(true)
     setError(null)
     try {
-      const res = await api<{ results: ImportResult[] }>('/api/import/amnezia', {
+      const found = await api<ImportHostKey[]>('/api/import/host-keys', {
         method: 'POST',
-        body: JSON.stringify({ links }),
+        body: JSON.stringify(source()),
+      })
+      if (found.length) {
+        setTrusted(new Set())
+        setKeys(found)
+      } else await runImport([])
+    } catch (err) {
+      handleError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function runImport(confirmed: ImportHostKey[]) {
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api<{ results: ImportResult[] }>(tab === 'bulk' ? '/api/import/bulk' : '/api/import/amnezia', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...source(),
+          host_keys: confirmed.map(({ host, port, fingerprint }) => ({ host, port, fingerprint })),
+        }),
       })
       setResults(res.results)
       onDone()
@@ -58,23 +87,15 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
     }
   }
 
-  async function runBulk() {
-    if (!bulkText.trim()) return
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await api<{ results: ImportResult[] }>('/api/import/bulk', {
-        method: 'POST',
-        body: JSON.stringify({ text: bulkText }),
-      })
-      setResults(res.results)
-      onDone()
-    } catch (err) {
-      handleError(err)
-    } finally {
-      setBusy(false)
-    }
+  function toggle(id: string) {
+    setTrusted((prev) => {
+      const next = new Set(prev)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
   }
+
+  const pending = shownKeys(keys ?? [])
 
   return (
     <div className="modal-backdrop" onClick={dismiss}>
@@ -109,6 +130,65 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
                 {t('Импортировать ещё')}
               </button>
               <button onClick={onClose}>{t('Готово')}</button>
+            </div>
+          </>
+        ) : keys ? (
+          <>
+            <p>
+              {t(
+                'Сверьте ключи SSH перед отправкой паролей. Отметьте серверы, у которых отпечаток совпал. Остальные добавятся без автонастройки, их пароли не отправляются.',
+              )}
+            </p>
+            <p className="muted small">
+              {t('На самом сервере (консоль хостера или уже открытая сессия) выполните')}{' '}
+              {keyFiles(keys).map((file) => (
+                <span key={file} className="mono import-key-command">
+                  ssh-keygen -lf {file}
+                </span>
+              ))}
+            </p>
+            <div className="import-results">
+              {keys.map((k) => {
+                const id = hostKeyId(k)
+                return (
+                  <label key={id} className="checkbox import-key">
+                    <input
+                      type="checkbox"
+                      checked={trusted.has(id)}
+                      disabled={busy || !k.fingerprint}
+                      onChange={() => toggle(id)}
+                    />
+                    <span className="import-key-text">
+                      <span className="mono">{id}</span>
+                      {k.fingerprint ? (
+                        <span className="mono small">
+                          {k.fingerprint} ({k.key_type})
+                        </span>
+                      ) : (
+                        <span className="form-error">{t(k.error)}</span>
+                      )}
+                      {k.known && <span className="muted small">{t('ключ уже закреплен в панели')}</span>}
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+            <div className="modal-actions import-key-actions">
+              <button className="ghost" disabled={busy} onClick={() => setKeys(null)}>
+                {t('Назад')}
+              </button>
+              {pending.length > 1 && (
+                <button
+                  className="ghost"
+                  disabled={busy}
+                  onClick={() => setTrusted(new Set(pending.map(hostKeyId)))}
+                >
+                  {t('Отметить все')}
+                </button>
+              )}
+              <button disabled={busy} onClick={() => void runImport(pending.filter((k) => trusted.has(hostKeyId(k))))}>
+                {busy ? t('Импорт…') : t('Импортировать с отмеченными ключами')}
+              </button>
             </div>
           </>
         ) : (
@@ -147,8 +227,8 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
                   rows={5}
                 />
                 <div className="modal-actions">
-                  <button onClick={runAmnezia} disabled={busy || !amneziaText.trim()}>
-                    {busy ? t('Импорт…') : t('Импортировать')}
+                  <button onClick={() => void fetchKeys()} disabled={busy || !amneziaText.trim()}>
+                    {busy ? t('Проверяю ключи серверов…') : t('Импортировать')}
                   </button>
                 </div>
               </>
@@ -172,8 +252,8 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
                   rows={5}
                 />
                 <div className="modal-actions">
-                  <button onClick={runBulk} disabled={busy || !bulkText.trim()}>
-                    {busy ? t('Импорт…') : t('Импортировать')}
+                  <button onClick={() => void fetchKeys()} disabled={busy || !bulkText.trim()}>
+                    {busy ? t('Проверяю ключи серверов…') : t('Импортировать')}
                   </button>
                 </div>
               </>

@@ -50,16 +50,72 @@ async def test_remove_snapshots_then_moves_config_dirs(monkeypatch):
         return "20261027-120000"
 
     monkeypatch.setattr(deploy, "snapshot_config", snap)
-    conn = _Conn("REMOVED\nMOVED /opt/amnezia/awg.removed-20261027-120001\nIMAGE amnezia-awg\n")
+    conn = _Conn("REMOVED\nMOVED /opt/amnezia/awg.removed-20261027-120001\nIMAGE amnezia-awg\nCLOSED 51820/udp\n")
     res = await protoremove.remove(conn, "awglegacy")
     # удаляется именно legacy, снимок снят до удаления и с того же контейнера
     assert snaps == [("awg", "amnezia-awg")]
     assert res.container == "amnezia-awg" and res.kind == "awglegacy"
     assert res.moved == ["/opt/amnezia/awg.removed-20261027-120001"]
-    assert res.image == "amnezia-awg"
+    assert res.image == "amnezia-awg" and res.closed_ports == ["51820/udp"]
     assert "C=amnezia-awg;" in conn.cmds[-1]
     # переименовываются только каталоги Amnezia и панели
     assert "/opt/amnezia/*|/opt/acontrol/*)" in conn.cmds[-1]
+
+
+_PORT_FAKES = r'''
+export PATH="/usr/bin:/bin:$PATH"
+sudo() { "$@"; }
+systemctl() { return 1; }
+docker() {
+  case "$*" in
+    "ps -aq") echo other ;;
+    "rm -f amnezia-xray") touch removed ;;
+    *PortBindings*other) echo "$OTHER" ;;
+    *PortBindings*amnezia-xray) [ ! -e removed ] || return 1; printf '443 443/tcp\n8443 443/tcp\n443 443/tcp\n\n' ;;
+    *) return 0 ;;
+  esac
+}
+ss() { [ "$BUSY" != unknown ] || return 1; case "$*" in *":$BUSY") echo "LISTEN 0 128 *:$BUSY" ;; esac; }
+ufw() {
+  case "$*" in
+    "show added") printf '%s\n' 'Added user rules :' "ufw allow 443/tcp$COMMENT" 'ufw route allow 443/tcp' \
+      'ufw allow from 192.0.2.1 to any port 443 proto tcp' 'ufw allow 443/udp' 'ufw allow 2221/tcp' ;;
+    *) echo "ufw $*" >> calls ;;
+  esac
+}
+firewall-cmd() {
+  case "$*" in
+    --state) return 0 ;;
+    *--query-port=443/tcp) return 0 ;;
+    *--query-port=*) return 1 ;;
+    *) echo "firewall-cmd $*" >> calls ;;
+  esac
+}
+'''
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("other, busy, comment, closed", [
+    ("", "", "", True),
+    ("443 443/udp", "", "", True),  # another transport on the same port number
+    ("443 8443/tcp", "", "", False),  # published by another container, maybe a stopped one
+    ("", "443", "", False),  # a web server took the port
+    ("", "unknown", "", False),  # no way to tell
+    ("", "", " comment 'site'", None),  # the owner's own rule stays
+])
+def test_removed_protocol_closes_the_ports_it_opened(tmp_path, other, busy, comment, closed) -> None:
+    script = protoremove._REMOVE_SCRIPT.format(cont="amnezia-xray", sub="")
+    env = f"OTHER={shlex.quote(other)}\nBUSY={busy}\nCOMMENT={shlex.quote(comment)}\n"
+    result = subprocess.run([shutil.which("bash"), "-s"], input=env + _PORT_FAKES + script, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and "REMOVED" in result.stdout, result.stderr
+    calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
+    ufw = ["ufw --force delete allow 443/tcp"] if closed else []
+    rest = ["ufw --force route delete allow proto tcp from any to any port 443",
+            "firewall-cmd --permanent --remove-port=443/tcp", "firewall-cmd --remove-port=443/tcp"]
+    assert calls == (ufw + rest if closed is not False else [])
+    assert ("CLOSED 443/tcp" in result.stdout) is (closed is not False)
+    assert "CLOSED 8443" not in result.stdout
 
 
 async def test_remove_aborts_without_snapshot(monkeypatch):

@@ -13,6 +13,16 @@ services:
     logging: *default-logging
     security_opt:
       - no-new-privileges:true
+    # Сервер работает от пользователя postgres без прав. Root на старте нужен
+    # entrypoint'у, чтобы создать каталог данных и отдать его этому пользователю.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     # Тюнинг под небольшую БД панели на облачном сервере (SSD). Значения
     # переопределяются переменными ACONTROL_PG_* в .env, если нужно под другой хост.
     command:
@@ -120,6 +130,15 @@ services:
     logging: *default-logging
     security_opt:
       - no-new-privileges:true
+    # nginx отвечает от своего пользователя, root только слушает порт 80 и
+    # готовит временные каталоги.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - NET_BIND_SERVICE
+      - SETGID
+      - SETUID
     depends_on:
       backend:
         condition: service_healthy

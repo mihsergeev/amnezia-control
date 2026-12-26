@@ -1040,6 +1040,103 @@ def test_guard_keeps_the_gateway_inside_a_link_that_is_not_up_yet(link, tmp_path
     assert [line.split("OUTPUT 1 ", 1)[1] for line in drops] == ([rule] if rule else [])
 
 
+# keeps the ip6tables mangle table in a file, the way `ip6tables -S` prints it
+_V6_FAKES = r'''
+command() { [ "$2" = ip6tables ] && return 0; builtin command "$@"; }
+systemctl() { return 0; }
+ip6tables-restore() { case "$V6 $1" in broken*|"old -w") cat >/dev/null; return 1 ;; esac; echo restore >> v6calls
+  sed -n -e "s/^:\\([A-Z0-9_]*\\) .*/-N \\1/p" -e "/^-A/p" >> v6; }
+ip6tables() {
+  [ "$V6" != broken ] || return 3
+  shift 3
+  case "$1" in
+    -S) cat v6 ;;
+    -C) shift; grep -Fxq -- "-A $*" v6 ;;
+    -A) echo "$*" >> v6; echo "$*" >> v6calls ;;
+    -D) shift; grep -vFx -- "-A $*" v6 > v6.new; mv v6.new v6 ;;
+    -X) grep -q -- "-A $2 " v6 && return 1; grep -vFx -- "-N $2" v6 > v6.new; mv v6.new v6 ;;
+  esac
+}
+'''
+_V6_BASE = "-P PREROUTING ACCEPT\n-P FORWARD ACCEPT\n-A FORWARD -o eth0 -j MARK --set-mark 0x1\n"
+
+
+def _run_v6(action, tmp_path, *, v6="ok", address=False):
+    if not (tmp_path / "v6").exists():
+        (tmp_path / "v6").write_text(_V6_BASE, encoding="utf-8", newline="\n")
+    fakes = _TPROXY_FAKES.replace("    'rule show')", f"""    '-6 -o addr show'*) {"echo '3: docker0 inet6 2001:db8::1/64'" if address else ':'} ;;
+    'rule show')""").replace("'-t mangle -S ACONTROL_CASCADE')", "*'-w -S INPUT'*|*'-w -t mangle -S'*) return 0 ;;\n    '-t mangle -S ACONTROL_CASCADE')")
+    script = cascade._fill(cascade._TPROXY_SH).replace(f"{cascade.DIR}/bridges", str(tmp_path / "bridges"))
+    script = script.replace("/proc/net/if_inet6", "/dev/null")
+    return subprocess.run([shutil.which("bash"), "-s", "--", action], cwd=tmp_path, capture_output=True, text=True, timeout=10,
+                          input=f"LOG={tmp_path / 'log'}\nCHAIN_STATE=legacy\nV6={v6}\n" + fakes + _V6_FAKES + script)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("action", ["up", "heal"])
+def test_containers_cannot_bypass_the_gateway_over_ipv6(action, tmp_path) -> None:
+    # the gateway takes IPv4 only: with IPv6 in the Docker network Xray left through the entry
+    result = _run_v6(action, tmp_path, address=True)
+    assert result.returncode == 0, result.stderr
+    rules = (tmp_path / "v6").read_text().splitlines()
+    chain = [r for r in rules if r.startswith("-A ACONTROL_CASCADE6 ")]
+    assert chain == ["-A ACONTROL_CASCADE6 -d fe80::/10 -j RETURN", "-A ACONTROL_CASCADE6 -d fc00::/7 -j RETURN",
+                     "-A ACONTROL_CASCADE6 -d ff00::/8 -j RETURN",
+                     "-A ACONTROL_CASCADE6 -m conntrack --ctdir REPLY -j RETURN", "-A ACONTROL_CASCADE6 -j DROP"]
+    assert "-A FORWARD -i docker0 ! -o docker0 -j ACONTROL_CASCADE6" in rules
+    (tmp_path / "v6calls").unlink()
+    assert _run_v6("heal", tmp_path, address=True).returncode == 0
+    assert not (tmp_path / "v6calls").exists()  # in place: nothing is touched
+    result = _run_v6("down", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "v6").read_text() == _V6_BASE
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+def test_ipv6_is_blocked_before_docker_starts(tmp_path) -> None:
+    assert _run_v6("guard", tmp_path).returncode == 0
+    assert "-A ACONTROL_CASCADE6 -j DROP" in (tmp_path / "v6").read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+def test_old_ip6tables_without_the_lock_option(tmp_path) -> None:
+    assert _run_v6("up", tmp_path, v6="old", address=True).returncode == 0
+    assert "-A ACONTROL_CASCADE6 -j DROP" in (tmp_path / "v6").read_text()
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("left", ["", "-N ACONTROL_CASCADE6", "-A FORWARD -i docker0 ! -o docker0 -j ACONTROL_CASCADE6"])
+def test_removal_is_confirmed_only_without_ipv6_rules(left) -> None:
+    fakes = f"""export PATH="/usr/bin:/bin:$PATH"
+sudo() {{ "$@"; }}; iptables() {{ :; }}; ip() {{ :; }}
+command() {{ builtin [ "$2" = ip6tables ] && return 0; builtin command "$@"; }}
+ip6tables() {{ printf '%s\\n' '-P FORWARD ACCEPT' {shlex.quote(left)}; }}
+"""
+    result = subprocess.run([shutil.which("bash"), "-s"], input=fakes + cascade._verify_tproxy_removed(),
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == (73 if left else 0), result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("address", [False, True])
+def test_missing_ipv6_filter_matters_only_with_ipv6_in_docker(address, tmp_path) -> None:
+    assert _run_v6("heal", tmp_path, v6="broken", address=address).returncode == int(address)
+    assert _run_v6("up", tmp_path, v6="broken", address=address).returncode == int(address)
+    assert _run_v6("down", tmp_path, v6="broken").returncode == 0
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("foreign", ["-A ACONTROL_CASCADE6 -s 2001:db8::5/128 -j RETURN",
+                                     "-A PREROUTING -i eth0 -j ACONTROL_CASCADE6"])
+def test_foreign_ipv6_rules_stop_the_removal(foreign, tmp_path) -> None:
+    assert _run_v6("up", tmp_path).returncode == 0
+    with (tmp_path / "v6").open("a", newline="\n") as f:
+        f.write(foreign + "\n")
+    before = (tmp_path / "v6").read_text()
+    assert _run_v6("down", tmp_path).returncode == 1
+    assert (tmp_path / "v6").read_text() == before
+
+
 def test_guard_unit_is_installed_and_removed() -> None:
     unit = "/etc/systemd/system/acontrol-cascade-guard.service"
     assert "Before=docker.service" in cascade._GUARD_UNIT

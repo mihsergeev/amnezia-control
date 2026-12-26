@@ -1368,6 +1368,7 @@ export type ProtocolRemoved = {
   snapshot: string
   moved: string[]
   image: string
+  closed_ports: string[]
 }
 
 // удаляет протокол с ноды вместе со всеми клиентами (нужен пароль)

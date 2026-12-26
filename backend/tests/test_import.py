@@ -118,7 +118,7 @@ async def test_preview_does_not_echo_malformed_credentials(client, auth_headers,
 async def test_import_does_not_echo_bootstrap_diagnostics(client, auth_headers, monkeypatch, throws):
     secret = "synthetic-password"
 
-    async def bootstrap(_session, _server, password, _settings):
+    async def bootstrap(_session, _server, password, _settings, host_key_fingerprint=None):
         assert password == secret
         if throws:
             raise RuntimeError(f"bootstrap failed with {password}")
@@ -127,6 +127,7 @@ async def test_import_does_not_echo_bootstrap_diagnostics(client, auth_headers, 
     monkeypatch.setattr(server_ops, "bootstrap_and_check", bootstrap)
     result = await client.post("/api/import/bulk", headers=auth_headers, json={
         "text": f"203.0.113.10 root {secret}",
+        "host_keys": [{"host": "203.0.113.10", "port": 22, "fingerprint": "SHA256:fixture"}],
     })
     assert result.status_code == 200
     imported, = result.json()["results"]

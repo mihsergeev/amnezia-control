@@ -118,7 +118,7 @@ type RemoveProps = {
   serverId: number
   serverName: string
   protocol: Protocol
-  onRemoved: () => void
+  onRemoved: (closedPorts: string[]) => void
   onCancel: () => void
   onUnauthorized: () => void
 }
@@ -137,8 +137,9 @@ export function RemoveProtocolModal({
   const { t } = useI18n()
 
   async function submit(password: string) {
+    let closed: string[]
     try {
-      await removeProtocol(serverId, protocol.key, password)
+      closed = (await removeProtocol(serverId, protocol.key, password)).closed_ports
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized()
@@ -146,7 +147,7 @@ export function RemoveProtocolModal({
       }
       throw err
     }
-    onRemoved()
+    onRemoved(closed)
   }
 
   return (

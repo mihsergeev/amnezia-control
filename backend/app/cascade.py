@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "14"
+SCRIPTS_REV = "15"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -294,8 +294,10 @@ PORT=@PORT@
 MARK=@MARK@
 TABLE=@TABLE@
 CHAIN=ACONTROL_CASCADE
+CHAIN6=ACONTROL_CASCADE6
 # не трогаем локальные и служебные сети (в т.ч. docker) и адреса самой ноды
 SKIP="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
+SKIP6="fe80::/10 fc00::/7 ff00::/8"
 
 # мосты, через которые VPN-контейнеры выходят в интернет. Приложение Amnezia
 # подключает их еще и к amnezia-dns-net, и тогда docker ведет маршрут по
@@ -318,7 +320,45 @@ up() {
   failed=0
   chain_ok || chain || failed=1
   jumps || failed=1
+  v6_ok || v6_up || ! v6_used || failed=1
   return $failed
+}
+
+# Шлюз берет только IPv4. Если в сети Docker включен IPv6, Xray в контейнере выходил бы
+# по нему с адреса входа, мимо каскада: наружу его не пускаем, клиенты идут по IPv4.
+# FORWARD, а не PREROUTING: обмен с самой нодой и между контейнерами не задет.
+# Ответы на входящие по IPv6 к опубликованным портам проходят
+v6_on() { [ -e /proc/net/if_inet6 ] && command -v ip6tables >/dev/null 2>&1; }
+
+v6_used() {
+  for IF in $(bridges); do
+    ip -6 -o addr show dev "$IF" scope global 2>/dev/null | grep -q inet6 && return 0
+  done
+  return 1
+}
+
+v6_rules() {
+  for net in $SKIP6; do echo "-A $CHAIN6 -d $net -j RETURN"; done
+  echo "-A $CHAIN6 -m conntrack --ctdir REPLY -j RETURN"
+  echo "-A $CHAIN6 -j DROP"
+}
+
+v6_ok() {
+  v6_on || return 0
+  ip6tables -w -t mangle -C $CHAIN6 -j DROP 2>/dev/null || return 1
+  for IF in $(bridges); do
+    ip6tables -w -t mangle -C FORWARD -i $IF ! -o $IF -j $CHAIN6 2>/dev/null || return 1
+  done
+}
+
+v6_table() { echo "*mangle"; echo ":$CHAIN6 - [0:0]"; v6_rules; echo COMMIT; }
+
+v6_up() {
+  v6_table | ip6tables-restore -w 5 -n 2>/dev/null || v6_table | ip6tables-restore -n 2>/dev/null || return 1
+  for IF in $(bridges); do
+    ip6tables -w -t mangle -C FORWARD -i $IF ! -o $IF -j $CHAIN6 2>/dev/null ||
+      ip6tables -w -t mangle -A FORWARD -i $IF ! -o $IF -j $CHAIN6 2>/dev/null || return 1
+  done
 }
 
 # Docker поднимает VPN-контейнеры раньше, чем стартует основной юнит. Правила
@@ -416,6 +456,14 @@ jumps() {
 # перезапускаясь. Утечки тогда нет (ядро не пересылает пакеты, уже отданные
 # сокету шлюза), но у клиентов пропадает интернет
 heal() {
+  if ! v6_ok; then
+    if v6_up; then logger -t acontrol-cascade "IPv6 rules restored"; elif v6_used; then v6_failed=1; fi
+  fi
+  heal_v4 || return 1
+  [ -z "${v6_failed:-}" ]
+}
+
+heal_v4() {
   ok=1
   policy_ok || { ok=0; policy || return 1; }
   ip route show table $TABLE | grep -q "^local default" || { ok=0; ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1; }
@@ -486,13 +534,40 @@ policy_preflight() {
   fi
 }
 
+# Like the IPv4 chain: only the rules our setup emits may be in it.
+v6_preflight() {
+  rules6=''
+  v6_on || return 0
+  # no mangle table for IPv6 in this kernel: there is nothing of ours either
+  rules6=$(ip6tables -w -t mangle -S 2>/dev/null) || { rules6=''; return 0; }
+  jump6="^-A FORWARD -i \([a-zA-Z0-9_.:-][a-zA-Z0-9_.:-]*\) ! -o \1 -j $CHAIN6$"
+  foreign6=$(printf '%s\n' "$rules6" | grep -E "^-A $CHAIN6 | -[jg] $CHAIN6( |$)" |
+    grep -vxF -- "$(v6_rules)" | sed "/$jump6/d")
+  [ -z "$foreign6" ]
+}
+
+v6_down() {
+  [ -n "$rules6" ] || return 0
+  for iface in $(printf '%s\n' "$rules6" | sed -n "s/$jump6/\1/p"); do
+    ip6tables -w -t mangle -D FORWARD -i "$iface" ! -o "$iface" -j "$CHAIN6" || return 1
+  done
+  printf '%s\n' "$rules6" | grep -Fxq -- "-N $CHAIN6" || return 0
+  printf '%s\n' "$rules6" | sed -n "s/^-A $CHAIN6 //p" | while IFS= read -r spec; do
+    set -- $spec
+    ip6tables -w -t mangle -D "$CHAIN6" "$@" || exit 1
+  done || return 1
+  ip6tables -w -t mangle -X "$CHAIN6"
+}
+
 preflight() {
   if command -v iptables >/dev/null; then tproxy_preflight || return 1; fi
+  v6_preflight || return 1
   policy_preflight
 }
 
 down() {
   preflight || return 1
+  v6_down || return 1
   if command -v iptables >/dev/null; then
     rules=$(iptables -w -S INPUT) || return 1
     # The cascade jump is the ownership evidence for an unlabelled INPUT rule.
@@ -1495,6 +1570,10 @@ def _verify_tproxy_removed() -> str:
         "if command -v iptables >/dev/null; then\n"
         "  ac_rules=$(sudo iptables -w -t mangle -S) || exit 73\n"
         "  if printf '%s\\n' \"$ac_rules\" | grep -Eq '^-N ACONTROL_CASCADE$| -[jg] ACONTROL_CASCADE( |$)'; then exit 73; fi\n"
+        "fi\n"
+        "if command -v ip6tables >/dev/null; then\n"
+        "  ac_rules=$(sudo ip6tables -w -t mangle -S 2>/dev/null) || ac_rules=''\n"
+        "  if printf '%s\\n' \"$ac_rules\" | grep -Eq '^-N ACONTROL_CASCADE6$| -[jg] ACONTROL_CASCADE6( |$)'; then exit 73; fi\n"
         "fi\n"
         "ac_rules=$(sudo ip -N -4 rule show) || exit 73\n"
         f"if printf '%s\\n' \"$ac_rules\" | grep -Eq '^[0-9]+:[[:space:]]*from all fwmark {TPROXY_MARK} lookup {TPROXY_TABLE}[[:space:]]*$'; then exit 73; fi\n"

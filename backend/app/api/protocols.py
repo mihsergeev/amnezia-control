@@ -124,8 +124,10 @@ async def remove_protocol(
     await session.commit()
     await audit.record(
         session, user.username, "protocol_remove", server.name,
-        f"{protocol}: контейнер {res.container}, снимок {res.snapshot}",
+        f"{protocol}: контейнер {res.container}, снимок {res.snapshot}"
+        + (f", закрыты порты {', '.join(res.closed_ports)}" if res.closed_ports else ""),
     )
     return ProtocolRemoveOut(
-        container=res.container, snapshot=res.snapshot, moved=res.moved, image=res.image
+        container=res.container, snapshot=res.snapshot, moved=res.moved, image=res.image,
+        closed_ports=res.closed_ports,
     )

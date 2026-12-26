@@ -219,16 +219,104 @@ async def test_replace_host_key_after_reinstall(client, auth_headers):
         await _stop(replacement)
 
 
-async def test_import_keeps_explicit_trust_on_first_use(client, auth_headers, monkeypatch):
-    from app import server_ops
-
-    calls = []
-
-    async def bootstrap(session, server, password, settings, become_password=None, **kwargs):
-        calls.append(kwargs)
-        return False, "fixture"
-
-    monkeypatch.setattr(server_ops, "bootstrap_and_check", bootstrap)
-    response = await client.post("/api/import/bulk", json={"text": "192.0.2.31 root fixture-password"}, headers=auth_headers)
+async def _import(client, headers, port, **extra):
+    response = await client.post("/api/import/bulk", headers=headers, json={
+        "text": f"127.0.0.1:{port} root fixture-password", **extra})
     assert response.status_code == 200, response.text
-    assert calls == [{"trust_first_key": True}]
+    return response.json()["results"][0]
+
+
+async def test_import_sends_the_password_only_to_a_confirmed_key(client, auth_headers):
+    from app.config import get_settings
+
+    _Server.seen = []
+    _Server.connections = []
+    ensure_panel_key(get_settings().data_dir)
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    server, port = await _listen(host_key)
+    try:
+        # no confirmation: the server is added, nobody signs in
+        first = await _import(client, auth_headers, port)
+        assert first["ok"] and not first["bootstrapped"] and "не подтвержден" in first["message"]
+        assert _Server.seen == []
+        await client.delete(f"/api/servers/{first['server_id']}", headers=auth_headers)
+
+        shown = await client.post("/api/import/host-keys", headers=auth_headers, json={
+            "text": f"127.0.0.1:{port} root fixture-password\n127.0.0.1:{port} other fixture-password\n192.0.2.40 root"})
+        assert shown.status_code == 200, shown.text
+        assert shown.json() == [{"host": "127.0.0.1", "port": port, "known": False, "error": "",
+                                 "fingerprint": sshops.fingerprint(host_key), "key_type": "ssh-ed25519"}]
+        assert _Server.seen == []
+
+        other = sshops.fingerprint(asyncssh.generate_private_key("ssh-ed25519"))
+        wrong = await _import(client, auth_headers, port, host_keys=[
+            {"host": "127.0.0.1", "port": port, "fingerprint": other}])
+        assert wrong["ok"] and not wrong["bootstrapped"] and "не совпал" in wrong["message"]
+        assert _Server.seen == []
+        await client.delete(f"/api/servers/{wrong['server_id']}", headers=auth_headers)
+
+        # a fingerprint confirmed for another port does not count
+        neighbor = await _import(client, auth_headers, port, host_keys=[
+            {"host": "127.0.0.1", "port": 22, "fingerprint": sshops.fingerprint(host_key)}])
+        assert "не подтвержден" in neighbor["message"] and _Server.seen == []
+        await client.delete(f"/api/servers/{neighbor['server_id']}", headers=auth_headers)
+
+        await _import(client, auth_headers, port, host_keys=[
+            {"host": "127.0.0.1", "port": port, "fingerprint": sshops.fingerprint(host_key)}])
+        assert _Server.seen == ["fixture-password"]
+    finally:
+        await _stop(server)
+
+
+async def test_import_asks_again_about_a_key_the_panel_pinned_by_itself(client, auth_headers):
+    """The background check pins any key on the first connection. Nobody has seen it, so
+    it does not stand for a confirmation."""
+    from app.config import get_settings
+
+    _Server.seen = []
+    _Server.connections = []
+    ensure_panel_key(get_settings().data_dir)
+    key_path = key_paths(get_settings().data_dir)[0]
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    server, port = await _listen(host_key)
+    try:
+        conn = await sshops._tofu_connect("127.0.0.1", port, "root", key_path, password="fixture-password")
+        conn.close()
+        await conn.wait_closed()
+        _Server.seen = []
+        shown = await client.post("/api/import/host-keys", headers=auth_headers, json={
+            "text": f"127.0.0.1:{port} root fixture-password"})
+        assert shown.json()[0]["known"] is True
+        first = await _import(client, auth_headers, port)
+        assert "не подтвержден" in first["message"] and _Server.seen == []
+        await client.delete(f"/api/servers/{first['server_id']}", headers=auth_headers)
+        other = sshops.fingerprint(asyncssh.generate_private_key("ssh-ed25519"))
+        wrong = await _import(client, auth_headers, port, host_keys=[
+            {"host": "127.0.0.1", "port": port, "fingerprint": other}])
+        assert "не совпал" in wrong["message"] and _Server.seen == []
+        await client.delete(f"/api/servers/{wrong['server_id']}", headers=auth_headers)
+        await _import(client, auth_headers, port, host_keys=[
+            {"host": "127.0.0.1", "port": port, "fingerprint": sshops.fingerprint(host_key)}])
+        assert _Server.seen == ["fixture-password"]
+    finally:
+        await _stop(server)
+
+
+async def test_import_shows_unreachable_and_changed_keys(client, auth_headers, monkeypatch):
+    async def fetch(host, port, *args, **kwargs):
+        if host.endswith(".41"):
+            raise sshops.HostKeyChangedError(host)
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(sshops, "fetch_host_key", fetch)
+    response = await client.post("/api/import/host-keys", headers=auth_headers, json={
+        "text": "192.0.2.41 root fixture-password\n192.0.2.42:2222 root fixture-password"})
+    assert response.status_code == 200, response.text
+    changed, silent = response.json()
+    assert not changed["fingerprint"] and "подмена" in changed["error"]
+    assert not silent["fingerprint"] and silent["port"] == 2222 and "не показал" in silent["error"]
+    assert "fixture-password" not in response.text
+
+
+async def test_import_keys_require_sign_in(client):
+    assert (await client.post("/api/import/host-keys", json={"text": "192.0.2.41 root x"})).status_code == 401

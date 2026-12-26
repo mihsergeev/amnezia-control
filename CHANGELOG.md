@@ -4,6 +4,20 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.114] - 2026-12-26
+
+### Security
+
+- Importing servers from `vpn://` links or a list shows the SSH key fingerprints first. The password goes only to servers whose key you confirmed, even if the panel has already seen that key. Unconfirmed servers are added without auto-setup. Scripts that call `/api/import/amnezia` or `/api/import/bulk` have to send `host_keys`, which `/api/import/host-keys` returns.
+- Removing a protocol closes the port its installation opened in ufw and firewalld. The port stays open if something still listens on it, another container publishes it, or the rule carries a comment.
+- A cascade entry blocks outgoing IPv6 of the VPN containers. If IPv6 was enabled in the Docker network of the entry, Xray could reach IPv6 sites from the entry address, past the exit. Existing entries get this on the next cascade check. Incoming connections over IPv6 keep working.
+- The database, frontend and Caddy containers run with only the Linux capabilities they need, like the backend already did.
+
+### Upgrade notes
+
+- `compose.yml` and `compose.tls.yml` changed, so the Updates screen cannot install this release. Update the checkout and run `docker compose pull && docker compose up -d` as described in the README. The database image and the schema stay the same.
+- To go back to an earlier version on a panel with cascades, first remove the cascades whose entry has IPv6 in its Docker network, or reboot those entries afterwards: older versions do not know the IPv6 rules and leave them in place.
+
 ## [0.84.113] - 2026-12-26
 
 ### Security

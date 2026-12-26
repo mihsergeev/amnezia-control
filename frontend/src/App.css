@@ -1339,6 +1339,27 @@ input:focus {
   min-width: 140px;
 }
 
+label.import-key {
+  align-items: flex-start;
+  padding: 0.35rem 0;
+}
+
+.import-key-text {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.import-key-command {
+  display: block;
+  margin-top: 0.25rem;
+}
+
+.import-key-actions {
+  flex-wrap: wrap;
+}
+
 .group-caret {
   width: 0.85rem;
   font-size: 0.8rem;

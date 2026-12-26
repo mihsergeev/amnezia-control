@@ -406,12 +406,35 @@ class ImportPreview(BaseModel):
     has_password: bool
 
 
+class ImportHostKeysRequest(BaseModel):
+    """Одно из двух: ссылки vpn:// или список серверов."""
+    links: list[str] = []
+    text: str = ""
+
+
+class ImportHostKey(BaseModel):
+    host: str
+    port: int
+    known: bool = False  # ключ уже закреплен в панели
+    fingerprint: str = ""  # пусто, если ключ получить не удалось
+    key_type: str = ""
+    error: str = ""
+
+
+class ConfirmedHostKey(BaseModel):
+    host: str
+    port: int = Field(ge=1, le=65535)
+    fingerprint: str = Field(min_length=1, max_length=128)
+
+
 class ImportAmneziaRequest(BaseModel):
     links: list[str] = Field(min_length=1)
+    host_keys: list[ConfirmedHostKey] = []
 
 
 class ImportBulkRequest(BaseModel):
     text: str = Field(min_length=1)
+    host_keys: list[ConfirmedHostKey] = []
 
 
 class ImportResult(BaseModel):
@@ -982,6 +1005,7 @@ class ProtocolRemoveOut(BaseModel):
     snapshot: str  # id снимка конфига на ноде (для ручного восстановления)
     moved: list[str] = []  # каталоги конфига на хосте, переименованные в *.removed-*
     image: str = ""  # удаленный образ, если им больше никто не пользовался
+    closed_ports: list[str] = []  # порты, закрытые в ufw и firewalld: "443/tcp"
 
 
 class RevokeBulkItem(BaseModel):

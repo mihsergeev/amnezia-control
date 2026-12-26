@@ -65,7 +65,7 @@ def test_adding_and_checking_a_server_waits_for_the_node() -> None:
         assert long.fullmatch(path), path
     for path in ("/api/servers/order", "/api/servers/7/ssh-access", "/api/servers/status"):
         assert not long.fullmatch(path), path
-    for path in ("/api/import/amnezia", "/api/import/bulk"):
+    for path in ("/api/import/amnezia", "/api/import/bulk", "/api/import/host-keys"):
         assert _location("780s")[0].fullmatch(path), path
 
 

@@ -2355,10 +2355,13 @@ export function ServersPage({ onUnauthorized }: Props) {
           protocol={removeProto.protocol}
           onCancel={() => setRemoveProto(null)}
           onUnauthorized={onUnauthorized}
-          onRemoved={() => {
+          onRemoved={(closedPorts) => {
             const srv = removeProto.server
             setRemoveProto(null)
-            setNotice(t('Протокол удален с сервера «{name}», снимок конфига остался на ноде.', { name: srv.name }))
+            setNotice(
+              t('Протокол удален с сервера «{name}», снимок конфига остался на ноде.', { name: srv.name }) +
+                (closedPorts.length ? ' ' + t('Закрыты порты в фаерволе: {ports}.', { ports: closedPorts.join(', ') }) : ''),
+            )
             void load()
           }}
         />

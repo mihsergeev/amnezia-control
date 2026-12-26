@@ -1480,6 +1480,18 @@ const EN: Record<string, string> = {
   'Сервер добавлен. Перед отправкой пароля сверьте ключ SSH сервера:': 'The server is added. Check its SSH key before the password is sent:',
   'На самом сервере (консоль хостера или уже открытая сессия) выполните': 'On the server itself (the hosting console or an existing session) run',
   'Отпечатки должны совпасть. Пароль уйдет только серверу с этим ключом.': 'The fingerprints must match. The password goes only to a server with this key.',
+  'Закрыты порты в фаерволе: {ports}.': 'Firewall ports closed: {ports}.',
+  'Проверяю ключи серверов…': 'Fetching the server keys…',
+  'Сверьте ключи SSH перед отправкой паролей. Отметьте серверы, у которых отпечаток совпал. Остальные добавятся без автонастройки, их пароли не отправляются.':
+    'Check the SSH keys before the passwords are sent. Tick the servers whose fingerprint matches. The rest are added without auto-setup, and their passwords are not sent.',
+  'Отметить все': 'Select all',
+  'Импортировать с отмеченными ключами': 'Import with the selected keys',
+  'ключ уже закреплен в панели': 'the key is already pinned in the panel',
+  'ключ не совпадает с закрепленным в панели, возможна подмена': 'the key does not match the one pinned in the panel, the server may be impersonated',
+  'добавлен; отпечаток ключа SSH не подтвержден, пароль не отправлен — запустите «Скрипт»':
+    'added; the SSH key fingerprint was not confirmed, so the password was not sent — run the «Script»',
+  'добавлен; ключ SSH сервера не совпал с подтвержденным, пароль не отправлен':
+    'added; the SSH key of the server did not match the confirmed one, the password was not sent',
   'Не отправлять пароль': 'Do not send the password',
   'Ключ совпадает, подключиться': 'Key matches, connect',
   'Сервер создан. Пароль не отправлен: ключ сервера не подтвержден.': 'Server created. The password was not sent: the server key was not confirmed.',

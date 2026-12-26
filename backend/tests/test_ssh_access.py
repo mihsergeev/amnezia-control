@@ -261,6 +261,13 @@ async def test_not_prepared_jump_is_an_offline_check_not_an_api_failure(tmp_path
     assert result.ok is False and 'подготовьте' in result.error.lower()
 
 
+def pin(monkeypatch):
+    shown = asyncssh.generate_private_key('ssh-ed25519').convert_to_public()
+    async def fetch(*args, **kwargs): return shown, False
+    monkeypatch.setattr(sshops, 'fetch_host_key', fetch)
+    return sshops.fingerprint(shown)
+
+
 async def test_bootstrap_nonzero_exit_with_success_text_never_succeeds(tmp_path, monkeypatch):
     key, _ = key_paths(str(tmp_path)); public = ensure_panel_key(str(tmp_path))
     class Conn:
@@ -268,7 +275,7 @@ async def test_bootstrap_nonzero_exit_with_success_text_never_succeeds(tmp_path,
     @asynccontextmanager
     async def connect(*args, **kwargs): yield Conn()
     monkeypatch.setattr(sshops, 'connect', connect)
-    result = await sshops.bootstrap_server('192.0.2.1', 22, 'service', 'fixture', public, '192.0.2.7', key_path=key, trust_first_key=True)
+    result = await sshops.bootstrap_server('192.0.2.1', 22, 'service', 'fixture', public, '192.0.2.7', key_path=key, host_key_fingerprint=pin(monkeypatch))
     assert result.ok is False
 
 
@@ -288,7 +295,7 @@ async def test_bootstrap_second_session_failure_rolls_back_and_does_not_blame_pa
         elif failure == 'key': raise asyncssh.PermissionDenied('fixture')
         else: yield Check()
     monkeypatch.setattr(sshops, 'connect', connect)
-    result = await sshops.bootstrap_server('192.0.2.1', 22, 'service', 'fixture', public, '192.0.2.7', key_path=key, trust_first_key=True)
+    result = await sshops.bootstrap_server('192.0.2.1', 22, 'service', 'fixture', public, '192.0.2.7', key_path=key, host_key_fingerprint=pin(monkeypatch))
     assert result.ok is False and 'Неверный пароль' not in result.error
     assert len(commands)==2 and 'ACONTROL_KEY_ROLLEDBACK' in commands[1]
 

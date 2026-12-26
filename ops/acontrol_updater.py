@@ -314,7 +314,10 @@ class Panel:
         name = self.shadow_name(job)
         self.docker(
             "run", "-d", "--pull", "never", "--name", name,
-            "--network", f"{self.name}_internal", "--security-opt", "no-new-privileges", image,
+            "--network", f"{self.name}_internal", "--security-opt", "no-new-privileges",
+            # the same limits as in compose.yml, so a missing capability shows up here
+            "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "NET_BIND_SERVICE",
+            "--cap-add", "SETGID", "--cap-add", "SETUID", image,
         )
         try:
             self.check_frontend(shadow=name)
