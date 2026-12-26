@@ -385,7 +385,7 @@ export function Dashboard({ onUnauthorized }: Props) {
         </div>
       </div>
 
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
       {loading && !overview && <p className="muted">{t('загрузка…')}</p>}
 
       {overview && (

@@ -285,7 +285,7 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
         "@XRAY_CACHED@", cascade.xray_cached_image(),
     )
     script = p["base"] + "/exit.sh"
-    lines += ["EGRESS=$(ip -4 route show default | awk '/^default/ {print $5; exit}')",
+    lines += ["EGRESS=$(ip -4 route show default | awk '/^default/ {for (i = 1; i < NF; i++) if ($i == \"dev\") {print $(i+1); exit}}')",
               '[ -n "$EGRESS" ] || fail "exit egress"',
               f"LOCAL=$(ip -{cascade_endpoints.family(values['PEER'])} route get " + values["PEER"] + " | " + cascade._SRC_OF + " | head -1)",
               '[ -n "$LOCAL" ] || fail "exit source address"',
@@ -306,12 +306,24 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
         lines.append(cascade._put("/etc/systemd/system/" + name, text))
     if transport == "vless":
         # владелец контейнера проверен в preflight, создаст его снова exit.sh up
-        lines += [f"[ \"$REPLACE_XRAY\" -eq 0 ] || sudo docker rm -f {p['container_xray']} >/dev/null || fail 'exit container'"]
+        lines += [_firewalld("add", params),
+                  f"[ \"$REPLACE_XRAY\" -eq 0 ] || sudo docker rm -f {p['container_xray']} >/dev/null || fail 'exit container'"]
     lines += ["sudo systemctl daemon-reload",
               f"sudo systemctl enable {p['unit']} {p['timer']} >/dev/null 2>&1 || fail 'exit enable'",
               f"sudo systemctl restart {p['unit']} || fail 'exit start'",
               f"sudo systemctl start {p['timer']} || fail 'exit heal'"]
     return lines
+
+
+def _firewalld(action: str, params: dict) -> str:
+    """firewalld rejects in its own nftables table, an iptables ACCEPT does not help."""
+    peer = ipaddress.ip_address(params["entry_ip"])
+    rule = (f"rule family=ipv{peer.version} source address={peer} "
+            f"port port={int(params['port'])} protocol=tcp accept")
+    option = shlex.quote(f"--{action}-rich-rule={rule}")
+    return ("if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then "
+            f"sudo firewall-cmd --permanent {option} >/dev/null 2>&1; "
+            f"sudo firewall-cmd {option} >/dev/null 2>&1; fi")
 
 
 def remove(cid: int, transport: str, params: dict) -> str:
@@ -326,7 +338,9 @@ def remove(cid: int, transport: str, params: dict) -> str:
     runtime = RUNTIME.replace("@BASE@", p["base"]).replace("@LOCK@", p["lock"]).replace(
         "@XRAY_CACHED@", cascade.xray_cached_image(),
     )
+    firewalld = _firewalld("remove", params) if transport == "vless" else ""
     return guard + cascade.stop_units(p["timer"], p["heal"], p["unit"]) + f'''
+{firewalld}
 if sudo test -L {p['base']}/exit.env || sudo test -L {script}; then exit 73; fi
 if sudo test -f {p['base']}/exit.env; then
   sudo grep -qx 'OWNER={params["runtime_owner"]}' {p['base']}/exit.env || exit 73

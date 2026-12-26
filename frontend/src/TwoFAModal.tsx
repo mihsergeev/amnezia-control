@@ -131,7 +131,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
                 placeholder="123456"
               />
             </label>
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             <div className="modal-actions">
               <button
                 className="danger-solid"
@@ -169,7 +169,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
                 autoFocus
               />
             </label>
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             <div className="modal-actions">
               <button className="ghost" onClick={() => setSetup(null)}>
                 {t('Отмена')}
@@ -195,7 +195,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
                 onChange={(e) => setPassword(e.target.value)}
               />
             </label>
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             <div className="modal-actions">
               <button onClick={startSetup} disabled={busy || !password}>
                 {busy ? t('…') : t('Включить 2FA')}

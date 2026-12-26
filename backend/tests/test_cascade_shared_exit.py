@@ -570,3 +570,38 @@ def test_shared_exit_migration_keeps_data_and_blocks_unsafe_old_panel(tmp_path,m
         conn.execute(sa.text("UPDATE cascades SET params='{}'"));migration.downgrade()
         assert any(c['column_names']==['exit_server_id'] for c in sa.inspect(conn).get_unique_constraints('cascades'))
     engine.dispose()
+
+
+async def test_forced_delete_dismantles_the_exit_of_an_unreachable_entry(
+    client, auth_headers, session_factory, monkeypatch,
+):
+    """The exit container and its port could not be removed from the panel later."""
+    a, _, x, _ = await setup_nodes(session_factory)
+    async with session_factory() as session:
+        row = Cascade(entry_server_id=a, exit_server_id=x, transport='gre', status='ready', params=json.dumps(params()))
+        session.add(row)
+        await session.commit()
+        cid = row.id
+    removed = []
+
+    async def check(server, cascade_id, owner, side):
+        return "нет связи" if side == "entry" else ""
+
+    async def dismantle(server, script, cascade_id, side):
+        removed.append(side)
+        return ""
+
+    monkeypatch.setattr(api, "_check_remove_node", check)
+    monkeypatch.setattr(api, "_dismantle", dismantle)
+    assert (await client.delete(f'/api/cascades/{cid}', headers=auth_headers)).status_code == 502
+    assert removed == []
+    assert (await client.delete(f'/api/cascades/{cid}?force=true', headers=auth_headers)).status_code == 204
+    assert removed == ["exit"]
+
+
+def test_vless_exit_opens_its_port_in_firewalld():
+    values = params("vless") | {"entry_ip": "192.0.2.10", "port": 8443}
+    install = cascade_exit._firewalld("add", values)
+    assert "--add-rich-rule=rule family=ipv4 source address=192.0.2.10 port port=8443 protocol=tcp accept" in install
+    assert "--remove-rich-rule=" in cascade_exit.remove(1, "vless", values)
+    assert "firewall-cmd" not in cascade_exit.remove(1, "gre", params())

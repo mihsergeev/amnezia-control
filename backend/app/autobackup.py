@@ -67,14 +67,24 @@ def _stamp(name: str) -> datetime:
     return datetime.strptime(name[16:31], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
 
 
+def _dated(d: str) -> list[str]:
+    """Копии, в имени которых настоящая дата, от старых к новым. Файл вроде
+    acontrol-backup-20261399-... не участвует ни в сроках, ни в ротации."""
+    names = []
+    for fn in os.listdir(d):
+        try:
+            _NAME_RE.fullmatch(fn) and names.append((_stamp(fn), fn))
+        except ValueError:
+            continue
+    return [fn for _, fn in sorted(names)]
+
+
 def _prune(d: str, keep: int) -> None:
     """Ротация по дням, а не по штукам: последняя копия за каждый из keep
     последних дней и последняя за каждую из WEEKLY_KEEP недель. Раньше держали
     keep штук, и частые релизы (копия на каждый старт, "Сделать бэкап")
     вытесняли все старые копии за пару дней."""
-    files = sorted(
-        (fn for fn in os.listdir(d) if _NAME_RE.fullmatch(fn)), reverse=True
-    )
+    files = _dated(d)[::-1]
     if not files:
         return
     # отсчет от самой свежей копии: панель, выключенная на месяц, не должна
@@ -147,7 +157,7 @@ def save_checked(d: str, name: str, archive: bytes) -> tuple[str, list[str]]:
 def _until_due(data_dir: str, interval: float, now: datetime | None = None) -> float:
     """Сколько секунд до следующего бэкапа по времени последней копии (0 - пора)."""
     d = backups_dir(data_dir)
-    names = sorted(fn for fn in os.listdir(d) if _NAME_RE.fullmatch(fn)) if os.path.isdir(d) else []
+    names = _dated(d) if os.path.isdir(d) else []
     if not names:
         return 0
     age = ((now or datetime.now(timezone.utc)) - _stamp(names[-1])).total_seconds()
@@ -155,6 +165,7 @@ def _until_due(data_dir: str, interval: float, now: datetime | None = None) -> f
     return interval - age if 0 <= age < interval else 0
 
 
+FAILED_RETRY = 3600  # a failed copy is retried in an hour, not after a whole interval
 BUSY_RETRY = 300
 BUSY_TRIES = 12  # an hour of retries before a busy panel counts as a failed backup
 
@@ -181,6 +192,13 @@ async def backup_loop(
     if settings.backup_interval_hours <= 0:
         log.info("авто-бэкап выключен (backup_interval_hours=0)")
         return
+    try:  # обрывки прерванной записи: после старта панели их никто уже не допишет
+        d = ensure_backups_dir(settings.data_dir)
+        for name in os.listdir(d):
+            if name.endswith(".tar.gz.part"):
+                os.unlink(os.path.join(d, name))
+    except OSError:
+        log.warning("не удалось убрать обрывки бэкапа", exc_info=True)
     await asyncio.sleep(30)  # не блокируем старт
     interval = settings.backup_interval_hours * 3600
     # свежая копия уже есть (рестарт, релиз) - ждем ее срока, а не пишем новую
@@ -206,13 +224,13 @@ async def backup_loop(
         if ok:
             log.info("авто-бэкап записан, self-тест пройден: %s", path)
             if not _last_backup_ok:
-                _last_backup_ok = True
-                await alerts.maybe_alert(
+                # состояние меняем, только когда алерт принял хотя бы один канал:
+                # иначе он терялся вместе с моргнувшим Telegram
+                _last_backup_ok = await alerts.maybe_alert(
                     session_factory, settings,
                     alerts.Card("ok", "🗄", alerts.t("Авто-бэкап снова проходит"), alerts.t("самопроверка ок")),
                 )
         elif _last_backup_ok:  # переход ok → проблема: алертим один раз
-            _last_backup_ok = False
             if isinstance(exc, HTTPException) and exc.status_code == 409:
                 # Бэкап сознательно остановлен (незавершенная настройка SSH,
                 # идущее восстановление), а не сломан: говорим, что делать.
@@ -233,5 +251,5 @@ async def backup_loop(
                              problems="; ".join(problems)),
                 )
             log.error("проблема с бэкапом: %s", card.render()[0])
-            await alerts.maybe_alert(session_factory, settings, card)
-        await asyncio.sleep(interval)
+            _last_backup_ok = not await alerts.maybe_alert(session_factory, settings, card)
+        await asyncio.sleep(interval if ok else min(interval, FAILED_RETRY))

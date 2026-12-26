@@ -453,7 +453,7 @@ async def test_watch_hands_the_accepted_geo_pin_to_gateways(factory, sent) -> No
     settings = config.get_settings()
     pushed = []
 
-    async def push(c, entry, pin, settings):
+    async def push(c, entry, pin, settings, first):
         pushed.append((c.id, pin.split()[0]))
 
     current = OK + "CASCADE_REV=8\n"
@@ -525,3 +525,43 @@ async def test_awg_runtime_upgrade_does_not_wait_for_a_busy_exit(monkeypatch):
     finally:
         release.set()
         await holder
+
+
+async def test_undelivered_cascade_alert_is_repeated(factory, monkeypatch) -> None:
+    calls = []
+
+    async def send(cfg, text, *, html_text=None):
+        calls.append(text)
+        return ["Telegram: HTTP 502"] if len(calls) in (1, 3) else []
+
+    monkeypatch.setattr(alerts, "send_alert", send)
+    settings = config.get_settings()
+    grace = settings.cascade_down_minutes
+    for minutes in (0, grace, grace + 2, grace + 4):
+        await cascadewatch.watch_once(factory, settings, now=NOW + timedelta(minutes=minutes), check=_check(NO_EXIT))
+    assert len(calls) == 2  # down: refused, delivered, then silence
+    for minutes in (40, 42, 44):
+        await cascadewatch.watch_once(factory, settings, now=NOW + timedelta(minutes=minutes), check=_check(OK))
+    assert len(calls) == 4 and "снова работает" in calls[-1]
+
+
+async def test_working_gateway_after_a_failed_reinstall_is_watched_again(factory, sent) -> None:
+    async def state(status, result):
+        async with factory() as s:
+            row = await s.get(Cascade, 1)
+            row.status, row.error, row.result = status, "boom", json.dumps(result)
+            await s.commit()
+
+    async def status():
+        async with factory() as s:
+            return (await s.get(Cascade, 1)).status
+
+    settings = config.get_settings()
+    await state("error", {"failed_phase": "exit"})
+    await cascadewatch.watch_once(factory, settings, now=NOW, check=_check(NO_EXIT))
+    assert await status() == "error"
+    await cascadewatch.watch_once(factory, settings, now=NOW, check=_check(OK))
+    assert await status() == "ready" and (await _health(factory))["ok"] is True
+    await state("error", {})
+    await cascadewatch.watch_once(factory, settings, now=NOW, check=_check(OK))
+    assert await status() == "error"

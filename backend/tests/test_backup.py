@@ -373,6 +373,8 @@ async def test_restore_preserves_panel_state_if_replacement_fails(
         return replace(src, dest)
 
     async def fail_database_commit(session):
+        if not settings_file.exists():  # authentication releases its connection earlier
+            return await commit(session)
         assert settings_file.read_bytes() == b"archive-only file"
         assert not stale_key.exists()
         injected.append(fault)
@@ -803,3 +805,24 @@ async def test_restore_accepts_ordinary_long_names(client, auth_headers):
     tar = backup._open_restore_archive(buf.getvalue())
     assert tar.extractfile("db.json").read() == b"{}"
     assert len(tar.getnames()) == 2
+
+
+async def test_interrupted_restore_is_reported_and_its_files_stay(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import alerts, backup_files
+
+    cards = []
+
+    async def alert(session_factory, settings, card):
+        cards.append(card)
+
+    monkeypatch.setattr(alerts, "maybe_alert", alert)
+    settings = SimpleNamespace(data_dir=str(tmp_path))
+    await backup_files.report_interrupted(None, settings)
+    assert cards == []
+    work = tmp_path / f"{backup_files.WORK_PREFIX}test"
+    work.mkdir()
+    (work / "original").write_bytes(b"synthetic")
+    await backup_files.report_interrupted(None, settings)
+    assert len(cards) == 1 and (work / "original").is_file()

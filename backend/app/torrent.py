@@ -22,7 +22,7 @@ import shlex
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app import alerts, audit, awg, deploy, native_vpn, nodelock, openvpn, pausestore, settings_store, sshops
 from app.config import Settings
@@ -359,7 +359,6 @@ async def record(session_factory, settings: Settings, samples: list[dict],
     """Пишет попадания в torrent_hits, ставит на паузу (если включено) и шлет
     алерт о клиенте не чаще раза в сутки."""
     now = datetime.now(timezone.utc)
-    to_alert: list[tuple[Server, dict, str]] = []
     groups: dict[tuple[int, str], list[dict]] = {}
     for sample in samples:
         sid = sample["server_id"]
@@ -367,43 +366,55 @@ async def record(session_factory, settings: Settings, samples: list[dict],
             continue
         for hit in sample.get("torrent") or []:
             groups.setdefault((sid, hit["protocol"]), []).append(hit)
+    async with session_factory() as session:
+        cfg = await settings_store.get_alert_config(session, settings) if groups else {}
     # Порядок как в API/remove/expiry: сначала одна нода, затем ее транзакция.
     # Иначе autoflush предыдущего hit держал DB-lock, пока autopause ожидала
     # node-lock, а remove уже держал node-lock и ждал DELETE torrent_hits.
     for (sid, protocol), hits in groups.items():
-        server = servers[sid]
-        async with nodelock.hold(protocol, sid):
-            async with session_factory() as session:
-                for h in hits:
-                    row = await session.scalar(select(TorrentHit).where(
-                        TorrentHit.server_id == server.id,
-                        TorrentHit.protocol == protocol,
-                        TorrentHit.client_id == h["client_id"],
-                    ))
-                    if row is None:
-                        row = TorrentHit(server_id=server.id, protocol=protocol,
-                                         client_id=h["client_id"], hits=0, first_seen=now)
-                        session.add(row)
-                    row.hits = (row.hits or 0) + h["hits"]
-                    row.last_seen = now
-                    if h.get("name"):
-                        row.name = h["name"][:128]
-                    if h["hits"] < MIN_HITS:
-                        continue
-                    paused = ""
-                    if server.torrent_autopause:
-                        paused = await _autopause(session, settings, server, h)
-                    if not server.alerts_enabled:
-                        continue
-                    fresh = row.alerted_at is None or now - alerts._aware(row.alerted_at) >= ALERT_EVERY
-                    if fresh or paused == "ok":
-                        row.alerted_at = now
-                        to_alert.append((server, h, paused))
-                await session.commit()
-    async with session_factory() as session:
-        cfg = await settings_store.get_alert_config(session, settings) if to_alert else {}
-    if not to_alert or not alerts.alerts_enabled(cfg):
-        return
+        try:
+            to_alert = await _record_group(session_factory, settings, servers[sid], protocol, hits, now)
+            if alerts.alerts_enabled(cfg):
+                await _alert_hits(session_factory, settings, cfg, protocol, to_alert, now)
+        except Exception:  # noqa: BLE001 - занятая нода не должна терять попадания остальных
+            log.warning("торренты %s на %s не записаны", protocol, servers[sid].name, exc_info=True)
+
+
+async def _record_group(session_factory, settings: Settings, server: Server, protocol: str,
+                        hits: list[dict], now) -> list[tuple[Server, dict, str]]:
+    to_alert = []
+    async with nodelock.hold(protocol, server.id, wait=LOCK_WAIT):
+        async with session_factory() as session:
+            for h in hits:
+                row = await session.scalar(select(TorrentHit).where(
+                    TorrentHit.server_id == server.id,
+                    TorrentHit.protocol == protocol,
+                    TorrentHit.client_id == h["client_id"],
+                ))
+                if row is None:
+                    row = TorrentHit(server_id=server.id, protocol=protocol,
+                                     client_id=h["client_id"], hits=0, first_seen=now)
+                    session.add(row)
+                row.hits = (row.hits or 0) + h["hits"]
+                row.last_seen = now
+                if h.get("name"):
+                    row.name = h["name"][:128]
+                if h["hits"] < MIN_HITS:
+                    continue
+                paused = ""
+                if server.torrent_autopause:
+                    paused = await _autopause(session, settings, server, h)
+                if not server.alerts_enabled:
+                    continue
+                fresh = row.alerted_at is None or now - alerts._aware(row.alerted_at) >= ALERT_EVERY
+                if fresh or paused == "ok":
+                    to_alert.append((server, h, paused))
+            await session.commit()
+    return to_alert
+
+
+async def _alert_hits(session_factory, settings: Settings, cfg: dict, protocol: str,
+                      to_alert: list[tuple[Server, dict, str]], now) -> None:
     for server, h, paused in to_alert:
         detail = alerts.t(
             "{name}, {proto}: {hits} попыток за {mins} мин, торренты на сервере блокируются",
@@ -417,10 +428,14 @@ async def record(session_factory, settings: Settings, samples: list[dict],
                               detail=detail, err=paused)
         card = alerts.Card("warn", "🧲", alerts.t("Клиент качает торренты"), detail,
                            subject=server.name)
-        try:
-            await alerts.send_card(cfg, settings, card)
-        except Exception:  # noqa: BLE001
-            log.warning("алерт о торрентах не отправлен", exc_info=True)
+        # отметку о сутках тишины ставим только после доставки
+        if await alerts.deliver(cfg, settings, card):
+            async with session_factory() as session:
+                await session.execute(update(TorrentHit).where(
+                    TorrentHit.server_id == server.id, TorrentHit.protocol == protocol,
+                    TorrentHit.client_id == h["client_id"],
+                ).values(alerted_at=now))
+                await session.commit()
 
 
 async def _autopause(session, settings: Settings, server: Server, h: dict) -> str:

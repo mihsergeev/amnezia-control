@@ -32,6 +32,7 @@ ONLINE_WINDOW = 180  # секунд — пир считается онлайн, 
 # server_id нод, по которым уже отправлен алерт о смене host-ключа (чтобы не
 # спамить каждый цикл); снимается, когда нода снова успешно подключается
 _hostkey_alerted: set[int] = set()
+_hostkey_audited: set[int] = set()
 
 _ZERO = {"rx": 0, "tx": 0, "total": 0, "online": 0}
 
@@ -265,7 +266,12 @@ def _counter(value) -> int:
 
 
 def _known_id(cid) -> bool:
-    return isinstance(cid, str) and 0 < len(cid) <= 64 and "\x00" not in cid
+    return isinstance(cid, str) and 0 < len(cid) <= 64 and cid == _text(cid)
+
+
+def _text(value) -> str:
+    """Строка, которую примет база: без NUL и половинок эмодзи."""
+    return str(value or "").replace("\x00", "").encode("utf-8", "replace").decode()
 
 
 def _sanitize(sample: dict) -> dict:
@@ -274,11 +280,11 @@ def _sanitize(sample: dict) -> dict:
     rows = [c for c in sample["clients"] if _known_id(c["client_id"])]
     for c in rows:
         c["rx"], c["tx"] = _counter(c["rx"]), _counter(c["tx"])
-        c["name"] = str(c.get("name") or "").replace("\x00", "")[:128]
+        c["name"] = _text(c.get("name"))[:128]
     sample["clients"] = rows
     sample["known"] = [(proto, cid) for proto, cid in sample["known"] if _known_id(cid)]
     sample["torrent"] = [
-        h | {"hits": min(_counter(h["hits"]), 10**6), "name": str(h.get("name") or "").replace("\x00", "")}
+        h | {"hits": min(_counter(h["hits"]), 10**6), "name": _text(h.get("name"))}
         for h in sample["torrent"] if _known_id(h["client_id"])
     ]
     for key in ("rx_total", "tx_total"):
@@ -318,6 +324,21 @@ async def _renew_crl(conn, server: Server, nets: list[dict]) -> None:
             log.warning("CRL %s на %s не проверен: %s", protocol, server.name, type(exc).__name__)
 
 
+async def _optional(budget: asyncio.Timeout, limit: float, probe, fallback):
+    """Необязательная проба через внешний сервис. Не уложилась в остаток времени -
+    отдаем fallback: раньше общий предел терял весь снимок, и нода без доступа к
+    этим сервисам (вход каскада с мертвым выходом) выглядела офлайн."""
+    left = budget.when() - asyncio.get_running_loop().time() - 5
+    if left <= 0:
+        probe.close()
+        return fallback
+    try:
+        async with asyncio.timeout(min(limit, left)):
+            return await probe
+    except Exception:  # noqa: BLE001 - не критично
+        return fallback
+
+
 async def _sample_server(
     server: Server, key_path, timeout: int, hostkey_changed: set[int], session_factory=None
 ) -> dict | None:
@@ -326,7 +347,7 @@ async def _sample_server(
         # TCP-хендшейк, а последующие docker exec/wg show могут зависнуть (I/O-
         # сталл, зависший докер) и без таймаута заморозить весь gather — одна
         # плохая нода парализовала бы мониторинг всех остальных.
-        async with asyncio.timeout(max(timeout * 4, 30)):
+        async with asyncio.timeout(max(timeout * 4, 30)) as budget:
             async with sshops.connect(
                 server.host, server.ssh_port, server.ssh_user, key_path, timeout, **sshops.route_options(server)
             ) as conn:
@@ -376,17 +397,14 @@ async def _sample_server(
                 # адрес выхода клиентов - раз в EGRESS_TTL (ходит во внешний сервис)
                 host_egress = ""
                 if not server.country and not server.country_override:
-                    host_egress = await sshops.probe_host_egress(conn)
+                    host_egress = await _optional(budget, 12, sshops.probe_host_egress(conn), "")
                 egress = None
                 if (
                     check is not None
                     and check.amnezia_containers
                     and server_ops.egress_due(server, datetime.now(timezone.utc))
                 ):
-                    try:
-                        egress = await sshops.probe_egress(conn)
-                    except Exception:  # noqa: BLE001 — не критично
-                        egress = None
+                    egress = await _optional(budget, 30, sshops.probe_egress(conn), "")
     except sshops.HostKeyChangedError:
         # host-ключ ноды не совпал — сигналим наверх (возможен MITM/подмена)
         hostkey_changed.add(server.id)
@@ -494,6 +512,10 @@ async def collect_once(
                     await session.commit()
             except Exception:  # noqa: BLE001 - статусы и алерты важнее снимка
                 log.exception("ошибка сохранения трафика серверов")
+                # счетчики уже сдвинуты: прирост уйдет в следующий снимок
+                for s in stable:
+                    if s["delta"]:
+                        _pending[s["server_id"]] = s["delta"]
         try:
             await _store_node_metrics(
                 session_factory, settings, samples, names, enabled_server_ids
@@ -614,14 +636,15 @@ async def _awg_interface_alerts(session_factory, settings: Settings, check_map: 
     for sid, info in check_map.items():
         found = awg_heal.alert_cards(sid, names.get(sid, str(sid)), info)
         if sid in enabled_server_ids:
-            cards += found
+            cards += [(sid, card) for card in found]
     if not cards:
         return
     async with session_factory() as session:
         cfg = await settings_store.get_alert_config(session, settings)
     if alerts.alerts_enabled(cfg):
-        for card in cards:
-            await alerts.send_card(cfg, settings, card)
+        for sid, card in cards:
+            if not await alerts.deliver(cfg, settings, card):
+                awg_heal.alert_not_sent(sid, card)
 
 
 async def _handle_hostkey_alerts(
@@ -634,6 +657,7 @@ async def _handle_hostkey_alerts(
     for sid, online in online_map.items():
         if online:
             _hostkey_alerted.discard(sid)
+            _hostkey_audited.discard(sid)
     fresh = [
         sid for sid in hostkey_changed
         if sid not in _hostkey_alerted
@@ -643,10 +667,12 @@ async def _handle_hostkey_alerts(
         return
     async with session_factory() as session:
         for sid in fresh:
-            _hostkey_alerted.add(sid)
             name = names.get(sid, str(sid))
-            await audit.record(session, "система", "host_key_changed", name)
-            await alerts.security_alert(
+            if sid not in _hostkey_audited:
+                _hostkey_audited.add(sid)
+                await audit.record(session, "система", "host_key_changed", name)
+            # не ушло - повторим следующим циклом
+            if await alerts.security_alert(
                 session, settings,
                 alerts.Card(
                     "crit", "🔑", alerts.t("Сменился SSH-ключ сервера"),
@@ -656,7 +682,8 @@ async def _handle_hostkey_alerts(
                     subject=name,
                 ),
                 server_id=sid,
-            )
+            ):
+                _hostkey_alerted.add(sid)
 
 
 async def _store_client_samples(session_factory, samples) -> None:

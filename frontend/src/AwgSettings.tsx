@@ -26,7 +26,7 @@ export function AwgAdvanced({ params, onChange, loadDefaults }: {
     <summary>{t('Расширенные параметры AmneziaWG')}</summary>
     <p className="muted small">{t('Jc: количество мусорных пакетов, Jmin/Jmax: размер в байтах. S1-S4: дополнение пакетов. H1-H4: непересекающиеся диапазоны заголовков uint32. I1-I5: CPS-пакеты клиента. Пустые I2-I5 допустимы.')}</p>
     <p className="muted small">{t('Показаны параметры выбранной версии. Для 3.1 при RandomTrailers = on значения S1-S4 должны совпадать и быть >= 12. Параметры проверяются до применения.')}</p>
-    {error && <p className="form-error">{error}</p>}
+    {error && <p className="form-error">{t(error)}</p>}
     {loading && <p>{t('Загрузка...')}</p>}
     <div className="awg-settings-fields">
       {params && Object.entries(params).map(([key, value]) => <label key={key}>{key}
@@ -67,7 +67,7 @@ export function AwgSettingsModal({ serverId, protocol, onClose, onSaved, onUnaut
     <div className="clients-head"><h3>{t('Настройки AmneziaWG')}{value && ` ${value.version}`}</h3><button className="ghost" disabled={busy} onClick={onClose}>{t('Закрыть')}</button></div>
     <p className="muted small">{t('Изменение порта, подсети или обфускации отключит клиентов. Старые профили могут перестать работать. Сохраненные профили будут обновлены с прежними ключами: скачайте их заново и передайте клиентам. Для внешних клиентов нужен исходный профиль. Серверы с каскадами или нестандартными контейнерами защищены от изменения.')}</p>
     <p className="muted small">{t('Перед применением сохраняется резервная копия. При ошибке выполняется откат. Если связь прервется, повторный запрос сверит и восстановит состояние.')}</p>
-    {error && <p className="form-error">{error}</p>}
+    {error && <p className="form-error">{t(error)}</p>}
     {saved && <p className="status-ok">{t('Настройки сохранены. Скачайте существующие профили заново: ключи клиентов сохранены.')}</p>}
     {value && !saved && <form onSubmit={async e => {
       e.preventDefault(); setBusy(true); setError('')

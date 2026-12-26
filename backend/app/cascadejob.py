@@ -25,7 +25,8 @@ log = logging.getLogger("acontrol.cascade")
 
 _POLL_SECONDS = 4
 # геобазы с github и docker pull на медленном входе бывают долгими
-_MAX_SECONDS = 20 * 60
+# сборка AWG сама идет до image_build.BUILD_MINUTES, к ней Docker и геобазы
+_MAX_SECONDS = 45 * 60
 
 _tasks: dict[int, asyncio.Task] = {}
 # id каскада -> текущая фаза, лог и отдельные реальные этапы двух сторон
@@ -37,6 +38,10 @@ PHASE_LABEL = {"exit": "выход", "entry": "вход"}
 def running(cascade_id: int) -> bool:
     task = _tasks.get(cascade_id)
     return task is not None and not task.done()
+
+
+def any_running() -> bool:
+    return any(not task.done() for task in _tasks.values())
 
 
 def progress(cascade_id: int) -> dict:

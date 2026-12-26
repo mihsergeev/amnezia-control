@@ -16,7 +16,7 @@ CACHE_SHELL = r'''
 ac_image_cached() {
     local ref
     for ref in "$@"; do
-        if timeout --foreground --kill-after=1s 5s sudo docker image inspect "$ref" >/dev/null 2>&1; then
+        if sudo timeout --kill-after=1s 5s docker image inspect "$ref" >/dev/null 2>&1; then
             printf '%s\n' "$ref"
             return 0
         fi
@@ -31,7 +31,7 @@ ac_image_pull_attempt() {
     local seconds=$1 ref=$2 output status
     if output=$(
         set -o pipefail
-        LC_ALL=C timeout --foreground --kill-after=3s "${seconds}s" sudo docker pull -q "$ref" 2>&1 >/dev/null |
+        LC_ALL=C sudo timeout --kill-after=3s "${seconds}s" docker pull -q "$ref" 2>&1 >/dev/null |
             tail -c 8192
     ); then
         return 0

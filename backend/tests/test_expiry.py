@@ -621,3 +621,24 @@ async def test_warnings_are_aggregated_and_persisted(factory, monkeypatch):
         await session.commit()
     assert await expiry.warn_expiring(factory, settings) == 1
     assert cards[-1].title.text == "Клиент истекает через {days} дн."
+
+
+@pytest.mark.parametrize("pending", [True, False])
+async def test_unfinished_awg_recovery_is_reported_but_a_busy_node_is_not(factory, monkeypatch, pending):
+    from fastapi import HTTPException
+
+    from app.api.awg_settings import RecoveryPending
+
+    await _seed(factory, datetime.now(timezone.utc) - timedelta(hours=1))
+    reported = []
+
+    async def refuse(*a, **k):  # recover() and the node lock both answer 409
+        raise RecoveryPending("x") if pending else HTTPException(409, "busy")
+
+    async def capture(session_factory, settings, failed, now):
+        reported.extend(failed)
+
+    monkeypatch.setattr(expiry, "_expire_group", refuse)
+    monkeypatch.setattr(expiry, "_alert_failed", capture)
+    assert await expiry.expiry_once(factory, config.get_settings()) == 0
+    assert bool(reported) is pending

@@ -37,6 +37,24 @@ def _mkdir(directory: Path, created: list[Path]) -> None:
         created.append(path)
 
 
+async def report_interrupted(session_factory, settings) -> None:
+    """The process was killed in the middle of a restore: files may already be new
+    while the database is old. The originals stay in place for the owner."""
+    try:
+        names = sorted(p.name for p in Path(settings.data_dir).glob(WORK_PREFIX + "*") if p.is_dir())
+    except OSError:
+        return
+    if not names:
+        return
+    log.error("Interrupted panel restore; original files kept in %s", ", ".join(names))
+    from app import alerts  # noqa: PLC0415 - only this path needs it
+    await alerts.maybe_alert(session_factory, settings, alerts.Card(
+        "crit", "🗄", alerts.t("Восстановление панели прервано"),
+        alerts.t("остались каталоги {names} с исходными файлами. Если ноды недоступны, верните файлы "
+                 "из них или повторите восстановление", names=", ".join(names[:3])),
+    ))
+
+
 @contextmanager
 def replace_files(data_dir: str, files: dict[Path, tarfile.TarInfo],
                   stale: list[Path], tar: tarfile.TarFile):

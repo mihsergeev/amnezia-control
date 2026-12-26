@@ -95,7 +95,8 @@ export function ExpiryCell({
   disabled,
 }: {
   value: string | null | undefined
-  onSave: (iso: string | null) => Promise<void> | void
+  /** false - не сохранилось: редактор остается открытым */
+  onSave: (iso: string | null) => Promise<boolean | void> | boolean | void
   disabled?: boolean
 }) {
   const { t, lang } = useI18n()
@@ -107,8 +108,7 @@ export function ExpiryCell({
   async function save() {
     setSaving(true)
     try {
-      await onSave(draft)
-      setEditing(false)
+      if ((await onSave(draft)) !== false) setEditing(false)
     } finally {
       setSaving(false)
     }

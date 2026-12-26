@@ -19,7 +19,8 @@ log = logging.getLogger("acontrol.deploywatch")
 _tasks: set[asyncio.Task] = set()
 
 _POLL_SECONDS = 20
-_MAX_POLLS = 90  # 30 минут: загрузка образов и предел сборки (image_build.BUILD_MINUTES)
+WATCH_MINUTES = 40  # загрузка образов и предел сборки (image_build.BUILD_MINUTES)
+_MAX_POLLS = WATCH_MINUTES * 60 // _POLL_SECONDS
 
 
 async def _watch(
@@ -97,6 +98,13 @@ async def _watch_job(host, port, user, tag, label, server_id, session_factory, s
             )
             return
     await report(code="timeout", stage="verify")
+    await alerts.maybe_alert(
+        session_factory, settings,
+        alerts.Card("crit", "🚀", alerts.t("Развертывание {proto} не завершилось за {mins} мин",
+                                            proto=tag.upper(), mins=WATCH_MINUTES),
+                    alerts.t("лог в карточке сервера"), subject=label),
+        server_id=server_id,
+    )
 
 
 def spawn(app, server, tag: str, after_done=None) -> None:

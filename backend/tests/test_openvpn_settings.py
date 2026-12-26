@@ -323,7 +323,7 @@ def test_deploy_script_carries_settings() -> None:
     assert "OVPN_NET='10.40.13.0 255.255.255.0'" in script
     assert "CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305" in script
     # settings are applied before the live container is removed
-    assert script.index('fail "OpenVPN settings"') < script.index('docker rm -f "$SRC"')
+    assert script.index('fail "OpenVPN settings"') < script.index('ac_set_aside "$SRC"')
     assert _decoded(script, "SETTINGS_OK") == openvpn._OVPN_SETTINGS
     assert _decoded(script, "Container startup") == openvpn._OVPN_START
     plain = openvpn.build_deploy_script(8443, "tile.openstreetmap.org", "203.0.113.9")

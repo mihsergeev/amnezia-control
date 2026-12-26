@@ -125,8 +125,12 @@ card(){  # card "уровень|заголовок|подробность"
 # Дебаунс: тревогу шлём лишь после STRIKES проверок ПОДРЯД с проблемой — чтобы
 # кратковременные события (рестарт панели при деплое, разовый блип канала) не
 # будили сторожа. Состояние: строка1 = слали ли уже (ok|problem), строка2 = стрик.
-alerted=$(sed -n 1p "$STATE" 2>/dev/null); [ -z "$alerted" ] && alerted=ok
-strikes=$(sed -n 2p "$STATE" 2>/dev/null); case "$strikes" in ''|*[!0-9]*) strikes=0;; esac
+# Диск полон - обычная причина упавшей панели, и тогда состояние не записать:
+# серия не набиралась бы никогда. Запасная копия лежит в /run (память).
+SPARE="/run/$(printf %s "${STATE#/}" | tr / _)"
+[ -s "$SPARE" ] && STATE_FROM="$SPARE" || STATE_FROM="$STATE"
+alerted=$(sed -n 1p "$STATE_FROM" 2>/dev/null); [ -z "$alerted" ] && alerted=ok
+strikes=$(sed -n 2p "$STATE_FROM" 2>/dev/null); case "$strikes" in ''|*[!0-9]*) strikes=0;; esac
 
 if [ -n "$problem" ]; then
   strikes=$((strikes + 1))
@@ -141,4 +145,5 @@ else
   fi
 fi
 mkdir -p "$(dirname "$STATE")" 2>/dev/null
-printf '%s\n%s\n' "$alerted" "$strikes" > "$STATE"
+save(){ printf '%s\n%s\n' "$alerted" "$strikes" > "$1" && [ -s "$1" ]; } 2>/dev/null
+if save "$STATE"; then rm -f "$SPARE"; else save "$SPARE"; fi

@@ -480,7 +480,7 @@ async def set_limit(
 @bulk_issue_state.guard()
 @ssh_access.serialized
 async def bootstrap_server(
-    server_id: int, body: BootstrapRequest, _: CurrentUser, session: SessionDep
+    server_id: int, body: BootstrapRequest, user: CurrentUser, session: SessionDep
 ) -> Server:
     server = await _get_or_404(server_id, session)
     await ssh_access.require_idle(session, server.id)
@@ -488,6 +488,7 @@ async def bootstrap_server(
         session, server, body.password, get_settings(), body.become_password,
         host_key_fingerprint=body.host_key_fingerprint,
     )
+    await audit.record(session, user.username, "server_bootstrap", server.name, "" if ok else "не удалось")
     if not ok:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, error)
     return server
@@ -572,17 +573,20 @@ async def preview_ssh_access(server_id: int, body: SshAccessFields, _: CurrentUs
 
 
 @router.post("/{server_id}/ssh-access/apply", response_model=ServerOut)
-async def apply_ssh_access(server_id: int, body: SshAccessApply, _: CurrentUser, session: SessionDep):
-    return await ssh_access.apply(session, await _get_or_404(server_id, session), body.token, get_settings())
+async def apply_ssh_access(server_id: int, body: SshAccessApply, user: CurrentUser, session: SessionDep):
+    server = await ssh_access.apply(session, await _get_or_404(server_id, session), body.token, get_settings())
+    await audit.record(session, user.username, "ssh_access_apply", server.name)
+    return server
 
 
 @router.post("/{server_id}/ssh-access/prepare", response_model=ServerOut)
 @bulk_issue_state.guard()
 @ssh_access.serialized
-async def prepare_ssh_access(server_id: int, _: CurrentUser, session: SessionDep):
+async def prepare_ssh_access(server_id: int, user: CurrentUser, session: SessionDep):
     server = await _get_or_404(server_id, session)
     await ssh_access.require_idle(session, server.id)
     await ssh_access.prepare_jump(session, server, get_settings())
+    await audit.record(session, user.username, "ssh_access_prepare", server.name)
     try:
         await ssh_access.verify(server, get_settings())
     except Exception as exc:

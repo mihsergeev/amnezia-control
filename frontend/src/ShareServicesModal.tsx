@@ -168,7 +168,7 @@ export function ShareServicesModal({ onClose, onUnauthorized }: Props) {
               </p>
             </div>
 
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
 
             <div className="modal-actions">
               <button

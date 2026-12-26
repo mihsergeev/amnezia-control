@@ -415,7 +415,9 @@ async def expiry_once(
             log.exception("ошибка отзыва истекших %s на сервере %s", protocol, server_id)
             # 409 - нода занята другой операцией, это пройдет само. Остальное
             # повторялось каждый проход, а владелец об этом не узнавал
-            if not (isinstance(exc, HTTPException) and exc.status_code == 409):
+            from app.api.awg_settings import RecoveryPending
+            if isinstance(exc, RecoveryPending) or not (
+                    isinstance(exc, HTTPException) and exc.status_code == 409):
                 await _note_failed_group(session_factory, server_id, lims, failed)
     if revoked:
         log.info("авто-отзыв истёкших клиентов: %d", revoked)

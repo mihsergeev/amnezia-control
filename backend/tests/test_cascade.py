@@ -794,7 +794,9 @@ iptables() {
       echo '-A ACONTROL_CASCADE -m conntrack --ctstate DNAT -j RETURN'
       echo '-A ACONTROL_CASCADE -p tcp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100'
       echo '-A ACONTROL_CASCADE -p udp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100'
+      echo '-A ACONTROL_CASCADE -m addrtype --dst-type LOCAL -j RETURN'
       echo '-A ACONTROL_CASCADE -p icmp -j DROP'
+      echo '-A ACONTROL_CASCADE -j DROP'
       if [ "${live_jump_removed:-no}" = no ]; then
         echo '-A PREROUTING -i docker0 -j ACONTROL_CASCADE'
       fi
@@ -856,7 +858,9 @@ ip() {
             "iptables -w -t mangle -D ACONTROL_CASCADE -m conntrack --ctstate DNAT -j RETURN",
             "iptables -w -t mangle -D ACONTROL_CASCADE -p tcp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100",
             "iptables -w -t mangle -D ACONTROL_CASCADE -p udp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100",
+            "iptables -w -t mangle -D ACONTROL_CASCADE -m addrtype --dst-type LOCAL -j RETURN",
             "iptables -w -t mangle -D ACONTROL_CASCADE -p icmp -j DROP",
+            "iptables -w -t mangle -D ACONTROL_CASCADE -j DROP",
             "iptables -w -t mangle -X ACONTROL_CASCADE",
             "ip -4 rule del pref 100 from all fwmark 0x100 lookup 241",
             "ip -4 rule del pref 101 from all fwmark 0x100 lookup 241",
@@ -880,11 +884,10 @@ modprobe() { return 0; }
 docker() { return 1; }
 ip() { return 0; }
 logger() { return 0; }
-iptables() {
-  case "$*" in
-    *"-p tcp -j TPROXY"*) [ "$FAULT" != tcp ] ;;
-    *) return 0 ;;
-  esac
+iptables() { return 0; }
+# a kernel without TPROXY refuses the whole table
+iptables-restore() {
+  if grep -q TPROXY; then [ "$FAULT" != tcp ]; else echo "drop only"; fi
 }
 '''
     result = subprocess.run(
@@ -893,6 +896,9 @@ iptables() {
         capture_output=True, text=True,
     )
     assert result.returncode == int(fails), result.stderr
+    # no internet for the clients then, but no direct egress either
+    assert ("drop only" in result.stdout) is fails
+
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
 @pytest.mark.parametrize("action", ["up", "heal"])
@@ -913,6 +919,7 @@ modprobe() { return 0; }
 docker() { return 1; }
 logger() { return 0; }
 iptables() { return 0; }
+iptables-restore() { cat >/dev/null; }
 ip() {
   case "$*" in
     'rule show') cat rules ;;
@@ -947,6 +954,7 @@ ip() {
     *) return 0 ;;
   esac
 }
+iptables-restore() { sed 's/^/restore: /' >> "$LOG"; }
 iptables() {
   echo "iptables $*" >> "$LOG"
   case "$*" in
@@ -954,7 +962,7 @@ iptables() {
       [ "$CHAIN_STATE" = legacy ] || return 1
       echo '-A ACONTROL_CASCADE -p tcp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100'
       echo '-A ACONTROL_CASCADE -p udp -j TPROXY --on-port 12350 --on-ip 127.0.0.1 --tproxy-mark 0x100/0x100' ;;
-    '-t mangle -C ACONTROL_CASCADE -p icmp -j DROP') return 1 ;;
+    '-t mangle -C ACONTROL_CASCADE -j DROP') return 1 ;;
     *'-C '*) return 0 ;;
     *) return 0 ;;
   esac
@@ -971,25 +979,61 @@ def _run_tproxy(action: str, chain_state: str, tmp_path) -> list[str]:
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    return [line for line in log.read_text().splitlines() if " -A ACONTROL_CASCADE " in line or " -F ACONTROL_CASCADE" in line]
+    return [line for line in log.read_text().splitlines() if "-A ACONTROL_CASCADE " in line or " -F ACONTROL_CASCADE" in line]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
-def test_tproxy_chain_drops_client_icmp_after_local_exceptions(tmp_path) -> None:
-    # ping клиентов не проходит через шлюз (только TCP/UDP) и не должен уходить с адреса входа
-    appended = _run_tproxy("up", "fresh", tmp_path)
-    rules = [line.split(" -A ACONTROL_CASCADE ", 1)[1] for line in appended if " -A " in line]
-    assert rules[-1] == "-p icmp -j DROP"
-    assert rules.index("-p icmp -j DROP") > max(i for i, rule in enumerate(rules) if rule.endswith("-j RETURN"))
-    assert "-d 10.0.0.0/8 -j RETURN" in rules and "-d 192.0.2.10 -j RETURN" in rules
+@pytest.mark.parametrize("action", ["up", "heal"])
+def test_tproxy_chain_drops_everything_the_gateway_cannot_take(action, tmp_path) -> None:
+    # ping, ESP и GRE клиентов не проходят через шлюз (только TCP/UDP) и не должны
+    # уходить с адреса входа. Цепочка ставится одной подменой, без пустого окна
+    changes = _run_tproxy(action, "fresh", tmp_path)
+    assert all(line.startswith("restore: ") for line in changes)
+    rules = [line.split("-A ACONTROL_CASCADE ", 1)[1] for line in changes]
+    assert rules[-1] == "-j DROP" and all("-j TPROXY" in r for r in rules[-3:-1])
+    assert "-d 10.0.0.0/8 -j RETURN" in rules and "-m addrtype --dst-type LOCAL -j RETURN" in rules
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
-def test_heal_adds_icmp_drop_to_a_legacy_chain_without_flushing(tmp_path) -> None:
-    # цепочка прошлой ревизии: TPROXY на месте, запрета ICMP нет. Без -F, чтобы не
+def test_up_does_not_touch_a_working_chain(tmp_path) -> None:
+    changes = _run_tproxy("up", "legacy", tmp_path)
+    assert changes == ["iptables -t mangle -A ACONTROL_CASCADE -j DROP"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("enabled", [True, False])
+def test_guard_blocks_direct_egress_before_docker_starts(enabled, tmp_path) -> None:
+    script = cascade._fill(cascade._TPROXY_SH).replace(f"{cascade.DIR}/bridges", str(tmp_path / "bridges"))
+    (tmp_path / "bridges").write_text("br-aaaabbbbcccc\n")
+    fakes = _TPROXY_FAKES.replace("docker() { return 1; }", "docker() { echo docker >> \"$LOG\"; }").replace(
+        "*'-C '*) return 0", "*'-C '*) return 1")
+    log = tmp_path / "log"
+    result = subprocess.run(
+        [shutil.which("bash"), "-s", "--", "guard"], capture_output=True, text=True, timeout=10,
+        input=f"LOG={log}\nCHAIN_STATE=fresh\nsystemctl() {{ {'true' if enabled else 'false'}; }}\n" + fakes + script)
+    assert result.returncode == 0, result.stderr
+    text = log.read_text() if log.exists() else ""
+    assert "docker" not in text.splitlines()  # the daemon is not running yet
+    for bridge in ("docker0", "br-aaaabbbbcccc"):
+        assert (f"PREROUTING -i {bridge} -j ACONTROL_CASCADE" in text or f"PREROUTING 1 -i {bridge} -j ACONTROL_CASCADE" in text) is enabled
+
+
+def test_guard_unit_is_installed_and_removed() -> None:
+    unit = "/etc/systemd/system/acontrol-cascade-guard.service"
+    assert "Before=docker.service" in cascade._GUARD_UNIT
+    for script in (cascade.build_entry_script("vless", "198.51.100.20", 3, VLESS), cascade.build_entry_upgrade()):
+        assert unit in script and "enable acontrol-cascade-guard.service" in script
+    assert "acontrol-cascade-guard.service" in cascade.build_remove_entry()
+    # остановка networkd не должна снимать правила
+    assert "\nPartOf=" not in cascade._TPROXY_UNIT + cascade._GRE_UNIT
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+def test_heal_adds_the_final_drop_to_a_legacy_chain_without_flushing(tmp_path) -> None:
+    # цепочка прошлой ревизии: TPROXY на месте, общего запрета нет. Без -F, чтобы не
     # открыть окно, в котором клиенты выходят мимо шлюза
     changes = _run_tproxy("heal", "legacy", tmp_path)
-    assert changes == ["iptables -t mangle -A ACONTROL_CASCADE -p icmp -j DROP"]
+    assert changes == ["iptables -t mangle -A ACONTROL_CASCADE -j DROP"]
 
 
 def test_entry_upgrade_triggered_by_new_script_revision() -> None:
@@ -997,7 +1041,7 @@ def test_entry_upgrade_triggered_by_new_script_revision() -> None:
     assert int(cascade.SCRIPTS_REV) >= 7
     assert f"# rev {cascade.SCRIPTS_REV}" in cascade._fill(cascade._TPROXY_SH)
     script = cascade._fill(cascade._TPROXY_SH)
-    assert "-p icmp -j DROP" in script
+    assert '-A $CHAIN -j DROP' in script
     assert cascade._put(f"{cascade.DIR}/cascade-tproxy.sh", script, "755") in cascade.build_entry_upgrade()
 
 

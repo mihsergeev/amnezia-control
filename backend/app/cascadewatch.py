@@ -17,7 +17,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app import (alerts, cascade, cascade_awg, cascade_exit, cascade_lock, cascade_observations, cascade_routes,
                  cascadejob, geo, geo_vet, nodelock, settings_store)
@@ -91,10 +91,14 @@ def _since(health: dict, now: datetime) -> datetime:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
-async def _push_geo_pin(c: Cascade, entry: Server, pin: str, settings: Settings) -> None:
+async def _push_geo_pin(c: Cascade, entry: Server, pin: str, settings: Settings, first: bool = False) -> None:
     """Give the gateway the geo databases release the panel accepted, and fetch it
-    now instead of waiting for the daily timer. The updater checks the hashes."""
-    command = cascade.geo_pin_command(pin) + " && sudo systemctl start --no-block acontrol-cascade-geo.service"
+    now only when the gateway had none: a new release comes several times a day, and
+    each update restarts the gateway and drops client connections. The nightly timer
+    fetches the pinned release. The updater checks the hashes."""
+    command = cascade.geo_pin_command(pin)
+    if first:
+        command += " && sudo systemctl start --no-block acontrol-cascade-geo.service"
     async with nodelock.connect("cascade", entry.id, cascadejob.connect(entry, settings)) as conn:
         result = await conn.run(command, check=False, timeout=60)
     if result.exit_status == 0:
@@ -120,10 +124,11 @@ def next_health(health: dict, ok: bool, reason: str, now: datetime, grace: timed
 
 
 async def _send(session, settings: Settings, entry: str, exit_: str, event: str,
-                reason: str, mins: int) -> None:
+                reason: str, mins: int) -> bool:
+    """False - ни один канал не принял сообщение, его стоит повторить."""
     cfg = await settings_store.get_alert_config(session, settings)
     if not alerts.alerts_enabled(cfg):
-        return
+        return True
     t = alerts.t
     if event == "down":
         card = alerts.Card("crit", "", t("Каскад не работает больше {mins} мин", mins=mins),
@@ -131,7 +136,24 @@ async def _send(session, settings: Settings, entry: str, exit_: str, event: str,
     else:
         card = alerts.Card("ok", "", t("Каскад снова работает"), t("выход {exit}", exit=exit_),
                            subject=entry)
-    await alerts.send_card(cfg, settings, card)
+    return await alerts.deliver(cfg, settings, card)
+
+
+async def _return_to_ready(session_factory, c: Cascade, kv: dict, now: datetime) -> None:
+    """A failed reinstall keeps the previous gateway running. Such a cascade carries
+    clients, so it goes back under watch: alerts, geo databases, route changes."""
+    res = cascade.check_result(kv)
+    ok, _reason = cascade.health(c.transport, kv, res)
+    if not ok:
+        return
+    result = {**res, "checked_at": now.isoformat(), "health": {"ok": True, "checked_at": now.isoformat()}}
+    async with session_factory() as session:
+        saved = await session.execute(update(Cascade).where(
+            Cascade.id == c.id, Cascade.status == "error", Cascade.params == c.params,
+        ).values(status="ready", error="", result=json.dumps(result)).execution_options(synchronize_session=False))
+        await session.commit()
+    if saved.rowcount:
+        log.info("каскад %s: прежний шлюз работает, снова под наблюдением", c.id)
 
 
 async def watch_once(session_factory, settings: Settings, *, now: datetime | None = None,
@@ -140,7 +162,9 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
     """Одна проверка всех готовых каскадов. check(entry) -> вывод проверки (для тестов)."""
     grace = timedelta(minutes=max(0, settings.cascade_down_minutes))
     async with session_factory() as session:
-        rows = list(await session.scalars(select(Cascade).where(Cascade.status == "ready")))
+        rows = list(await session.scalars(select(Cascade).where(Cascade.status.in_(("ready", "error")))))
+        # из неудачных - только те, где упала установка на ноде: прежний шлюз мог уцелеть
+        rows = [c for c in rows if c.status == "ready" or json.loads(c.result or "{}").get("failed_phase")]
         names = dict((await session.execute(select(Server.id, Server.name))).all())
         ids = {server_id for c in rows for server_id in (c.entry_server_id, c.exit_server_id)}
         nodes = {
@@ -168,6 +192,9 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
             continue
         stamp = now or datetime.now(timezone.utc)
         kv = cascade.parse_kv(out)
+        if c.status == "error":
+            await _return_to_ready(session_factory, c, kv, stamp)
+            continue
         next_exit_check = awg_exit_checks.get(generation, stamp)
         if await ensure_awg_runtime(c, entry, nodes.get(c.exit_server_id), settings, kv,
                                     recheck_exit=stamp >= next_exit_check):
@@ -179,7 +206,7 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
                 log.warning("каскад %s: правила шлюза не обновлены: %s", c.id, exc)
         if geo_pin and kv.get("rev") and kv.get("gw") == "yes" and kv.get("geopin", "") != geo_pin.split()[0]:
             try:
-                await (push_pin or _push_geo_pin)(c, entry, geo_pin, settings)
+                await (push_pin or _push_geo_pin)(c, entry, geo_pin, settings, not kv.get("geopin"))
             except Exception as exc:  # noqa: BLE001 - the next round tries again
                 log.warning("каскад %s: геобазы шлюзу не переданы: %s", c.id, exc)
         res = cascade.check_result(kv)
@@ -216,11 +243,16 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
                     continue
                 await session.commit()
                 if event:
-                    await _send(
+                    sent = await _send(
                         session, settings, names.get(c.entry_server_id, "?"),
                         names.get(c.exit_server_id, "?"), event, reason,
                         settings.cascade_down_minutes,
                     )
+                    if not sent:
+                        old = json.dumps(result)
+                        health["alerted"] = event == "up"
+                        await cascade_observations.save(session, generation, old, result)
+                        await session.commit()
                 break
 
 

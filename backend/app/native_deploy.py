@@ -213,8 +213,8 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
               "--log-opt max-size=10m --log-opt max-file=2 -e GODEBUG=multipathtcp=0 \"$IMAGE\" >/dev/null",
               f'for n in $(seq 1 60); do sudo docker exec "$C" sh -c {shlex.quote(health)} >/dev/null 2>&1 && break; sleep 1; done',
               f'sudo docker exec "$C" sh -c {shlex.quote(health)} >/dev/null 2>&1',
-              f'if command -v ufw >/dev/null; then sudo ufw allow {port}/{transport} >/dev/null; '
-              f'sudo ufw route allow proto {transport} from any to any port {port} >/dev/null; fi',
+              f'if command -v ufw >/dev/null; then sudo ufw allow {port}/{transport} >/dev/null || true; '
+              f'sudo ufw route allow proto {transport} from any to any port {port} >/dev/null || true; fi',
               'FINISHED=yes; if [ -n "$OLD" ]; then sudo docker rm "$OLD" >/dev/null; fi',
               'echo DEPLOY_DONE']
     return "\n".join(lines) + "\n"

@@ -39,7 +39,7 @@ from app.api import (
     xray,
 )
 from app.autobackup import backup_loop
-from app import awg_boot, geo_vet
+from app import awg_boot, backup_files, geo_vet
 from app.client_diagnostics import Checks
 from app.cascadewatch import cascade_watch_loop
 from app.bootstrap import ensure_admin, prune_api_key_scopes
@@ -104,6 +104,7 @@ def create_app() -> FastAPI:
         from app import ssh_access
         async with session_factory() as session:
             await ssh_access.recover(session, settings)
+        await backup_files.report_interrupted(session_factory, settings)
         task = asyncio.create_task(background(collector_loop(session_factory, settings), "system", "collect"))
         backup_task = asyncio.create_task(background(backup_loop(session_factory, settings), "backup", "backup"))
         expiry_task = asyncio.create_task(background(expiry_loop(session_factory, settings), "clients", "remove"))

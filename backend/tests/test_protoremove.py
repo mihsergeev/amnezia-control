@@ -57,9 +57,9 @@ async def test_remove_snapshots_then_moves_config_dirs(monkeypatch):
     assert res.container == "amnezia-awg" and res.kind == "awglegacy"
     assert res.moved == ["/opt/amnezia/awg.removed-20261027-120001"]
     assert res.image == "amnezia-awg"
-    assert "C=amnezia-awg;" in conn.cmds[0]
+    assert "C=amnezia-awg;" in conn.cmds[-1]
     # переименовываются только каталоги Amnezia и панели
-    assert "/opt/amnezia/*|/opt/acontrol/*)" in conn.cmds[0]
+    assert "/opt/amnezia/*|/opt/acontrol/*)" in conn.cmds[-1]
 
 
 async def test_remove_aborts_without_snapshot(monkeypatch):
@@ -72,7 +72,7 @@ async def test_remove_aborts_without_snapshot(monkeypatch):
     conn = _Conn("REMOVED\n")
     with pytest.raises(protoremove.RemoveError, match="снимок"):
         await protoremove.remove(conn, "awg")
-    assert conn.cmds == []  # до docker rm дело не дошло
+    assert not any("docker rm" in cmd for cmd in conn.cmds)  # до docker rm дело не дошло
 
 
 async def test_lone_legacy_is_found_under_awg_tab(monkeypatch):

@@ -184,6 +184,8 @@ export function DeployModal({
         if ((xraySetup || awgSetup || cloakSetup) && err instanceof ApiError && [409, 422].includes(err.status)) {
           setConfigured(false)
         }
+        // ответ потерялся, а установка могла начаться: следим за ее ходом
+        if (!(err instanceof ApiError) || err.status === 502 || err.status === 504) schedule(2500)
         return
       }
       schedule(2500)
@@ -267,7 +269,7 @@ export function DeployModal({
           {failed && <span className="status-fail">{t('✗ ошибка (см. лог)')}</span>}
         </div>}
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
         {!error && pollWarn && (
           <p className="muted small">{t('Не удалось получить статус, повторяем запрос...')}</p>
         )}

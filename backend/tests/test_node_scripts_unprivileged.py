@@ -50,10 +50,10 @@ def test_scripts_are_valid_shell():
 @pytest.mark.parametrize("live, ok", [(CONF, True), (CONF + "\n[Peer]\nPublicKey = new\n", False)])
 def test_inplace_rebuild_stops_when_clients_changed_during_the_build(tmp_path, live, ok):
     lines = deploy.build_script_upgrade31(CONF, rebuild=True).splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("NOW=$(sudo docker"))
+    start = next(i for i, line in enumerate(lines) if line.startswith("read_conf()"))
     end = next(i for i, line in enumerate(lines) if "[3/5]" in line)
     encoded = base64.b64encode(live.encode()).decode()
-    program = ("set -e; CONT=c; log(){ :; }\nsudo() { \"$@\"; }\n"
+    program = ("set -e; CONT=c; LIVE=yes; log(){ :; }\nsudo() { \"$@\"; }\n"
                f"docker() {{ echo {encoded} | base64 -d; }}\n" + "\n".join(lines[start:end]) + "\necho REPLACED\n")
     done = subprocess.run([BASH, "-c", program], capture_output=True, text=True)
     assert ("REPLACED" in done.stdout) is ok, done.stdout + done.stderr

@@ -93,18 +93,15 @@ jobs:
   published-image-scan:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [backend, frontend]
     steps:
-      - name: Trivy scan (published backend image)
+      - name: Trivy scan (published ${{ matrix.image }} image)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/mihsergeev/amnezia-control-backend:latest
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-      - name: Trivy scan (published frontend image)
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ghcr.io/mihsergeev/amnezia-control-frontend:latest
+          image-ref: ghcr.io/mihsergeev/amnezia-control-${{ matrix.image }}:latest
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"

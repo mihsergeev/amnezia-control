@@ -79,10 +79,11 @@ async def test_blocked_backup_alert_names_the_real_reason(tmp_path, monkeypatch)
 
     async def capture(session_factory, settings, card):
         cards.append(card)
+        return True
 
     async def fake_sleep(seconds):
         sleeps.append(seconds)
-        if seconds == 24 * 3600:
+        if seconds == autobackup.FAILED_RETRY:
             raise asyncio.CancelledError
 
     settings = type("S", (), {"backup_interval_hours": 24, "data_dir": str(tmp_path)})()
@@ -167,3 +168,24 @@ async def test_unreadable_last_copy_does_not_kill_the_backup_task(tmp_path, monk
     except asyncio.CancelledError:
         pass
     assert calls == [1] and sleeps == [30, 24 * 3600]
+
+
+async def test_unfinished_copies_are_removed_on_start(tmp_path, monkeypatch):
+    import asyncio
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    part, done = backups / "acontrol-backup-20261226-030000.tar.gz.part", backups / "acontrol-backup-20261225-030000.tar.gz"
+    part.write_bytes(b"x")
+    done.write_bytes(b"x")
+
+    async def stop(seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(autobackup.asyncio, "sleep", stop)
+    settings = type("S", (), {"backup_interval_hours": 24, "data_dir": str(tmp_path)})()
+    try:
+        await autobackup.backup_loop(None, settings)
+    except asyncio.CancelledError:
+        pass
+    assert done.exists() and not part.exists()

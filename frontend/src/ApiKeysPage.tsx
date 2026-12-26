@@ -163,7 +163,7 @@ export function ApiKeysPage({ onUnauthorized }: Props) {
         </p>
       </div>
 
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
 
       {fresh && (
         <div className="card">

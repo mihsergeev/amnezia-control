@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
-from app import xray
+from app import nodejson, xray
 
 
 class ManagementUnavailable(xray.XrayError):
@@ -165,7 +165,7 @@ async def read(conn, container: str) -> NodeState:
         container, f"if [ -e {xray.CLIENTS_TABLE} ]; then cat {xray.CLIENTS_TABLE}; fi",
     ))
     try:
-        table = json.loads(raw) if raw.strip() else []
+        table = nodejson.loads(raw) if raw.strip() else []
         if not isinstance(table, list) or any(not isinstance(row, dict) for row in table):
             raise ValueError
     except ValueError:

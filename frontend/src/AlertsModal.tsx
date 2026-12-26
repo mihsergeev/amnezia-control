@@ -81,7 +81,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
         if (cancelled) return
         if (err instanceof ApiError && err.status === 401) callbacks.current.onUnauthorized()
         // форму не показываем: сохранение пустых полей стерло бы настройки
-        else setLoadError(err instanceof Error ? err.message : callbacks.current.t('Ошибка'))
+        else setLoadError(callbacks.current.t(err instanceof Error ? err.message : 'Ошибка'))
       })
       .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
@@ -263,7 +263,7 @@ export function AlertsModal({ onClose, onUnauthorized }: Props) {
               </label>
             </div>
 
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             {msg && <p className="form-ok">{msg}</p>}
 
             <div className="modal-actions">

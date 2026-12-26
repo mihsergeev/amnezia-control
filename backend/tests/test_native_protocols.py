@@ -38,7 +38,7 @@ def test_failed_image_build_ends_with_an_error_marker(protocol, tmp_path):
 esac
 echo "unexpected docker $*"
 """,
-        "sudo": """case "$1" in docker) exec "$@" ;; test) [ "$2" = "!" ] ;; tee|sh) cat >/dev/null ;; esac
+        "sudo": """case "$1" in timeout) shift 3; exec "$@" ;; docker) exec "$@" ;; test) [ "$2" = "!" ] ;; tee|sh) cat >/dev/null ;; esac
 """,
     }
     for name, body in stubs.items():

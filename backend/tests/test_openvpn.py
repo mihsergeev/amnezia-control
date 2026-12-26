@@ -80,9 +80,9 @@ def test_deploy_script_preserves_live_pki_before_guard() -> None:
     assert '[ -n "$DPORT" ] && PORT=$DPORT' in s
     # A native or unrelated OpenVPN container must never be removed.
     removals = [line for line in s.splitlines() if "docker rm" in line]
-    assert len(removals) == 2
-    assert 'docker rm -f "$SRC"' in removals[0]
-    assert 'docker rm -f "$(cat "$RUN_DIR/container.id")"' in removals[1]
+    assert 'docker rm -f "$SRC"' not in s and 'ac_set_aside "$SRC"' in s
+    assert [line.strip() for line in removals if "AC_NAME" not in line and "-previous-" not in line] == [
+        line.strip() for line in removals if 'docker rm -f "$(cat "$RUN_DIR/container.id")"' in line]
 
 
 def test_cloak_update_needs_a_running_cloak_container() -> None:

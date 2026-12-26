@@ -112,3 +112,40 @@ async def test_v1_revoke_preserves_another_protocol_config(client, auth_headers,
     assert response.status_code == 204
     async with client.session_factory() as s:
         assert await s.scalar(select(AwgConfig).where(AwgConfig.public_key == "foreign-key"))
+
+
+async def test_step_up_guessing_is_reported_once(client, auth_headers, monkeypatch):
+    from app import alerts, ratelimit
+    from app.models import AuditLog
+
+    cards = []
+
+    async def alert(session, settings, card):
+        cards.append(card)
+        return True
+
+    monkeypatch.setattr(alerts, "security_alert", alert)
+    statuses = [
+        (await client.post("/api/backup/download", headers=auth_headers, json={"password": "wrong"})).status_code
+        for _ in range(ratelimit.MAX_FAILURES + 1)
+    ]
+    assert statuses == [403] * ratelimit.MAX_FAILURES + [429]
+    assert len(cards) == 1
+    async with client.session_factory() as session:
+        actions = list(await session.scalars(select(AuditLog.action)))
+    assert actions.count("stepup_lockout") == 1
+
+
+async def test_2fa_setup_cannot_replace_a_secret_enabled_in_another_tab(client, auth_headers, monkeypatch):
+    async def enabled_meanwhile(user, *args, **kwargs):
+        async with client.session_factory() as other:
+            row = await other.get(User, user.id)
+            row.totp_secret, row.totp_enabled = "ENABLED", True
+            await other.commit()
+
+    monkeypatch.setattr(auth.stepup, "verify", enabled_meanwhile)
+    response = await client.post("/api/auth/2fa/setup", headers=auth_headers, json={"password": "testpass"})
+    assert response.status_code == 409
+    async with client.session_factory() as session:
+        user = await session.scalar(select(User))
+    assert (user.totp_secret, user.totp_enabled) == ("ENABLED", True)

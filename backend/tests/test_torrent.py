@@ -386,3 +386,32 @@ async def test_patch_and_get_torrent(client, auth_headers, monkeypatch):
     body = r.json()
     assert body["active"] is None
     assert body["clients"][0]["client_id"] == "pk1" and body["clients"][0]["hits"] == 7
+
+
+async def test_undelivered_alert_is_repeated(factory, monkeypatch):
+    """A failed channel must not start the day of silence."""
+    cards, answers = [], [["HTTP 500"], []]
+
+    async def cfg(session, settings):
+        return {"webhook": "http://hook.example.com"}
+
+    async def send(cfg, settings, card):
+        cards.append(card)
+        return answers[len(cards) - 1]
+
+    monkeypatch.setattr(settings_store, "get_alert_config", cfg)
+    monkeypatch.setattr(alerts, "send_card", send)
+    for _ in range(3):
+        await torrent.record(factory, config.get_settings(), [_hit(5)], {1: _server()})
+    assert len(cards) == 2
+
+
+async def test_busy_node_does_not_lose_hits_of_the_others(factory, sent, monkeypatch):
+    monkeypatch.setattr(torrent, "LOCK_WAIT", 0.01)
+    second = _hit(5) | {"server_id": 2}
+    async with nodelock.hold("awg", 1):
+        await asyncio.create_task(torrent.record(
+            factory, config.get_settings(), [_hit(5), second], {1: _server(), 2: _server(id=2, name="b")}))
+    async with factory() as session:
+        assert [row.server_id for row in await session.scalars(select(TorrentHit))] == [2]
+    assert len(sent) == 1

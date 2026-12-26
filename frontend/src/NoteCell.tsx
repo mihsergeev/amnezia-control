@@ -8,7 +8,8 @@ type Props = {
   online?: boolean
   /** отметка после имени (торренты и т.п.) */
   badge?: ReactNode
-  onSave: (note: string) => Promise<void> | void
+  /** false - не сохранилось: редактор остается открытым с введенным текстом */
+  onSave: (note: string) => Promise<boolean | void> | boolean | void
 }
 
 /** Инлайновая заметка к клиенту (как у AmneziaWG): ✎ для правки, Enter — сохранить,
@@ -18,6 +19,7 @@ export function NoteCell({ name, note, online, badge, onSave }: Props) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const escaping = useRef(false)
+  const saving = useRef(false)
 
   function start() {
     escaping.current = false
@@ -33,10 +35,18 @@ export function NoteCell({ name, note, online, badge, onSave }: Props) {
       escaping.current = false
       return
     }
+    if (saving.current) return
     const value = draft.trim()
-    setEditing(false)
-    if (value === (note || '')) return
-    await onSave(value)
+    if (value === (note || '')) {
+      setEditing(false)
+      return
+    }
+    saving.current = true
+    try {
+      if ((await onSave(value)) !== false) setEditing(false)
+    } finally {
+      saving.current = false
+    }
   }
 
   return (

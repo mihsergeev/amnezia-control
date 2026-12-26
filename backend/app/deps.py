@@ -54,6 +54,9 @@ async def get_current_user(
     # токен, выпущенный до смены пароля (иная version), больше не действителен
     if payload.get("ver", 0) != user.token_version:
         raise unauthorized
+    # отпускаем соединение: иначе запрос держал бы его все время ожидания
+    # блокировки ноды и SSH, и полтора десятка таких запросов занимали весь пул
+    await session.commit()
     request.state.remembered_session_id = sid
     mark_authenticated()
     return user
@@ -83,6 +86,7 @@ async def _get_api_key(key: str | None, session: SessionDep, request: Request) -
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED, "Недействительный или отозванный API-ключ"
             )
+    await session.commit()  # see get_current_user
     mark_authenticated()
     return row
 

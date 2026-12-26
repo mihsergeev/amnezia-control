@@ -203,5 +203,10 @@ async def check(
             ),
             subject=name,
         )
-        await alerts.send_card(cfg, settings, card)
+        if not await alerts.deliver(cfg, settings, card):
+            async with session_factory() as session:  # повторим следующим циклом
+                row = await session.get(ServerStatus, sid)
+                if row is not None:
+                    row.drop_alerted, row.drop_alerted_at = False, None
+                    await session.commit()
     return transitions

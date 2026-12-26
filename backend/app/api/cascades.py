@@ -1110,6 +1110,9 @@ async def _delete(cascade_id: int, user: CurrentUser, session: SessionDep, force
         errors.extend(error for error in (entry_error, exit_error) if error)
     if errors and not force:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Разобрать не удалось: " + "; ".join(errors))
+    # Вход недоступен, а владелец удаляет принудительно: выход все равно разбираем,
+    # иначе его контейнер и порт остались бы на сервере, и убрать их из панели нечем.
+    entry_unreachable = bool(entry_error)
     # сначала вход: клиенты сразу пойдут напрямую, а не в разобранный выход
     if entry is not None and not entry_error:
         script = cascade.build_remove_entry(c.transport, c.id, params)
@@ -1120,7 +1123,7 @@ async def _delete(cascade_id: int, user: CurrentUser, session: SessionDep, force
         entry_error = await _dismantle(entry, script, c.id, "entry")
         if entry_error:
             errors.append(entry_error)
-    if exit_ is not None and not (entry_error or exit_error):
+    if exit_ is not None and not exit_error and (not entry_error or entry_unreachable):
         script = cascade.build_remove_exit(c.transport, c.id, params)
         if c.transport != "awg" and not cascade_exit.scoped(params):
             script += cascade.ufw_cleanup(params.get("entry_ip", ""), params.get("port"))

@@ -67,6 +67,7 @@ docker() {
 sudo() {
   case "$1" in
     docker) shift; docker "$@";;
+    timeout) shift; timeout "$@";;
     stat) echo 0:700;;
     mkdir) if [ "$2" = -m ]; then command mkdir "$4"; else command "$@"; fi;;
     install) cp "$4" "$5";;

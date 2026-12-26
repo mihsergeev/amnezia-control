@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import HTTPException
 
-from app import awg, deploy
+from app import awg, container_swap, deploy
 
 
 def version(params: dict) -> str:
@@ -338,8 +338,8 @@ def managed(info: dict, container: str, proto: str, image_info: dict | None = No
     bindings = [b for values in ports.values() for b in values or []]
     networks = info.get("NetworkSettings", {}).get("Networks", {})
     valid = (
-        container == expected and image in (deploy.IMAGE, deploy.IMAGE_V3)
-        and host.get("NetworkMode") in ("default", "bridge") and set(networks) == {"bridge"}
+        container == expected and image in (deploy.IMAGE, deploy.IMAGE_V3, deploy.IMAGE_INPLACE_31)
+        and host.get("NetworkMode") in ("default", "bridge") and set(networks) - {container_swap.DNS_NET} == {"bridge"}
         and len(mounts) == 1 and mounts[0].get("Type") == "bind"
         and mounts[0].get("Source") == host_dir and mounts[0].get("Destination") == awg.AWG_DIR
         and mounts[0].get("RW") is True and len(ports) == 1 and len(bindings) in (1, 2)
@@ -559,6 +559,10 @@ case "$1" in
     --cap-add NET_ADMIN --cap-add SYS_MODULE \\
     --sysctl net.ipv4.conf.all.src_valid_mark=1 \\
     -v "$D":/opt/amnezia/awg -p {port}:{port}/udp "$(cat "$T/image-ref")" > "$T/candidate-container-id"
+  # clients of the Amnezia application use the resolver in this network
+  if docker inspect "$OLD" --format '{{{{range $n, $_ := .NetworkSettings.Networks}}}}{{{{println $n}}}}{{{{end}}}}' | grep -Fxq {container_swap.DNS_NET}; then
+    docker network connect {container_swap.DNS_NET} "$C"
+  fi
   docker cp "$T/start.sh" "$C:/opt/amnezia/start.sh"
   docker start "$C" >/dev/null
   printf '%s' {shlex.quote(base64.b64encode(unit.encode()).decode())} | base64 -d > "/etc/systemd/system/$UNIT"

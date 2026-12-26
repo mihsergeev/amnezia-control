@@ -58,6 +58,17 @@ def test_other_node_lock_operations_wait_for_the_node_lock() -> None:
         assert long.fullmatch(path), path
 
 
+def test_adding_and_checking_a_server_waits_for_the_node() -> None:
+    long = _long_awg_location()
+    for path in ("/api/servers", "/api/servers/7/check", "/api/servers/7/bootstrap",
+                 "/api/servers/7/export", "/api/servers/7/ssh-access/apply"):
+        assert long.fullmatch(path), path
+    for path in ("/api/servers/order", "/api/servers/7/ssh-access", "/api/servers/status"):
+        assert not long.fullmatch(path), path
+    for path in ("/api/import/amnezia", "/api/import/bulk"):
+        assert _location("780s")[0].fullmatch(path), path
+
+
 def test_double_lock_operations_have_a_longer_timeout() -> None:
     """Настройки AWG ждут две блокировки (каскад и AWG) по 120 с и до 300 с SSH:
     450 с не хватало."""

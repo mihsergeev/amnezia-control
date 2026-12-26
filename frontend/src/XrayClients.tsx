@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { AmneziaQr } from './AmneziaQr'
-import {
+import { maybeDone,
   api,
   ApiError,
   pauseClient,
@@ -229,6 +229,11 @@ export function XrayClients({
       await load()
     } catch (err) {
       handleError(err)
+      // ответ мог потеряться уже после выдачи: показываем, что вышло на самом деле
+      if (maybeDone(err)) {
+        await load()
+        handleError(err)
+      }
     } finally {
       creatingRef.current = false
       setCreating(false)
@@ -345,6 +350,11 @@ export function XrayClients({
       await load()
     } catch (err) {
       handleError(err)
+      // ответ мог потеряться уже после выдачи: показываем, что вышло на самом деле
+      if (maybeDone(err)) {
+        await load()
+        handleError(err)
+      }
     } finally {
       if (generation === configGeneration.current) setBusy(null)
     }
@@ -354,8 +364,10 @@ export function XrayClients({
     try {
       await setClientLimit(serverId, 'xray', clientId, name, iso)
       await load()
+      return true
     } catch (err) {
       handleError(err)
+      return false
     }
   }
 
@@ -388,8 +400,10 @@ export function XrayClients({
         body: JSON.stringify({ client_id: clientId, note }),
       })
       await load()
+      return true
     } catch (err) {
       handleError(err)
+      return false
     }
   }
 
@@ -467,7 +481,7 @@ export function XrayClients({
         </div>
       )}
 
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
       {loading && <p className="muted">{t('загрузка…')}</p>}
       {realityOpen && (
         <XrayRealitySettings

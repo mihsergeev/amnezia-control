@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt",
 
 
 def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1, prepare=None,
-                 curl_exit: int = 0) -> tuple[list[str], Path]:
+                 curl_exit: int = 0, state=None) -> tuple[list[str], Path]:
     """Run the script with a fake curl that records its arguments."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -29,7 +29,7 @@ def run_watchdog(tmp_path, heartbeat: str, strikes: int = 1, prepare=None,
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "ACONTROL_HEARTBEAT": str(hb),
-        "ACONTROL_WD_STATE": str(tmp_path / "state"),
+        "ACONTROL_WD_STATE": str(state or tmp_path / "state"),
         "ACONTROL_WD_STRIKES": str(strikes),
         "HOME": str(tmp_path),
     }
@@ -105,3 +105,19 @@ def test_heartbeat_is_read_only_from_a_regular_file(tmp_path, kind):
     assert calls == []
     # and with no channel known the alert stays undelivered
     assert (root / "state").read_text() == "ok\n1\n"
+
+
+@pytest.mark.skipif(not os.access("/run", os.W_OK), reason="needs /run")
+def test_strikes_are_counted_when_the_state_file_cannot_be_written(tmp_path):
+    """A full disk is what takes the panel down, and the state sits on that disk."""
+    (tmp_path / "state").write_text("")
+    blocked = tmp_path / "state" / "x"  # a path below a file cannot be created
+    beat = "ts=1\nalerts_ok=1\nwebhook=https://hooks.example/h\n"
+    spare = Path("/run") / str(blocked).lstrip("/").replace("/", "_")
+    try:
+        for expected in (0, 1, 1):
+            calls, _ = run_watchdog(tmp_path, beat, strikes=2, state=blocked)
+            assert len(calls) == expected
+        assert spare.exists()
+    finally:
+        spare.unlink(missing_ok=True)

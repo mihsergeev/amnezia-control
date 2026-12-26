@@ -23,7 +23,7 @@ import asyncssh
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from app import ssh_host
+from app import nodejson, ssh_host
 
 AWG_DIR = "/opt/amnezia/awg"
 # Параметры, добавленные AmneziaWG 3.0. Клиент обязан повторять их за сервером
@@ -535,7 +535,7 @@ def _section(bundle: str, name: str) -> str:
 
 def _names_from_table(table_text: str) -> dict[str, str]:
     try:
-        data = json.loads(table_text)
+        data = nodejson.loads(table_text)
     except (json.JSONDecodeError, ValueError):
         return {}
     names = {}
@@ -666,7 +666,7 @@ async def _read_table(conn, container) -> list:
     if not text.strip():
         return []
     try:
-        data = json.loads(text)
+        data = nodejson.loads(text)
     except (json.JSONDecodeError, ValueError):
         data = None
     if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):

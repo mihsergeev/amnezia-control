@@ -40,6 +40,14 @@ async def _restore_db(session, change, *, new=False):
         row.data = item[which]
 
 
+class RecoveryPending(HTTPException):
+    """Настройки AWG на ноде остались в неизвестном состоянии. Код тот же 409, что
+    у занятой ноды, но само это не пройдет: фоновые задачи должны это различать."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(409, detail)
+
+
 async def _recover_one(conn, session, change):
     remote = await settings.remote_action(conn, change.id, "status")
     if change.phase == "applied" and remote in ("applied", "committed"):
@@ -87,8 +95,8 @@ async def recover(server, session):
                         await _recover_one(conn, session, change)
             except Exception as exc:
                 if isinstance(exc, HTTPException) and exc.status_code == 409:
-                    raise
-                raise HTTPException(409, "Незавершенное изменение настроек AmneziaWG, результат неизвестен. Повторите после восстановления SSH") from exc
+                    raise RecoveryPending(exc.detail) from exc
+                raise RecoveryPending("Незавершенное изменение настроек AmneziaWG, результат неизвестен. Повторите после восстановления SSH") from exc
 
 
 @router.get("/{protocol}/settings")

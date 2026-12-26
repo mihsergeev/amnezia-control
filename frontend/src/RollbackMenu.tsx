@@ -62,7 +62,7 @@ export function RollbackMenu({
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) onUnauthorized()
       // места под ошибку в меню нет, но молча глотать сбой отката нельзя
-      else window.alert(err instanceof Error ? err.message : t('Ошибка'))
+      else window.alert(t(err instanceof Error ? err.message : 'Ошибка'))
     }
   }
 

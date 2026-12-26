@@ -108,7 +108,7 @@ export function ClientStatsModal({
           </div>
         )}
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
 
         {loading ? (
           <p className="muted">{t('загрузка…')}</p>

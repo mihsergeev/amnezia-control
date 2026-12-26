@@ -507,6 +507,9 @@ async def twofa_status(user: CurrentUser) -> TwoFAStatusOut:
     return TwoFAStatusOut(enabled=user.totp_enabled)
 
 
+TWOFA_CHANGED = "Настройки входа только что изменились в другой вкладке. Обновите страницу и повторите"
+
+
 @router.post("/2fa/setup", response_model=TwoFASetupOut)
 async def twofa_setup(
     body: StepUpRequest, request: Request, user: CurrentUser, session: SessionDep
@@ -518,8 +521,16 @@ async def twofa_setup(
         )
     await stepup.verify(user, body.password, request)
     secret = totp.random_secret()
-    user.totp_secret = secret  # ожидающий подтверждения секрет (enabled ещё False)
-    user.totp_last_counter = 0  # счетчик повтора относится только к этому секрету
+    # ожидающий подтверждения секрет (enabled ещё False). Условие: если 2FA успели
+    # включить из другой вкладки, новый секрет запер бы владельца
+    changed = await session.execute(
+        update(User).where(*stepup.credential_conditions(user))
+        # счетчик повтора относится только к этому секрету
+        .values(totp_secret=secret, totp_last_counter=0)
+        .execution_options(synchronize_session=False)
+    )
+    if changed.rowcount != 1:
+        raise HTTPException(status.HTTP_409_CONFLICT, TWOFA_CHANGED)
     await session.commit()
     return TwoFASetupOut(
         secret=secret,
@@ -541,9 +552,14 @@ async def twofa_enable(
     counter = totp.matched_counter(user.totp_secret, body.otp)
     if counter is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Неверный код")
-    user.totp_enabled = True
     # код включения уже использован: повторно на входе он не пройдет
-    user.totp_last_counter = counter
+    changed = await session.execute(
+        update(User).where(*stepup.credential_conditions(user))
+        .values(totp_enabled=True, totp_last_counter=counter)
+        .execution_options(synchronize_session=False)
+    )
+    if changed.rowcount != 1:  # секрет сменили из другой вкладки
+        raise HTTPException(status.HTTP_409_CONFLICT, TWOFA_CHANGED)
     # 2FA включают, когда опасаются за пароль: сессии, открытые без кода,
     # отзываем, иначе украденный до включения токен жил бы до конца срока
     token_version = await _bump_token_version(session, user)

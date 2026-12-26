@@ -13,6 +13,7 @@ FAKE_DOCKER = r'''
 sudo() {
   case "$1" in
     docker|ufw|firewall-cmd) "$@" ;;
+    timeout) shift 3; "$@" ;;
     *) command "$@" ;;
   esac
 }
@@ -45,6 +46,8 @@ docker() {
           esac;;
         *) return 99;;
       esac;;
+    'inspect amnezia-xray') [ "$FAULT" != missing ] && grep -qx amnezia-xray "$TEST_DIR/old-name";;
+    'ps -a') if [ "$FAULT" = leftover ]; then cat "$TEST_DIR/old-name"; fi;;
     'ps --filter') :;;
     'build --build-arg')
       [ "$FAULT" != build-timeout ] || return 124
@@ -100,6 +103,7 @@ def _bash_path(path):
 @pytest.mark.parametrize("fault", [
     "missing", "network", "mounts", "build", "config-test", "stale", "run", "listen", "management", "interrupted", "none",
     "both-families", "two-addresses", "two-ports", "dns-network", "dns-connect", "other-network", "build-timeout",
+    "leftover",
 ])
 def test_xray_upgrade_keeps_original_config_until_replacement_is_ready(tmp_path, fault):
     config_dir = tmp_path / "config"
@@ -110,8 +114,11 @@ def test_xray_upgrade_keeps_original_config_until_replacement_is_ready(tmp_path,
     server.write_bytes(original)
     (tmp_path / "original").write_bytes(original)
     (tmp_path / "candidate").write_bytes(candidate)
-    (tmp_path / "old-name").write_bytes(b"amnezia-xray\n")
-    (tmp_path / "old-running").touch()
+    if fault == "leftover":  # the node rebooted in the middle of the previous update
+        (tmp_path / "old-name").write_bytes(b"amnezia-xray-previous-77\n")
+    else:
+        (tmp_path / "old-name").write_bytes(b"amnezia-xray\n")
+        (tmp_path / "old-running").touch()
     state = tmp_path / ".acontrol" / "xray"
     state.mkdir(parents=True)
     staged = state / "stats.ABC12345"
@@ -138,7 +145,7 @@ def test_xray_upgrade_keeps_original_config_until_replacement_is_ready(tmp_path,
     assert ("network connect" in calls) == (fault in {"dns-network", "dns-connect"})
     if fault == "build-timeout":
         assert "не уложилась" in output
-    if fault in {"none", "both-families", "dns-network"}:
+    if fault in {"none", "both-families", "dns-network", "leftover"}:
         assert result.returncode == 0 and "DEPLOY_DONE" in output, (output, result.stderr)
         assert server.read_bytes() == candidate
         assert not (tmp_path / "old-name").exists()

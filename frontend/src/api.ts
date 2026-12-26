@@ -41,6 +41,11 @@ export function logoUrl(version: string, theme: LogoTheme) {
   return `/api/branding/logo/${theme}?v=${encodeURIComponent(version)}`
 }
 
+/** The answer was lost or timed out: the server may have done the work. */
+export function maybeDone(err: unknown): boolean {
+  return !(err instanceof ApiError) || err.status >= 500
+}
+
 export class ApiError extends Error {
   status: number
   code?: string

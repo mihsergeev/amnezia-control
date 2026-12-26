@@ -187,7 +187,7 @@ export function ClientSearchPage({ onUnauthorized }: Props) {
         </p>
       </div>
 
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
 
       {result && (
         <div className="card">

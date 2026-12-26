@@ -92,11 +92,16 @@ const LABELS: Record<string, string> = {
   fullaccess_export: 'Экспорт полного доступа',
   fullaccess_denied: 'Экспорт полного доступа отклонён',
   fullaccess_revoke: 'Отзыв полного доступа',
+  ssh_access_apply: 'Изменен способ подключения по SSH',
+  ssh_access_prepare: 'Подготовлен промежуточный сервер SSH',
+  server_bootstrap: 'Автонастройка доступа к серверу',
+  server_import: 'Сервер импортирован',
   ssh_access_abandon: 'Настройка SSH закрыта без сервера',
   ssh_access_firewall_left: 'Разрешение firewall осталось после отмены настройки SSH',
   restore: 'Восстановление из бэкапа',
   restore_denied: 'Восстановление из бэкапа отклонено',
   backup_restore: 'Восстановление из бэкапа',
+  backup_create: 'Создан бэкап',
   backup_download: 'Скачан бэкап',
   backup_download_denied: 'Скачивание бэкапа отклонено',
   login_ok: 'Вход выполнен',
@@ -113,6 +118,7 @@ const LABELS: Record<string, string> = {
   login_2fa_fail: 'Неудачный вход (2FA)',
   login_blocked: 'Вход заблокирован (лимит)',
   login_lockout: 'Блокировка входа (брутфорс)',
+  stepup_lockout: 'Блокировка подтверждения паролем (подбор)',
   password_change: 'Смена пароля',
   host_key_changed: 'Host-ключ ноды изменился',
   host_key_replaced: 'Ключ SSH заменен',
@@ -160,7 +166,7 @@ export function AuditPage({ onUnauthorized }: Props) {
         </div>
       </div>
 
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
 
       {items === null ? (
         <p className="muted">{t('загрузка…')}</p>

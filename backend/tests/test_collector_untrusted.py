@@ -157,3 +157,73 @@ async def test_warning_is_kept_until_a_channel_accepts_it(client, session_factor
     assert await expiry.warn_expiring(session_factory, settings) == 1
     assert await expiry.warn_expiring(session_factory, settings) == 0
     assert len(sent) == 2
+
+
+def test_half_of_an_emoji_in_a_node_name_is_readable():
+    from app import nodejson
+
+    table = '[{"clientId": "k", "userData": {"clientName": "a\\ud83d"}}]'
+    assert awg._names_from_table(table) == {"k": "a?"}
+    assert nodejson.loads('"\\ud83d\\ude00"') == "\U0001f600"
+    raw = _raw(1, 5)
+    raw["clients"][0]["name"] = "a\ud83d"
+    raw["clients"].append({"protocol": "awg", "client_id": "x\ud83d", "rx": 1, "tx": 1, "name": ""})
+    out = collector._sanitize(raw)
+    assert [(c["client_id"], c["name"]) for c in out["clients"]] == [("peer", "a?")]
+
+
+async def test_slow_optional_probe_keeps_the_sample():
+    import asyncio
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    async def answer():
+        return "198.51.100.1"
+
+    async with asyncio.timeout(30) as budget:
+        assert await collector._optional(budget, 0.01, hang(), "") == ""
+        assert await collector._optional(budget, 5, answer(), "") == "198.51.100.1"
+    async with asyncio.timeout(5) as budget:  # nothing left for optional work
+        assert await collector._optional(budget, 5, answer(), "none") == "none"
+
+
+async def test_hostkey_alert_is_repeated_until_delivered(client, session_factory, monkeypatch):
+    from app.models import AuditLog
+
+    monkeypatch.setattr(collector, "_hostkey_alerted", set())
+    monkeypatch.setattr(collector, "_hostkey_audited", set())
+    answers = [False, True]
+    calls = []
+
+    async def alert(session, settings, card, **kwargs):
+        calls.append(card)
+        return answers[len(calls) - 1]
+
+    monkeypatch.setattr(collector.alerts, "security_alert", alert)
+    for _ in range(3):
+        await collector._handle_hostkey_alerts(session_factory, config.get_settings(), {1}, {1: False}, {1: "n"})
+    assert len(calls) == 2
+    async with session_factory() as session:
+        assert len(list(await session.scalars(select(AuditLog).where(AuditLog.action == "host_key_changed")))) == 1
+
+
+async def test_request_does_not_hold_a_database_connection_while_it_waits(client, auth_headers, session_factory):
+    """Fifteen requests waiting for one node used to take the whole pool."""
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from app import deps
+    from app.api import awg as awg_api
+
+    async with session_factory() as session:
+        server = Server(name="n", host="192.0.2.1", country="FI")
+        session.add(server)
+        await session.commit()
+        sid = server.id
+    token = HTTPAuthorizationCredentials(
+        scheme="Bearer", credentials=auth_headers["Authorization"].removeprefix("Bearer "))
+    async with session_factory() as session:
+        await deps.get_current_user(token, session, SimpleNamespace(state=SimpleNamespace()))
+        assert not session.in_transaction()
+        await awg_api._get_or_404(sid, session)
+        assert not session.in_transaction()

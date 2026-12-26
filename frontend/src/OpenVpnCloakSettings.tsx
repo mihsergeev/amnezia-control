@@ -151,7 +151,7 @@ export function OpenVpnCloakSettings({ serverId, serverName, onClose, onUnauthor
           <h3 id="ovpn-settings-title">{t('Настройки OpenVPN + Cloak')} · {serverName}</h3>
           <button className="ghost" onClick={onClose} disabled={busy}>{t('Закрыть')}</button>
         </div>
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
         {!state && !error && <p className="muted">{t('загрузка…')}</p>}
 
         {state && (

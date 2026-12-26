@@ -35,6 +35,7 @@ async def _get_or_404(server_id: int, session: SessionDep, *, recover_settings: 
     if recover_settings:
         from app.api.awg_settings import recover
         await recover(server, session)
+    await session.commit()  # свободное соединение на время блокировки и SSH, см. deps
     return server
 
 
@@ -69,6 +70,13 @@ async def _inplace_31_script(conn, server) -> str | None:
     Такой контейнер пересобираем движком 3.1 с тем же конфигом - заодно он
     получает свежий движок. None - контейнера 3.1 нет."""
     conts = await awg.detect_awg_containers(conn)
+    if not conts["new"] and not conts["legacy"]:
+        # контейнер пропал, а конфиг на хосте остался: движок выбираем по нему
+        out = await conn.run(f"sudo -n cat {awg.AWG_DIR}/awg0.conf 2>/dev/null", check=False)
+        conf = out.stdout if isinstance(out.stdout, str) else ""
+        if link_version_from_conf(conf) != deploy.AWG3_PROTOCOL_VERSION:
+            return None
+        return deploy.build_script_upgrade31(conf, rebuild=True)
     if conts["new"] != deploy.CONTAINER:
         return None
     state = await awg.read_state(conn, server.host, container=deploy.CONTAINER)
@@ -566,6 +574,8 @@ async def adopt_awg(
                     "(нет awg0.conf — вероятно, это обычный WireGuard). "
                     "Автоперенос под управление невозможен без потери клиентов.",
                 )
+            # контейнер 3.1 из приложения берем с его же движком: 2.x конфиг не поднимет
+            script = await _inplace_31_script(conn, server) or script
             await deploy.launch(conn, script, tag="awg")
     except HTTPException:
         raise
@@ -598,6 +608,7 @@ async def config_restore(
     server = await _get_or_404(server_id, session)
     try:
         async with _connect(server) as conn:
+            await deploy.ensure_idle(conn, tag="awg")
             # пре-оп бэкап: снимок текущего состояния ДО отката — сам откат тоже обратим
             await deploy.snapshot_all(conn, "awg")
             ok = await deploy.restore_snapshot(conn, "awg", body.id)

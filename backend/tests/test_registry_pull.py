@@ -21,6 +21,10 @@ timeout() {
     "$@"
 }
 sudo() {
+    if [ "$1" = timeout ]; then
+        printf 'timeout %s %s %s\n' "$2" "$3" "$4" >> calls
+        shift 3
+    fi
     case "$1 $2 $3" in
         'docker image inspect')
             printf 'inspect %s\n' "$4" >> calls
@@ -112,15 +116,15 @@ def test_cache_checks_all_candidates_before_network(run):
     )
     assert (status, output, errors) == (0, MIRROR, "")
     assert calls == [
-        "timeout --kill-after=1s 5s sudo", f"inspect {PRIMARY}",
-        "timeout --kill-after=1s 5s sudo", f"inspect {MIRROR}",
+        "timeout --kill-after=1s 5s docker", f"inspect {PRIMARY}",
+        "timeout --kill-after=1s 5s docker", f"inspect {MIRROR}",
     ]
 
 
 def test_primary_succeeds_without_a_second_attempt(run):
     status, output, errors, calls = run(PRIMARY_RETRY="unknown")
     assert (status, output, errors) == (0, PRIMARY, "")
-    assert calls[-2:] == ["timeout --kill-after=3s 40s sudo", f"pull {PRIMARY}"]
+    assert calls[-2:] == ["timeout --kill-after=3s 40s docker", f"pull {PRIMARY}"]
 
 
 @pytest.mark.parametrize("failure", ["dns", "tls", "integrity"])
@@ -130,8 +134,8 @@ def test_mirror_after_primary_error_retains_pinned_ref(run, failure):
     )
     assert (status, output, errors) == (0, MIRROR, "")
     assert calls[-4:] == [
-        "timeout --kill-after=3s 40s sudo", f"pull {PRIMARY}",
-        "timeout --kill-after=3s 20s sudo", f"pull {MIRROR}",
+        "timeout --kill-after=3s 40s docker", f"pull {PRIMARY}",
+        "timeout --kill-after=3s 20s docker", f"pull {MIRROR}",
     ]
 
 
@@ -143,9 +147,9 @@ def test_retries_transient_primary_once_after_exhausting_mirrors(run, initial_fa
     )
     assert (status, output, errors) == (0, PRIMARY, "")
     assert calls[-6:] == [
-        "timeout --kill-after=3s 40s sudo", f"pull {PRIMARY}",
-        "timeout --kill-after=3s 20s sudo", f"pull {MIRROR}",
-        "timeout --kill-after=3s 15s sudo", f"pull {PRIMARY}",
+        "timeout --kill-after=3s 40s docker", f"pull {PRIMARY}",
+        "timeout --kill-after=3s 20s docker", f"pull {MIRROR}",
+        "timeout --kill-after=3s 15s docker", f"pull {PRIMARY}",
     ]
 
 
@@ -155,9 +159,9 @@ def test_retries_transient_mirror_if_primary_error_is_permanent(run):
     )
     assert (status, output, errors) == (0, MIRROR, "")
     assert calls[-6:] == [
-        "timeout --kill-after=3s 40s sudo", f"pull {PRIMARY}",
-        "timeout --kill-after=3s 20s sudo", f"pull {MIRROR}",
-        "timeout --kill-after=3s 15s sudo", f"pull {MIRROR}",
+        "timeout --kill-after=3s 40s docker", f"pull {PRIMARY}",
+        "timeout --kill-after=3s 20s docker", f"pull {MIRROR}",
+        "timeout --kill-after=3s 15s docker", f"pull {MIRROR}",
     ]
 
 

@@ -209,6 +209,12 @@ def _label(info: dict, container: str) -> str:
     return _KIND_LABEL.get(kinds.get(container, ""), container)
 
 
+def alert_not_sent(server_id: int, card) -> None:
+    """The channel refused the card about a dead interface: report it again."""
+    if card.level == "crit":
+        _down_alerted.pop(server_id, None)
+
+
 def alert_cards(server_id: int, name: str, info: dict) -> list:
     from app import alerts
 

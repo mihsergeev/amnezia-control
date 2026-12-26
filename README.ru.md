@@ -441,6 +441,8 @@ git pull
 docker compose pull && docker compose up -d
 ```
 
+Если включен сервис обновления, образы закреплены по digest в `compose.updater.images.yml`, и `ACONTROL_VERSION` не действует. Обновляйте из панели или [сначала сбросьте этот файл](docs/panel-updater.md).
+
 **Сборка из исходников.** Переключитесь на тег релиза и пересоберите:
 
 ```bash

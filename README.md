@@ -502,6 +502,8 @@ git pull
 docker compose pull && docker compose up -d
 ```
 
+If the host updater is enabled, `compose.updater.images.yml` pins the images by digest and `ACONTROL_VERSION` has no effect. Update from the panel, or [reset that file first](docs/panel-updater.md).
+
 **Build from source.** Check out the release tag and rebuild:
 
 ```bash

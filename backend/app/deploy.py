@@ -19,7 +19,7 @@ import shlex
 import asyncssh
 import httpx
 
-from app import awg, docker_install, image_build, registry_pull
+from app import awg, container_swap, docker_install, image_build, registry_pull
 
 BASE_REPO = "amneziavpn/amneziawg-go"
 # Известный рабочий digest базового образа. НОВЫЕ развёртывания (deploy/adopt)
@@ -250,7 +250,11 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
     docker_run = 'sudo docker run --rm'
     if probe:
         docker_run += ' --name "$BUILDER" --label "$BUILDER_LABEL"'
-    run = docker_run + ' --security-opt seccomp=unconfined -v "$BIN":/res'
+    # The limit stops the docker client, it passes TERM on to the container. PID 1
+    # ignores TERM without a trap, so the commands run as its child.
+    run = f'sudo timeout --kill-after=10s {image_build.BUILD_MINUTES * 60}s ' + docker_run.removeprefix("sudo ") + (
+        ' --security-opt seccomp=unconfined -v "$BIN":/res')
+    limited = "trap \"exit 143\" TERM; ( {} ) & wait $!"
     # the probe worker already has a deadline of its own
     build = 'sudo docker build --force-rm' if probe else image_build.DOCKER_BUILD
     # The probe worker has a separate overall deadline for downloading and building.
@@ -302,8 +306,8 @@ def _v3_build_lines(tail: int, *, probe: bool = False) -> list[str]:
         '|| [ ! -s "$BIN/awg-quick" ]; then',
         f'    {resolve_go}',
         '    sudo rm -rf "$BIN"; sudo mkdir -p "$BIN"',
-        f'    {run} "$GO_IMAGE" sh -c \'{go}\' 2>&1 | tail -{tail}; {check}',
-        f'    {run} "$ALPINE_IMAGE" sh -c \'{tools}\' 2>&1 | tail -{tail}; {check}',
+        f'    {run} "$GO_IMAGE" sh -c \'{limited.format(go)}\' 2>&1 | tail -{tail}; {check}',
+        f'    {run} "$ALPINE_IMAGE" sh -c \'{limited.format(tools)}\' 2>&1 | tail -{tail}; {check}',
         f'    echo "{want}" | sudo tee "$BIN/.tags" >/dev/null',
         "  fi",
         f'  echo {_b64(_dockerfile_v3_prebuilt())} | base64 -d '
@@ -555,9 +559,11 @@ def build_script(
         "trap 'echo DEPLOY_ERROR' ERR",
         f"D=/opt/amnezia/awg; BUILD=/opt/acontrol/build; IMG={IMAGE}; CONT={CONTAINER}; PORT={port}",
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
+        container_swap.SHELL,
         "",
         'log "[1/6] docker"',
         docker_install.command(),
+        'ac_swap_begin "$CONT" "$IMG"',
         "",
         'log "[2/6] tun + ip_forward + фаервол"',
         "sudo modprobe tun || true",
@@ -579,7 +585,7 @@ def build_script(
         f'echo {_b64(START_SH)} | base64 -d | sudo tee "$BUILD/start.sh" >/dev/null',
         "",
         f'log "[4/6] базовый образ {base_ref} + сборка"',
-        f'sudo docker pull {base_ref} 2>&1 | tail -1',
+        f'sudo timeout --kill-after=10s 600s docker pull {base_ref} 2>&1 | tail -1',
         # `| tail` маскирует код возврата build → без проверки PIPESTATUS битая
         # сборка прошла бы дальше к rm+run (снос рабочего контейнера ради
         # несобравшегося образа). Прерываемся ДО удаления контейнера.
@@ -674,6 +680,9 @@ def build_script(
         'if command -v ufw >/dev/null 2>&1; then sudo ufw allow $PORT/udp >/dev/null 2>&1 || true; '
         'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
         'log "порт контейнера: $PORT"',
+        # движок 2.x конфиг 3.1 не поднимет, и отвалились бы все клиенты
+        'if sudo grep -qE "^ *(RandomTrailers|DisableCookies) *=" "$D/awg0.conf"; then '
+        'echo "DEPLOY_ERROR: конфиг AmneziaWG 3.1, движок 2.0 его не запустит. Контейнер не тронут"; exit 1; fi',
         # Сносим ТОЛЬКО контейнер на целевом порту (его и заменяем) и свой прежний
         # ($CONT). AWG-контейнеры на ДРУГИХ портах (второй протокол, напр. legacy
         # рядом с awg2) НЕ трогаем — их снос убил бы клиентов (инцидент ru-be 12.07).
@@ -681,8 +690,10 @@ def build_script(
         # же порту, что разворачивает панель, всё так же удаляется).
         'RM="$(sudo docker ps -aq --filter "name=^${CONT}$" 2>/dev/null; '
         'sudo docker ps -aq --filter "publish=$PORT/udp" 2>/dev/null)"; '
-        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true); '
-        '[ -n "$RM" ] && sudo docker rm -f $RM >/dev/null 2>&1 || true',
+        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true)',
+        # не удаляем, а откладываем: при любом сбое ниже прежний вернется
+        'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
+        "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
@@ -690,6 +701,7 @@ def build_script(
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
+        'ac_dns || { echo "DEPLOY_ERROR: amnezia-dns-net"; exit 1; }',
         "sleep 5",
         "",
         'log "[6/6] подъём awg0 + NAT + systemd"',
@@ -707,6 +719,7 @@ def build_script(
         'echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
         'log "readback: awg0 поднят и слушает — ok"',
+        "ac_done",
         "echo DEPLOY_DONE",
     ]
     return "\n".join(parts) + "\n"
@@ -731,9 +744,11 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         f"D={HOST_DIR_V3}; BUILD=/opt/acontrol/build-awg3; IMG={IMAGE_V3}; "
         f"CONT={CONTAINER_V3}; PORT={port}",
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
+        container_swap.SHELL,
         "",
         'log "[1/6] docker"',
         docker_install.command(),
+        'ac_swap_begin "$CONT" "$IMG"',
         "",
         'log "[2/6] tun + ip_forward + фаервол"',
         "sudo modprobe tun || true",
@@ -773,6 +788,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         "else",
         '  log "конфиг уже есть — сохранён, клиенты не тронуты"',
         "fi",
+        'ac_keep "$D/awg0.conf" || { echo "DEPLOY_ERROR: не удалось сохранить прежний конфиг"; exit 1; }',
         # Миграция 3.0 -> 3.1. Пересборка намеренно СОХРАНЯЕТ конфиг (иначе
         # потерялись бы клиенты), поэтому после обновления бинарей сервер остался
         # бы на конфиге 3.0 — без ключей третьей-с-половиной версии, хотя ссылки
@@ -814,8 +830,10 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         # других протоколов (2.0/legacy) на этой ноде не трогаем
         'RM="$(sudo docker ps -aq --filter "name=^${CONT}$" 2>/dev/null; '
         'sudo docker ps -aq --filter "publish=$PORT/udp" 2>/dev/null)"; '
-        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true); '
-        '[ -n "$RM" ] && sudo docker rm -f $RM >/dev/null 2>&1 || true',
+        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true)',
+        # не удаляем, а откладываем: при любом сбое ниже прежний вернется
+        'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
+        "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
@@ -823,6 +841,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
+        'ac_dns || { echo "DEPLOY_ERROR: amnezia-dns-net"; exit 1; }',
         "sleep 5",
         "",
         'log "[6/6] подъём awg0 + NAT + systemd"',
@@ -842,6 +861,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
         'log "readback: awg0 (3.1) поднят и слушает — ok"',
+        "ac_done",
         "echo DEPLOY_DONE",
     ]
     return "\n".join(parts) + "\n"
@@ -1047,8 +1067,16 @@ async def launch(
     )
 
 
+# `docker ps` вместо имени образа показывает его ID, если тег уже переехал на
+# новый образ (сборка прошла, а замены не было): свой контейнер выглядел чужим
+_NAMES_IMAGES = (
+    "{ ids=$($D ps -q); [ -z \"$ids\" ] || $D container inspect "
+    "-f '{{.Name}}\t{{.Config.Image}}' $ids 2>/dev/null | sed 's#^/##'; }"
+)
+
+
 def _parse_foreign_awg(stdout: str) -> list[str]:
-    """Из вывода `docker ps --format {{.Names}}\\t{{.Image}}` — имена ЧУЖИХ (не
+    """Из вывода _NAMES_IMAGES — имена ЧУЖИХ (не
     панельных) AWG-контейнеров. Свой определяем по ОБРАЗУ ({IMAGE}), а НЕ по имени:
     у Amnezia активный «новый» протокол называется amnezia-awg2 — как и панельный
     CONTAINER. Определение по имени принимало чужой awg2 за свой, поэтому его конфиг
@@ -1082,7 +1110,7 @@ async def foreign_awg_containers(
     adopt — снять снимок КАЖДОГО из них до замены."""
     cmd = (
         'D=$({ [ -w /var/run/docker.sock ] || [ -w /run/docker.sock ]; } && echo docker || echo "sudo -n docker"); '
-        '$D ps --format "{{.Names}}\t{{.Image}}" | grep -iE "amnezia-awg|acontrol-awg" || true'
+        + _NAMES_IMAGES + ' | grep -iE "amnezia-awg|acontrol-awg" || true'
     )
     result = await conn.run(cmd, check=False)
     return _parse_foreign_awg(result.stdout or "")
@@ -1223,7 +1251,7 @@ async def awg3_containers(conn: asyncssh.SSHClientConnection) -> list[str]:
         'D=$({ [ -w /var/run/docker.sock ] || [ -w /run/docker.sock ]; } && echo docker || echo "sudo -n docker"); '
     )
     result = await conn.run(
-        docker + '$D ps --format "{{.Names}}\t{{.Image}}" | grep -iE "awg3" || true',
+        docker + _NAMES_IMAGES + ' | grep -iE "awg3" || true',
         check=False,
     )
     names: list[str] = []
@@ -1377,7 +1405,8 @@ async def ensure_idle(conn: asyncssh.SSHClientConnection, *, tag: str) -> None:
     найти собственную командную строку."""
     st = await read_status(conn, tag=tag)
     # Пустой лог бывает и у уже запущенного bash до первой строки вывода.
-    if st["state"] in ("done", "error"):
+    # После ошибки скрипт еще может возвращать прежний контейнер.
+    if st["state"] == "done":
         return
     out = await conn.run(
         f"pgrep -f '[.]acontrol/{tag}/run[.]sh' >/dev/null && echo BUSY",
@@ -1570,16 +1599,24 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         f"D=/opt/amnezia/awg; BUILD=/opt/acontrol/build-awg31; "
         f"IMG={IMAGE_INPLACE_31}; CONT={CONTAINER}",
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
+        container_swap.SHELL,
+        'ac_swap_begin "$CONT" "$IMG"',
         "",
         'log "[1/5] проверка: контейнер на месте"',
-        'sudo docker ps --format "{{.Names}}" | grep -qx "$CONT" '
-        '|| { echo "DEPLOY_ERROR: контейнер $CONT не найден"; exit 1; }',
+        'LIVE=$(sudo docker ps --format "{{.Names}}" | grep -x "$CONT" || true)',
+        *([
+            # контейнера нет, а конфиг 3.1 на хосте цел: собираем контейнер заново
+            'if [ -z "$LIVE" ]; then PORT=$(sudo grep -iE "^ *ListenPort" "$D/awg0.conf" '
+            '| head -1 | tr -dc "0-9"); fi',
+        ] if rebuild else [
+            '[ -n "$LIVE" ] || { echo "DEPLOY_ERROR: контейнер $CONT не найден"; exit 1; }',
+        ]),
         # порт берём из живого контейнера — он должен остаться прежним, иначе
         # у существующих клиентов протухнет endpoint
         # без Go-шаблона: экранирование $p/$c через python-f-string и одинарные
         # кавычки bash ломает шаблон («unexpected \ in range» — поймано на ноде).
         # `docker port` печатает «47180/udp -> 0.0.0.0:47180» — берём первое число.
-        '''PORT=$(sudo docker port "$CONT" | head -1 | grep -o "^[0-9]*")''',
+        '''[ -z "$LIVE" ] || PORT=$(sudo docker port "$CONT" | head -1 | grep -o "^[0-9]*")''',
         '[ -n "$PORT" ] || { echo "DEPLOY_ERROR: не определил порт"; exit 1; }',
         'log "порт сохраняем: $PORT"',
         "",
@@ -1589,18 +1626,20 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         f'echo {_b64(_start_sh(subnet))} | base64 -d | sudo tee "$BUILD/start.sh" >/dev/null',
         *_v3_build_lines(3),
         "",
-        'NOW=$(sudo docker exec "$CONT" sh -c "cat /opt/amnezia/awg/awg0.conf 2>/dev/null '
-        '|| cat /opt/amnezia/awg/wg0.conf") '
+        'read_conf() { if [ -n "$LIVE" ]; then sudo docker exec "$CONT" sh -c '
+        '"cat /opt/amnezia/awg/awg0.conf 2>/dev/null || cat /opt/amnezia/awg/wg0.conf"; '
+        'else sudo cat "$D/awg0.conf"; fi; }',
+        'NOW=$(read_conf) '
         '|| { echo "DEPLOY_ERROR: не прочитал конфиг контейнера"; exit 1; }',
         # как strip() на панели: края без пробельных символов
-        'NOW=$(printf "%s" "$NOW" | sed -e "1s/^[[:space:]]*//" -e "\$s/[[:space:]]*$//")',
+        'NOW=$(printf "%s" "$NOW" | sed -e "1s/^[[:space:]]*//" -e "\\$s/[[:space:]]*$//")',
         f'[ "$(printf "%s" "$NOW" | sha256sum | cut -d" " -f1)" = {digest} ] '
         '|| { echo "DEPLOY_ERROR: клиенты изменились во время сборки, повторите обновление"; exit 1; }',
         "",
         'log "[3/5] вытаскиваю ключи и таблицу клиентов из живого контейнера"',
         # конфиг мог лежать ВНУТРИ контейнера, а не на хост-маунте — забираем
         # оттуда, иначе после пересоздания потеряли бы ключ сервера и клиентов
-        '  for f in clientsTable wireguard_server_private_key.key '
+        '  [ -z "$LIVE" ] || for f in clientsTable wireguard_server_private_key.key '
         'wireguard_server_public_key.key wireguard_psk.key; do',
         '    B=$(sudo docker exec "$CONT" cat "/opt/amnezia/awg/$f" 2>/dev/null '
         '| base64 -w0 2>/dev/null || true);',
@@ -1610,9 +1649,15 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         '  done',
         "",
         'log "[4/5] ставлю конфиг 3.1 (ключ сервера, порт и клиенты сохранены)"',
-        f'echo {_b64(conf_text)} | base64 -d | sudo tee "$D/awg0.conf.new" >/dev/null '
-        '&& sudo mv -f "$D/awg0.conf.new" "$D/awg0.conf"',
-        'sudo docker rm -f "$CONT" >/dev/null 2>&1 || true',
+        'ac_keep "$D/awg0.conf" || { echo "DEPLOY_ERROR: не удалось сохранить прежний конфиг"; exit 1; }',
+        # сбой не последней команды в && не останавливает set -e: полный диск
+        # приводил к замене контейнера со старым конфигом
+        f'{{ echo {_b64(conf_text)} | base64 -d | sudo tee "$D/awg0.conf.new" >/dev/null '
+        '&& sudo mv -f "$D/awg0.conf.new" "$D/awg0.conf"; } || { sudo rm -f "$D/awg0.conf.new"; '
+        'echo "DEPLOY_ERROR: не удалось записать конфиг 3.1 на диск"; exit 1; }',
+        'RM=$(sudo docker ps -aq --filter "name=^${CONT}$")',
+        'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
+        "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
@@ -1620,6 +1665,7 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
+        'ac_dns || { echo "DEPLOY_ERROR: amnezia-dns-net"; exit 1; }',
         "sleep 5",
         "",
         'log "[5/5] подъём awg0 + NAT"',
@@ -1628,6 +1674,7 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         'if ! printf "%s" "$AWGSHOW" | grep -qE "listening port"; then '
         'echo "READBACK: awg0 не поднялся"; echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
+        "ac_done",
         *done,
         "echo DEPLOY_DONE",
     ]) + "\n"

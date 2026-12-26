@@ -441,6 +441,7 @@ async def config_restore(
     try:
         async with _connect(server) as conn:
             # пре-оп бэкап: снимок текущего состояния ДО отката — откат тоже обратим
+            await deploy.ensure_idle(conn, tag=PROTO)
             await deploy.snapshot_all(conn, PROTO)
             ok = await deploy.restore_snapshot(conn, PROTO, body.id)
     except ValueError as exc:

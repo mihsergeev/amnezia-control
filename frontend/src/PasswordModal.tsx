@@ -96,7 +96,7 @@ export function PasswordModal({ onClose, onUnauthorized }: Props) {
               <p className="form-error">{t('Пароль должен быть не короче 8 символов')}</p>
             )}
             {mismatch && <p className="form-error">{t('Пароли не совпадают')}</p>}
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             <div className="modal-actions">
               <button className="ghost" onClick={onClose}>
                 {t('Отмена')}

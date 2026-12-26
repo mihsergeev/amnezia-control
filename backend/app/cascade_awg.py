@@ -421,7 +421,7 @@ WantedBy=timers.target
              "|| fail 'nftables is required for AWG'; fi",
              f"sudo install -d -m 700 {BASE} {BASE}/build",
              "sudo install -d -m 755 /lib65/scripts",
-             "EGRESS=$(ip -4 route show default | awk '/^default/ {print $5; exit}')",
+             "EGRESS=$(ip -4 route show default | awk '/^default/ {for (i = 1; i < NF; i++) if ($i == \"dev\") {print $(i+1); exit}}')",
              '[ -n "$EGRESS" ] || fail "AWG egress interface"',
              _put(SCRIPT, runtime_script(cascade_id if scoped_exit else None, params.get("runtime_owner", "")), "700"),
              _put(f"{BASE}/link.conf", config(role, params)),

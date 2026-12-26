@@ -521,7 +521,7 @@ function ServerDetail({
       {server.torrent_block && <TorrentLine server={server} />}
 
       {server.last_check_ok === false && info?.error && (
-        <div className="small err-text">{info.error}</div>
+        <div className="small err-text">{t(info.error)}</div>
       )}
 
       {online && (m || stat?.online) && (
@@ -849,7 +849,7 @@ export function ServersPage({ onUnauthorized }: Props) {
         handleError(err)
         return
       }
-      const error = err instanceof Error ? err.message : t('Неизвестная ошибка')
+      const error = t(err instanceof Error ? err.message : 'Неизвестная ошибка')
       setScriptFor(current => current === request ? { ...request, error } : current)
     }
   }
@@ -1510,7 +1510,7 @@ export function ServersPage({ onUnauthorized }: Props) {
       </div>
 
       {notice && <p className="form-notice">{notice}</p>}
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
       {loading && <p className="muted">{t('загрузка…')}</p>}
 
       {!loading && listed.length === 0 && (
@@ -2179,7 +2179,7 @@ export function ServersPage({ onUnauthorized }: Props) {
                 'Ссылка «Полного доступа» содержит SSH-ключ управления сервером (по сути root). Введите пароль от панели, чтобы продолжить.',
               )}
             </p>
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
             <input
               type="password"
               autoFocus
@@ -2280,7 +2280,7 @@ export function ServersPage({ onUnauthorized }: Props) {
             {cascades.some(c => c.id !== unbuild.c.id && c.exit_server_id === unbuild.c.exit_server_id) && <p className="muted small">
               {t('Будет удален только выбранный каскад. Другие входы и собственные клиенты общего выхода сохраняются.')}
             </p>}
-            {unbuild.error && <p className="small err-text" role="alert">{unbuild.error}</p>}
+            {unbuild.error && <p className="small err-text" role="alert">{t(unbuild.error)}</p>}
             {unbuild.canForget && (
               <p className="muted small">{t('Если убрать запись из панели, на серверах могут остаться шлюз и туннель.')}</p>
             )}

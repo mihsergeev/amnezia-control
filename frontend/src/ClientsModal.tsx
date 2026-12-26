@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import QRCode from 'qrcode'
-import {
+import { maybeDone,
   api,
   ApiError,
   pauseClient,
@@ -305,6 +305,11 @@ export function ClientsModal({
       await loadRef.current()
     } catch (err) {
       handleError(err)
+      // ответ мог потеряться уже после выдачи: показываем, что вышло на самом деле
+      if (maybeDone(err)) {
+        await loadRef.current()
+        handleError(err)
+      }
     } finally {
       creatingRef.current = false
       setCreating(false)
@@ -393,6 +398,11 @@ export function ClientsModal({
       await loadRef.current()
     } catch (err) {
       handleError(err)
+      // ответ мог потеряться уже после выдачи: показываем, что вышло на самом деле
+      if (maybeDone(err)) {
+        await loadRef.current()
+        handleError(err)
+      }
     } finally {
       if (generation === configGeneration.current) setBusyKey(null)
     }
@@ -492,8 +502,10 @@ export function ClientsModal({
     try {
       await setClientLimit(server.id, limitProto, client.public_key, client.name, iso)
       await loadRef.current()
+      return true
     } catch (err) {
       handleError(err)
+      return false
     }
   }
 
@@ -764,7 +776,7 @@ export function ClientsModal({
           </div>
         </div>}
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
         {loading && <p className="muted">{t('загрузка…')}</p>}
 
         {metadataFor && <QuickIssueForm key="metadata" metadataOnly name={metadataFor.name} onName={() => {}}

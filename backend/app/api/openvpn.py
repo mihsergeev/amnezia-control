@@ -39,6 +39,7 @@ async def _get_or_404(server_id: int, session: SessionDep) -> Server:
     server = await session.get(Server, server_id)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+    await session.commit()  # свободное соединение на время блокировки и SSH, см. deps
     return server
 
 
@@ -581,6 +582,7 @@ async def config_restore(
     try:
         async with _connect(server) as conn:
             # снимок текущего состояния ДО отката — сам откат тоже обратим
+            await deploy.ensure_idle(conn, tag="openvpn")
             await deploy.snapshot_config(conn, "openvpn")
             ok = await deploy.restore_snapshot(conn, "openvpn", body.id)
     except ValueError as exc:

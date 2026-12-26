@@ -70,7 +70,8 @@ class SshAccessApply(BaseModel):
 class LoginRequest(BaseModel):
     # длина ограничена: логин уходит в ключ лимитера, и мегабайтные логины
     # раздували бы его память
-    username: str = Field(max_length=128)
+    # NUL PostgreSQL не принимает: до проверки пароля это был бы ответ 500
+    username: str = Field(max_length=128, pattern=r"^[^\x00]*$")
     password: str = Field(max_length=128)
     otp: str | None = Field(default=None, max_length=16)
     remember: StrictBool = False

@@ -113,6 +113,13 @@ def _fields(b: memoryview):
         yield num, value
 
 
+def _check_order(field: int, code: str) -> None:
+    """The name of a list comes once and first. The checks below rely on it, and Xray
+    would read a file written in another way differently from the panel."""
+    if (field == 1) == bool(code):
+        raise GeoVetError("unusual file (list name is not the first field)")
+
+
 def parse_geoip(data: bytes, keep: frozenset[str] = frozenset({"ru", *FOREIGN_CODES})) -> tuple[dict, dict]:
     """Per country code: [networks, IPv4 addresses, widest IPv4 prefix, widest IPv6 prefix].
     Networks themselves are kept only for the codes in keep: the whole file is about
@@ -124,6 +131,7 @@ def parse_geoip(data: bytes, keep: frozenset[str] = frozenset({"ru", *FOREIGN_CO
             continue
         code, count, v4, widest4, widest6, nets = "", 0, 0, 129, 129, []
         for field, value in _fields(entry):
+            _check_order(field, code)
             if field == 1:
                 code = bytes(value).decode("ascii", "replace").lower()
             elif field == 2:
@@ -145,6 +153,8 @@ def parse_geoip(data: bytes, keep: frozenset[str] = frozenset({"ru", *FOREIGN_CO
                     widest6 = min(widest6, prefix)
                 if code in keep:
                     nets.append((4 if length == 4 else 6, int.from_bytes(ip, "big"), prefix))
+        if code in stats:
+            raise GeoVetError(f"list {code} is repeated")
         stats[code] = [count, v4, widest4, widest6]
         if code in keep:
             kept[code] = nets
@@ -159,6 +169,7 @@ def parse_geosite(data: bytes, wanted: set[str]) -> dict[str, list[tuple[int, st
             continue
         code, domains = "", []
         for field, value in _fields(entry):
+            _check_order(field, code)
             if field == 1:
                 code = bytes(value).decode("ascii", "replace").lower()
             elif field == 2 and code in wanted:
@@ -169,6 +180,8 @@ def parse_geosite(data: bytes, wanted: set[str]) -> dict[str, list[tuple[int, st
                     elif sub == 2:
                         text = bytes(item).decode("utf-8", "replace").lower()
                 domains.append((kind, text))
+        if code in out:
+            raise GeoVetError(f"list {code} is repeated")
         out[code] = domains if code in wanted else []
     return out
 

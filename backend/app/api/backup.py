@@ -19,7 +19,7 @@ from sqlalchemy import DateTime, Integer, delete, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app import (
-    alerts, apikeys, audit, backup_files, bulk_issue_state, geo_vet, remembered_sessions,
+    alerts, apikeys, audit, backup_files, bulk_issue_state, cascadejob, geo_vet, remembered_sessions,
     settings_store, ssh_access, ssh_archives, sshops, stepup, trusted_devices,
 )
 from app.clientip import client_ip
@@ -383,10 +383,8 @@ async def _confirm(user, password: str, request: Request, session, what: str) ->
     try:
         await stepup.verify(user, password, request)
     except HTTPException as exc:
-        if exc.status_code == status.HTTP_403_FORBIDDEN:
-            await audit.record(
-                session, user.username, f"{what}_denied", "", "неверный пароль"
-            )
+        if reason := stepup.denied_reason(exc):
+            await audit.record(session, user.username, f"{what}_denied", "", reason)
         raise
 
 
@@ -575,7 +573,7 @@ async def list_backups(_: CurrentUser) -> dict:
 
 
 @router.post("/now")
-async def backup_now(_: CurrentUser, session: SessionDep) -> dict:
+async def backup_now(user: CurrentUser, session: SessionDep) -> dict:
     """Сделать бэкап немедленно (в data/backups), переиспользуя текущую сессию."""
     from app import autobackup
 
@@ -592,6 +590,7 @@ async def backup_now(_: CurrentUser, session: SessionDep) -> dict:
             "бэкап не записан: " + "; ".join(problems),
         )
     autobackup._prune(d, settings.backup_keep)
+    await audit.record(session, user.username, "backup_create", os.path.basename(path))
     return {"filename": os.path.basename(path)}
 
 
@@ -728,6 +727,9 @@ async def restore_backup(
             )
     present = [m for m in _MODELS if m.__tablename__ in dump]
     await _require_no_ssh_change(session)
+    if cascadejob.any_running():
+        # its final status would land on the restored row with the same id
+        raise HTTPException(409, "Дождитесь окончания установки каскада перед восстановлением панели")
     # Archived server IDs must never inherit a live preview or old compensation
     # plan. SSH nodes themselves are not changed by a panel backup restore.
     if Server in present:

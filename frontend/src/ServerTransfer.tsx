@@ -113,7 +113,7 @@ export function ServerExportModal({ server, onClose, onUnauthorized }: ExportPro
           {t('SSH-ключ панели в файл не попадает — он общий для всех ваших нод. Новая панель ходит своим ключом, её нужно будет пустить на сервер скриптом настройки.')}
         </p>
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
 
         <div className="modal-actions">
           <button className="ghost" onClick={onClose}>
@@ -262,7 +262,7 @@ export function ServerImportModal({ onClose, onDone, onUnauthorized }: ImportPro
               />
             </div>
 
-            {error && <p className="form-error">{error}</p>}
+            {error && <p className="form-error">{t(error)}</p>}
 
             <div className="modal-actions">
               <button className="ghost" onClick={onClose}>

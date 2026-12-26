@@ -30,6 +30,12 @@ log() { printf '%s\n' "$*"; }
 sudo() {
     case "$1" in
         docker) shift; docker "$@" ;;
+        timeout)  # root's timeout: only it can stop a root docker client
+            shift
+            [ "$3" = docker ] || return 98
+            if [ "$4" = pull ]; then record timeout "$@"; fi
+            shift 3
+            TEST_ECR_DEADLINE=1 docker "$@" ;;
         mkdir|tee) "$@" ;;
         rm) [ "$#" -eq 3 ] && [ "$2" = -rf ] && [ "$3" = "$BUILD/bin" ] ;;
         *) return 98 ;;
@@ -218,7 +224,7 @@ def test_ecr_timeout_uses_google_cache(run_build, context):
     assert pulls == [
         f"pull {deploy._V3_TOOLS_IMAGE}", f"pull {hub}", f"pull {ecr}", f"pull {mirror}",
     ]
-    assert f"timeout --foreground --kill-after=3s 45s sudo docker pull -q {ecr}" in calls
+    assert f"timeout --kill-after=3s 45s docker pull -q {ecr}" in calls
     builds = [line for line in calls if line.startswith("build ")]
     assert len(builds) == 1 and f"--build-arg AWG_GO_IMAGE={mirror}" in builds[0]
     assert not any("seccomp=unconfined" in line for line in calls)

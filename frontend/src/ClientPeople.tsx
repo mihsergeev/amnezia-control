@@ -102,6 +102,6 @@ export function ClientGroupingBar({ serverId, protocol, clients, sel, onDone, on
         <button type="submit" disabled={busy || !group.trim()}>{busy ? t('Сохранение…') : t('Сохранить')}</button>
       </div>
     </form>}
-    {error && <p role="alert" className="form-error">{error}</p>}
+    {error && <p role="alert" className="form-error">{t(error)}</p>}
   </section>
 }

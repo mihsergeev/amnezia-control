@@ -86,7 +86,7 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
           </button>
         </div>
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
 
         {results ? (
           // После импорта форма скрывается: показываем только результат и явный
@@ -99,7 +99,7 @@ export function ImportModal({ onClose, onDone, onUnauthorized }: Props) {
                   <span className={`dot ${r.ok ? 'dot-ok' : 'dot-fail'}`} />
                   <span className="import-host mono">{r.host}</span>
                   <span className={r.ok ? 'muted small' : 'form-error'}>
-                    {r.message}
+                    {t(r.message)}
                   </span>
                 </div>
               ))}

@@ -285,3 +285,13 @@ async def test_existing_nodes_get_the_healer(monkeypatch):
     monkeypatch.setattr(awg_boot.cascadejob, "connect", connect)
     await awg_boot.heal_node(type("S", (), {"id": 1})(), None)
     assert calls == [awg_heal.install_command()]
+
+
+def test_undelivered_alert_is_reported_again():
+    sid = 9010
+    awg_heal.alert_cards(sid, "node", _info(["amnezia-awg3"]))
+    card, = awg_heal.alert_cards(sid, "node", _info(["amnezia-awg3"]))
+    awg_heal.alert_not_sent(sid, card)
+    again = awg_heal.alert_cards(sid, "node", _info(["amnezia-awg3"]))
+    assert _titles(again) == ["Интерфейс AmneziaWG не работает"]
+    assert awg_heal.alert_cards(sid, "node", _info(["amnezia-awg3"])) == []

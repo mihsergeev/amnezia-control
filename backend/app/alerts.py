@@ -66,6 +66,12 @@ EN = {
         "active in 2 hours: {cur}, yesterday {yday}, a week ago {week}. The server answers, "
         "ISPs are probably blocking its address",
     "Подбор пароля к панели": "Panel password guessing",
+    "Подбор пароля в подтверждении у «{user}»": "Password guessing in confirmations for \"{user}\"",
+    "{n} неверных паролей или кодов из открытой сессии с {ip}. Если это не вы, смените пароль":
+        "{n} wrong passwords or codes from an open session at {ip}. If this was not you, change the password",
+    "Восстановление панели прервано": "Panel restore was interrupted",
+    "остались каталоги {names} с исходными файлами. Если ноды недоступны, верните файлы из них или повторите восстановление":
+        "folders {names} with the original files are left. If nodes are unreachable, put the files back or repeat the restore",
     "{n} неудачных входов подряд с {ip}, адрес временно заблокирован":
         "{n} failed logins in a row from {ip}, the address is blocked for a while",
     "Подбор пароля к «{user}»": "Password guessing for \"{user}\"",
@@ -102,6 +108,7 @@ EN = {
     "2FA отключена, API-ключи отозваны. Уберите флаг сброса из .env, иначе это повторится при каждом перезапуске":
         "2FA is off and API keys are revoked. Remove the reset flag from .env, or this repeats on every restart",
     "Развертывание {proto} не удалось": "{proto} deployment failed",
+    "Развертывание {proto} не завершилось за {mins} мин": "{proto} deployment did not finish in {mins} min",
     "лог в карточке сервера": "the log is in the server card",
     "Клиент истек, но не отозван": "Client expired but not revoked",
     "{client}: сервер недоступен, повторю позже": "{client}: the server is unreachable, will retry",
@@ -180,6 +187,12 @@ class Card:
 async def send_card(cfg: dict, settings: Settings, card: Card) -> list[str]:
     text, html_text = card.render(getattr(settings, "panel_url", ""), cfg.get("lang") or "ru")
     return await send_alert(cfg, text, html_text=html_text)
+
+
+async def deliver(cfg: dict, settings: Settings, card: Card) -> bool:
+    """True - сообщение принял хотя бы один канал."""
+    channels = bool(cfg.get("telegram_token") and cfg.get("telegram_chat")) + bool(cfg.get("webhook"))
+    return bool(channels) and len(await send_card(cfg, settings, card) or []) < channels
 
 
 def alerts_enabled(cfg: dict) -> bool:
@@ -267,9 +280,7 @@ async def maybe_alert(
             ):
                 return False
             cfg = await settings_store.get_alert_config(session, settings)
-        channels = bool(cfg.get("telegram_token") and cfg.get("telegram_chat")) + bool(cfg.get("webhook"))
-        if channels:
-            return len(await send_card(cfg, settings, card) or []) < channels
+        return await deliver(cfg, settings, card)
     except Exception:  # noqa: BLE001 — алерт не должен ронять вызывающий цикл
         log.warning("разовый алерт не отправлен", exc_info=True)
     return False
@@ -277,20 +288,21 @@ async def maybe_alert(
 
 async def security_alert(
     session: AsyncSession, settings: Settings, card: Card, *, server_id: int | None = None
-) -> None:
+) -> bool:
     """Шлёт security-событие (брутфорс, смена host-ключа, смена пароля и т.п.)
-    во все настроенные каналы. Best-effort — не роняет вызывающую операцию."""
+    во все настроенные каналы. Best-effort — не роняет вызывающую операцию.
+    False - каналы есть, но ни один не принял: сообщение стоит повторить."""
     try:
         if (
             server_id is not None
             and not await server_alerts_enabled(session, server_id)
         ):
-            return
+            return True
         cfg = await settings_store.get_alert_config(session, settings)
-        if alerts_enabled(cfg):
-            await send_card(cfg, settings, card)
+        return not alerts_enabled(cfg) or await deliver(cfg, settings, card)
     except Exception:  # noqa: BLE001
         log.warning("security-алерт не отправлен", exc_info=True)
+        return False
 
 
 def _availability_channels(cfg: dict) -> dict[str, dict]:

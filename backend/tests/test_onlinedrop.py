@@ -244,3 +244,20 @@ async def test_drop_inside_cooldown_alerts_after_cooldown(factory, sent, monkeyp
     for h in range(4, 52):
         await run(NOW + timedelta(hours=h), 0)
     assert len(sent) == 2
+
+
+async def test_undelivered_drop_is_repeated(factory, monkeypatch):
+    settings = config.get_settings()
+    await _setup_alerts(factory)
+    await _week_ago(factory, 1, active=12, until=NOW + timedelta(hours=4))
+    await _samples(factory, 1, NOW - timedelta(hours=3), NOW + timedelta(hours=4), 2, 10)
+    calls = []
+
+    async def send(cfg, text, *, html_text=None):
+        calls.append(text)
+        return ["Telegram: HTTP 502"] if len(calls) == 1 else []
+
+    monkeypatch.setattr(alerts, "send_alert", send)
+    for k in range(6):
+        await onlinedrop.check(factory, settings, {1: True}, {1: "vpn-a"}, now=NOW + timedelta(minutes=30 * k))
+    assert len(calls) == 2

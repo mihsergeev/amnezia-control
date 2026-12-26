@@ -10,7 +10,9 @@ APK_MIRRORS = (
     "ftp.halifax.rwth-aachen.de/alpine",
 )
 BUILD_MINUTES = 20
-DOCKER_BUILD = f"timeout --foreground --kill-after=10s {BUILD_MINUTES * 60}s sudo docker build"
+# timeout inside sudo: sudo before 1.9.13 does not pass on a TERM sent from its own
+# process group, so docker build went on and kept the script waiting
+DOCKER_BUILD = f"sudo timeout --kill-after=10s {BUILD_MINUTES * 60}s docker build"
 TIMED_OUT = (
     f"сборка образа не уложилась в {BUILD_MINUTES} минут: нода слишком медленно "
     "скачивает файлы. Рабочий контейнер не тронут"

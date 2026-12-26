@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
-from app import amnezia_import, server_ops
+from app import amnezia_import, audit, server_ops
 from app.amnezia_import import ImportParseError, ServerSpec
 from app.config import get_settings
 from app.deps import CurrentUser, SessionDep
@@ -77,6 +77,11 @@ async def _import_spec(session: SessionDep, spec: ServerSpec) -> ImportResult:
     )
 
 
+async def _record(session: SessionDep, user, result: ImportResult) -> None:
+    if result.ok:
+        await audit.record(session, user.username, "server_import", result.name, result.host)
+
+
 @router.post("/amnezia/preview", response_model=ImportPreview)
 async def preview_amnezia(
     body: ImportLinkRequest, _: CurrentUser
@@ -97,7 +102,7 @@ async def preview_amnezia(
 
 @router.post("/amnezia", response_model=ImportResponse)
 async def import_amnezia(
-    body: ImportAmneziaRequest, _: CurrentUser, session: SessionDep
+    body: ImportAmneziaRequest, user: CurrentUser, session: SessionDep
 ) -> ImportResponse:
     results: list[ImportResult] = []
     for link_no, link in enumerate(body.links, start=1):
@@ -112,12 +117,13 @@ async def import_amnezia(
             )
             continue
         results.append(await _import_spec(session, spec))
+        await _record(session, user, results[-1])
     return ImportResponse(results=results)
 
 
 @router.post("/bulk", response_model=ImportResponse)
 async def import_bulk(
-    body: ImportBulkRequest, _: CurrentUser, session: SessionDep
+    body: ImportBulkRequest, user: CurrentUser, session: SessionDep
 ) -> ImportResponse:
     try:
         specs = amnezia_import.parse_bulk(
@@ -125,5 +131,8 @@ async def import_bulk(
         )
     except ImportParseError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
-    results = [await _import_spec(session, spec) for spec in specs]
+    results = []
+    for spec in specs:
+        results.append(await _import_spec(session, spec))
+        await _record(session, user, results[-1])
     return ImportResponse(results=results)

@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from app import docker_install, image_build
+from app import container_swap, docker_install, image_build, nodejson
 
 OVPN_DIR = "/opt/amnezia/openvpn"
 CCD_DIR = f"{OVPN_DIR}/ccd"  # client-config-dir: файл ccd/<CN> с `disable` = пауза
@@ -184,7 +184,7 @@ async def detect_container(conn: asyncssh.SSHClientConnection) -> str:
 
 def parse_clients(text: str) -> list[OvpnClient]:
     try:
-        data = json.loads(text)
+        data = nodejson.loads(text)
     except (json.JSONDecodeError, ValueError):
         return []
     clients = []
@@ -281,7 +281,7 @@ async def _read_table(conn, container) -> list:
     if not text.strip():
         return []
     try:
-        data = json.loads(text)
+        data = nodejson.loads(text)
     except (json.JSONDecodeError, ValueError):
         data = None
     if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
@@ -519,8 +519,11 @@ async def renew_crl(conn, container: str, directory: str = OVPN_DIR, *, native: 
     просроченным CRL openvpn отклоняет всех клиентов: сервер, где полгода никого
     не отзывали, переставал работать. True - перевыпущен."""
     crl, pki = f"{directory}/crl.pem", f"{directory}/pki"
+    # новый CRL уже на диске, а перезапуск сорвался: openvpn держит старый
+    pending = f"{crl}.restart"
     out = await _run(conn, _docker_exec(
-        container, f"openssl crl -in {crl} -noout -nextupdate" + ("" if native else f"; {_CRL_CHECK}")))
+        container, f"openssl crl -in {crl} -noout -nextupdate"
+        + ("" if native else f"; [ ! -f {pending} ] || echo CRL_PENDING; {_CRL_CHECK}")))
     match = re.search(r"nextUpdate=(.+)", out)
     if not match:
         raise OpenVpnError("не удалось прочитать срок CRL")
@@ -528,11 +531,15 @@ async def renew_crl(conn, container: str, directory: str = OVPN_DIR, *, native: 
     left = expires.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
     live = native or "CRL_LIVE" in out
     if left > timedelta(days=CRL_RENEW_DAYS if live else CRL_RESTART_DAYS):
-        return False
+        if live or "CRL_PENDING" not in out:
+            return False
+        await _restart_ovpn(conn, container)
+        await _run(conn, _docker_exec(container, f"rm -f {pending}"))
+        return True
     done = await _run(conn, _docker_exec(
         container,
         f"cd {EASYRSA} && EASYRSA_PKI={pki} EASYRSA_BATCH=1 {PKI_DAYS} ./easyrsa gen-crl >/dev/null 2>&1 && "
-        f"cp {pki}/crl.pem {crl}.new && chmod 644 {crl}.new && mv -f {crl}.new {crl} && "
+        f"cp {pki}/crl.pem {crl}.new && chmod 644 {crl}.new && {'true' if live else 'touch ' + pending} && mv -f {crl}.new {crl} && "
         f"{{ [ ! -d {OVPN_RUN} ] || {{ cp {crl} {CRL_RUN}.new && chmod 644 {CRL_RUN}.new && "
         f"mv -f {CRL_RUN}.new {CRL_RUN}; }}; }} && echo CRL_RENEWED",
     ))
@@ -540,6 +547,7 @@ async def renew_crl(conn, container: str, directory: str = OVPN_DIR, *, native: 
         raise OpenVpnError("не удалось перевыпустить CRL")
     if not live:
         await _restart_ovpn(conn, container)
+        await _run(conn, _docker_exec(container, f"rm -f {pending}"))
     return True
 
 
@@ -737,10 +745,12 @@ S=/opt/amnezia/shadowsocks
 C="$O/server.conf"
 [ -s "$C" ] || { echo "SETTINGS_ERROR no server.conf"; exit 1; }
 T=$(mktemp)
+# never truncate the live file: a full disk left an empty server.conf
+put() { cp -p "$C" "$C.new"; cat "$T" > "$C.new"; mv -f "$C.new" "$C"; }
 if [ -n "$OVPN_PORT" ]; then
   if grep -q '^port ' "$C"; then sed "s/^port .*/port $OVPN_PORT/" "$C" > "$T"
   else { echo "port $OVPN_PORT"; cat "$C"; } > "$T"; fi
-  cat "$T" > "$C"
+  put
 fi
 P=$(awk '$1 == "port" {print $2; exit}' "$C"); P=${P:-1194}
 SSP=""
@@ -748,12 +758,13 @@ SSP=""
 if [ "$P" = 443 ] || [ "$P" = "$SSP" ]; then echo "SETTINGS_ERROR port $P is taken in the container"; exit 1; fi
 if [ -n "$OVPN_NET" ]; then
   grep -q '^server ' "$C" || { echo "SETTINGS_ERROR no server line"; exit 1; }
-  sed "s/^server .*/server $OVPN_NET/" "$C" > "$T" && cat "$T" > "$C"
+  sed "s/^server .*/server $OVPN_NET/" "$C" > "$T"
+  put
 fi
 if [ -n "$CIPHERS" ]; then
   if grep -q '^data-ciphers ' "$C"; then sed "s/^data-ciphers .*/data-ciphers $CIPHERS/" "$C" > "$T"
   else { cat "$C"; echo "data-ciphers $CIPHERS"; } > "$T"; fi
-  cat "$T" > "$C"
+  put
 fi
 rm -f "$T"
 if [ -f "$K/ck-config.json" ]; then
@@ -848,6 +859,7 @@ def build_deploy_script(
         "set +e",
         'fail(){ echo "DEPLOY_ERROR: $1"; exit 1; }',
         'log(){ echo "[$(date +%H:%M:%S)] $*"; }',
+        container_swap.SHELL,
         f"PORT={port}",
         f"SITE={site}",
         f"SRVIP={server_ip}",
@@ -864,6 +876,7 @@ def build_deploy_script(
         "",
         'log "[1/6] docker"',
         docker_install.command() + ' || fail "docker install"',
+        'ac_swap_begin "$C" "$IMG"',
         'NAMES=$(sudo docker ps -a --format "{{.Names}}") || fail "docker inventory"',
         'SRC=""',
         'if printf "%s\\n" "$NAMES" | grep -Fxq "$C"; then',
@@ -890,11 +903,28 @@ def build_deploy_script(
         # У родного Amnezia OpenVPN/Cloak конфиг лежит ВНУТРИ контейнера (не на хост-
         # маунте) — иначе guard ниже сгенерил бы новый CA и существующие
         # клиентские сертификаты стали бы невалидны.
+        # Каталог на хосте бывает и чужим: от прежней установки или от копии, после
+        # которой клиентов выдавали и отзывали. Поэтому контейнер без маунта
+        # читаем всегда, а каталоги хоста меняем целиком, прежние отодвигаем.
+        'put_config() {',
+        '  sudo test -s "$1/openvpn/ca.crt" || return 1',
+        '  for part in openvpn cloak shadowsocks; do',
+        '    sudo test -d "$1/$part" || continue',
+        '    if sudo test -e "$D/$part"; then sudo mv -- "$D/$part" "$D/.$part-previous-$$" || return 1; fi',
+        '    sudo mv -- "$1/$part" "$D/$part" || return 1',
+        '  done',
+        '  case "$STAGE" in "$D"/.import.*|"$D"/.initial.*) sudo rm -rf -- "$STAGE" ;; esac',
+        '}',
         'if [ -n "$SRC" ]; then',
-        '  if ! sudo test -f "$D/openvpn/ca.crt"; then',
+        '  MNT=$(sudo docker container inspect -f '
+        '\'{{range .Mounts}}{{if eq .Destination "/opt/amnezia"}}{{.Source}}{{end}}{{end}}\' "$SRC") '
+        '|| fail "inspect Cloak"',
+        '  if [ "$MNT" != "$D" ]; then',
+        '    STAGE=$(sudo mktemp -d "$D/.import.XXXXXX") || fail mktemp',
         '    (set -o pipefail; sudo docker exec "$SRC" tar -czf - -C / opt/amnezia/openvpn '
         'opt/amnezia/cloak opt/amnezia/shadowsocks 2>/dev/null '
-        '| sudo tar -xzf - -C / 2>/dev/null) || fail "copy existing Cloak configuration"',
+        '| sudo tar -xzf - -C "$STAGE" 2>/dev/null) || fail "copy existing Cloak configuration"',
+        '    put_config "$STAGE/opt/amnezia" || fail "save existing Cloak configuration"',
         '    log "конфиг перечитан из контейнера $SRC"',
         '  fi',
         '  sudo test -s "$D/openvpn/ca.crt" || fail "existing Cloak CA not found"',
@@ -906,16 +936,23 @@ def build_deploy_script(
         *([f"  PORT={int(new_port)}"] if new_port else []),
         '  log "порт контейнера: $PORT"',
         'fi',
-        'if ! sudo test -f "$D/openvpn/ca.crt"; then',
+        # ключи сервера пишутся последними: без них это обрывок прерванной установки
+        'if ! sudo test -f "$D/openvpn/ca.crt" || { [ -z "$SRC" ] '
+        '&& ! sudo test -s "$D/openvpn/server.conf"; }; then',
         '  log "генерация нового конфига (новый сервер)"',
-        '  sudo docker run --rm -e AMNEZIA_SITE="$SITE" -v "$D":/opt/amnezia '
-        '-v "$BUILD/gen.sh":/gen.sh --entrypoint sh "$IMG" /gen.sh 2>&1 | tail -4',
-        '  sudo test -f "$D/openvpn/ca.crt" || fail gen',
+        '  STAGE=$(sudo mktemp -d "$D/.initial.XXXXXX") || fail mktemp',
+        '  sudo docker run --rm -e AMNEZIA_SITE="$SITE" -v "$STAGE":/opt/amnezia '
+        '-v "$BUILD/gen.sh":/gen.sh --entrypoint sh "$IMG" /gen.sh 2>&1 '
+        '| sudo tee "$BUILD/gen.out" | tail -4',
+        '  sudo grep -q "^GEN_OK" "$BUILD/gen.out" || fail gen',
+        '  put_config "$STAGE" || fail gen',
         "else",
         '  log "конфиг уже есть — сохранён, клиенты не тронуты"',
         "fi",
         "",
         'log "[5/6] настройки, start.sh, фаервол"',
+        'for file in openvpn/server.conf cloak/ck-config.json start.sh; do '
+        'ac_keep "$D/$file" || fail "keep the current configuration"; done',
         # same validation as on the panel: only digits and dots reach the script
         'case "$SRVIP" in *[!0-9.]*) SRVIP="" ;; esac',
         'sudo docker run --rm -e OVPN_PORT="$OVPN_PORT" -e OVPN_NET="$OVPN_NET" -e CIPHERS="$CIPHERS" '
@@ -934,20 +971,22 @@ def build_deploy_script(
         "",
         'log "[6/6] контейнер"',
         'RUN_DIR=$(mktemp -d) || fail "mktemp"',
-        'trap \'rm -f -- "$RUN_DIR/container.id"; rmdir -- "$RUN_DIR"\' EXIT',
-        'if [ -n "$SRC" ]; then sudo docker rm -f "$SRC" >/dev/null || fail "remove existing Cloak"; fi',
+        'trap \'rc=$?; rm -f -- "$RUN_DIR/container.id"; rmdir -- "$RUN_DIR"; (exit $rc); ac_swap_exit\' EXIT',
+        'if [ -n "$SRC" ]; then ac_set_aside "$SRC" || fail "stop existing Cloak"; AC_NEW=1; fi',
         'sudo docker run -d --name "$C" --cidfile "$RUN_DIR/container.id" '
         '--restart always --privileged --cap-add=NET_ADMIN \\',
         '  -p "${PORT}":443/tcp -v "$D":/opt/amnezia "$IMG" >/dev/null '
         # не запустился - убираем созданный контейнер, чтобы не висел в "created"
         '|| { if [ -s "$RUN_DIR/container.id" ]; then '
         'sudo docker rm -f "$(cat "$RUN_DIR/container.id")" >/dev/null 2>&1; fi; fail run; }',
+        'ac_dns || fail "amnezia-dns-net"',
         "sleep 6",
         "sudo docker ps --format '{{.Names}}' | grep -Fx \"$C\" >/dev/null || "
         '{ sudo docker logs "$C" 2>&1 | tail -20; fail notrunning; }',
         # контейнер держит tail -f: живой контейнер еще не значит живой VPN
         "sudo docker exec \"$C\" sh -c 'pidof openvpn >/dev/null && pidof ck-server >/dev/null' || "
         '{ sudo docker logs "$C" 2>&1 | tail -20; fail "openvpn or cloak is not running"; }',
+        "ac_done",
         'log "openvpn-cloak запущен, Cloak на хост-порту $PORT"',
         "echo DEPLOY_DONE",
     ]

@@ -17,6 +17,7 @@ async def _get_or_404(server_id: int, session: SessionDep) -> Server:
     server = await session.get(Server, server_id)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Сервер не найден")
+    await session.commit()  # свободное соединение на время блокировки и SSH, см. deps
     return server
 
 
@@ -45,11 +46,8 @@ async def export_full_access(
     try:
         await stepup.verify(user, body.password, request)
     except HTTPException as exc:
-        if exc.status_code == status.HTTP_403_FORBIDDEN:
-            await audit.record(
-                session, user.username, "fullaccess_denied", server.name,
-                "неверный пароль",
-            )
+        if reason := stepup.denied_reason(exc):
+            await audit.record(session, user.username, "fullaccess_denied", server.name, reason)
         raise
     dns1, dns2 = awg.dns_pair(get_settings().awg_client_dns)
     awg2_config: dict | None = None

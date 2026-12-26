@@ -80,7 +80,7 @@ export function BackupsModal({ onClose, onUnauthorized }: Props) {
           {t('Панель сама делает копии БД по расписанию и хранит последние. Файлы лежат на сервере в data/backups; можно скачать любую или восстановить через «Бэкап → Восстановить из файла».')}
         </p>
 
-        {error && <p className="form-error">{error}</p>}
+        {error && <p className="form-error">{t(error)}</p>}
 
         <div className="toolbar">
           <button onClick={makeNow} disabled={busy}>

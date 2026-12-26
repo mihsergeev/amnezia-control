@@ -1,7 +1,7 @@
 import asyncssh
 from fastapi import APIRouter, HTTPException, Request, status
 
-from app import audit, native_snapshots, native_vpn, nodelock, protoremove, server_ops, sshops, stepup
+from app import audit, deploy, native_snapshots, native_vpn, nodelock, protoremove, server_ops, sshops, stepup
 from app.config import get_settings
 from app.api.awg import _get_or_404
 from app.deps import CurrentUser, SessionDep
@@ -111,7 +111,7 @@ async def remove_protocol(
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except protoremove.RemoveError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-    except native_vpn.NativeError as exc:
+    except (native_vpn.NativeError, deploy.DeployBusy) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except (asyncssh.Error, OSError) as exc:
         raise _ssh_error(exc) from exc

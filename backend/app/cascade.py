@@ -40,7 +40,7 @@ from app.config import get_settings
 # Оба конца каскада обновляются вместе; наш chrome-профиль поддерживает
 # X25519MLKEM768. UUID и ключи каскада при обновлении сохраняются.
 # Tag plus digest: a tag on GHCR can be moved, the digest cannot. The digest is the
-# one already running on production cascades (checked 2026-11-24).
+# one already running on production cascades (checked 2026-12-26).
 XRAY_VERSION = "26.12.22"
 XRAY_DIGEST = "sha256:79bff179bca033e4ffd65b44ff194561330e1514ebf55a9da44aadd6a195afb7"
 XRAY_IMAGE = f"ghcr.io/xtls/xray-core:{XRAY_VERSION}@{XRAY_DIGEST}"
@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "13"
+SCRIPTS_REV = "14"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -270,8 +270,8 @@ _GRE_UNIT = """[Unit]
 Description=Amnezia Control: cascade GRE tunnel
 After=network-online.target systemd-networkd.service
 Wants=network-online.target
-# networkd при рестарте чистит чужие ip rule, ставим заново
-PartOf=systemd-networkd.service
+# без PartOf=systemd-networkd: остановка юнита снимала и запрет прямого выхода, а
+# пропавшие после рестарта networkd ip rule возвращает служба heal
 
 [Service]
 Type=oneshot
@@ -287,8 +287,9 @@ _TPROXY_SH = r"""#!/bin/sh
 # rev @REV@
 # Amnezia Control: заворачивает исходящий трафик VPN-контейнеров в шлюз каскада
 # (tproxy на 127.0.0.1:@PORT@). Дальше шлюз решает, куда выпустить.
-#   cascade-tproxy.sh up|down|preflight|heal|status
+#   cascade-tproxy.sh up|guard|down|preflight|heal|status
 set -u
+SAVED=@DIR@/bridges
 PORT=@PORT@
 MARK=@MARK@
 TABLE=@TABLE@
@@ -300,6 +301,8 @@ SKIP="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/1
 # подключает их еще и к amnezia-dns-net, и тогда docker ведет маршрут по
 # умолчанию через нее (первая сеть по алфавиту), а не через docker0
 bridges() {
+  # до запуска Docker спрашивать его нельзя: guard идет раньше docker.service
+  if [ -n "${GUARD:-}" ]; then { echo docker0; cat "$SAVED" 2>/dev/null; } | sort -u; return 0; fi
   echo docker0
   l=$(docker network inspect -f '{{.Id}}|{{index .Options "com.docker.network.bridge.name"}}' amnezia-dns-net 2>/dev/null) || return 0
   name=${l#*|}
@@ -312,8 +315,18 @@ up() {
   modprobe xt_TPROXY 2>/dev/null || true
   policy_ok || policy || return 1
   ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1
-  chain || return 1
-  jumps
+  failed=0
+  chain_ok || chain || failed=1
+  jumps || failed=1
+  return $failed
+}
+
+# Docker поднимает VPN-контейнеры раньше, чем стартует основной юнит. Правила
+# ставим до него: пока шлюза нет, пакеты клиентов отбрасываются, а не идут мимо
+guard() {
+  systemctl is-enabled -q acontrol-cascade-tproxy.service 2>/dev/null || return 0
+  GUARD=1
+  up
 }
 
 # Метка ведет пакет клиента в шлюз (таблица $TABLE). wg-quick и Tailscale включают на
@@ -333,30 +346,53 @@ policy() {
   ip rule add fwmark $MARK iif lo lookup main
 }
 
-# цепочка с нуля (-F): из up, а из heal - только если ее содержимого нет
-chain() {
-  iptables -t mangle -N $CHAIN 2>/dev/null || iptables -t mangle -F $CHAIN || return 1
-  OWN=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1)
-  for net in $SKIP $OWN; do
-    iptables -t mangle -A $CHAIN -d "$net" -j RETURN || return 1
-  done
+chain_rules() {
+  echo "*mangle"
+  echo ":$CHAIN - [0:0]"
+  for net in $SKIP; do echo "-A $CHAIN -d $net -j RETURN"; done
+  # адреса самой ноды: LOCAL верен и до настройки сети, и после смены адреса
+  echo "-A $CHAIN -m addrtype --dst-type LOCAL -j RETURN"
   # ответы контейнеров на входящие к опубликованным портам
-  iptables -t mangle -A $CHAIN -m conntrack --ctstate DNAT -j RETURN || return 1
-  iptables -t mangle -A $CHAIN -p tcp -j TPROXY --on-ip 127.0.0.1 --on-port $PORT --tproxy-mark $MARK/$MARK || return 1
-  iptables -t mangle -A $CHAIN -p udp -j TPROXY --on-ip 127.0.0.1 --on-port $PORT --tproxy-mark $MARK/$MARK || return 1
-  icmp_drop
+  echo "-A $CHAIN -m conntrack --ctstate DNAT -j RETURN"
+  if [ "$1" = full ]; then
+    for proto in tcp udp; do
+      echo "-A $CHAIN -p $proto -j TPROXY --on-ip 127.0.0.1 --on-port $PORT --tproxy-mark $MARK/$MARK"
+    done
+  fi
+  # tproxy принимает только TCP и UDP: остальной трафик клиентов (ping, ESP, GRE)
+  # ушел бы мимо шлюза с адреса входа. Локальные и служебные сети пропущены раньше,
+  # поэтому ping шлюза туннеля и docker работает
+  echo "-A $CHAIN -j DROP"
+  echo COMMIT
 }
 
-# tproxy принимает только TCP и UDP: остальной трафик клиентов (ping и т.п.) ушел
-# бы мимо шлюза с адреса входа, в том числе при упавшем выходе. Локальные и
-# служебные сети пропущены раньше, поэтому ping шлюза туннеля и docker работает
-icmp_drop() {
-  iptables -t mangle -C $CHAIN -p icmp -j DROP 2>/dev/null || iptables -t mangle -A $CHAIN -p icmp -j DROP
+restore_chain() {
+  chain_rules "$1" | iptables-restore -w 5 -n 2>/dev/null || chain_rules "$1" | iptables-restore -n
+}
+
+# цепочка с нуля, одной подменой: по правилу ее заполнять нельзя, в это окно
+# клиенты выходили мимо каскада
+chain() {
+  restore_chain full && return 0
+  # ядро без TPROXY (бывает после его обновления): клиенты остаются без интернета,
+  # но не выходят мимо каскада
+  restore_chain drop
+  return 1
+}
+
+chain_ok() {
+  [ "$(iptables -t mangle -S $CHAIN 2>/dev/null | grep -c -- '-j TPROXY')" = 2 ] || return 1
+  # цепочка прошлой ревизии без общего запрета: дописываем его в конец
+  iptables -t mangle -C $CHAIN -j DROP 2>/dev/null || iptables -t mangle -A $CHAIN -j DROP
 }
 
 # переходы в цепочку с мостов: только недостающие (-C || -A/-I)
 jumps() {
-  for IF in $(bridges); do
+  names=$(bridges)
+  if [ -z "${GUARD:-}" ] && [ "$(cat "$SAVED" 2>/dev/null)" != "$names" ]; then
+    echo "$names" > "$SAVED.new" && mv -f "$SAVED.new" "$SAVED"
+  fi
+  for IF in $names; do
     iptables -t mangle -C PREROUTING -i $IF -j $CHAIN 2>/dev/null || iptables -t mangle -A PREROUTING -i $IF -j $CHAIN || return 1
     # INPUT бывает по умолчанию DROP (ufw): пропускаем то, что завернули в шлюз
     iptables -C INPUT -i $IF -m mark --mark $MARK/$MARK -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i $IF -m mark --mark $MARK/$MARK -j ACCEPT || return 1
@@ -369,18 +405,15 @@ jumps() {
 # сокету шлюза), но у клиентов пропадает интернет
 heal() {
   ok=1
-  # ставим только недостающее и без -F: up сбрасывал цепочку и заполнял ее по
-  # правилу, и в это окно клиенты выходили мимо выхода каскада
   policy_ok || { ok=0; policy || return 1; }
   ip route show table $TABLE | grep -q "^local default" || { ok=0; ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1; }
   # цепочку собираем заново, только если в ней нет заворота в шлюз (пропала или
-  # чужой iptables-restore): тогда и переходов через нее в шлюз уже нет
-  if [ "$(iptables -t mangle -S $CHAIN 2>/dev/null | grep -c -- '-j TPROXY')" != 2 ]; then
+  # чужой iptables-restore)
+  if ! chain_ok; then
     ok=0
-    chain || return 1
+    chain || { jumps; return 1; }
   fi
-  # цепочка прошлой ревизии без запрета ICMP: дописываем его в конец, без -F
-  iptables -t mangle -C $CHAIN -p icmp -j DROP 2>/dev/null || { ok=0; icmp_drop || return 1; }
+  [ -s "$SAVED" ] || ok=0
   for IF in $(bridges); do
     iptables -t mangle -C PREROUTING -i $IF -j $CHAIN 2>/dev/null || ok=0
     iptables -C INPUT -i $IF -m mark --mark $MARK/$MARK -j ACCEPT 2>/dev/null || ok=0
@@ -400,7 +433,8 @@ tproxy_preflight() {
     NF == 6 && $3 == "-d" && $5 == "-j" && $6 == "RETURN" &&
       ($4 in allowed || $4 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/32$/) { next }
     $0 == "-A " chain " -m conntrack --ctstate DNAT -j RETURN" { next }
-    $0 == "-A " chain " -p icmp -j DROP" { next }
+    $0 == "-A " chain " -m addrtype --dst-type LOCAL -j RETURN" { next }
+    $0 == "-A " chain " -p icmp -j DROP" || $0 == "-A " chain " -j DROP" { next }
     NF == 12 && $3 == "-p" && ($4 == "tcp" || $4 == "udp") && $5 == "-j" && $6 == "TPROXY" {
       for (i=7; i<=NF; i+=2) options[$i]=$(i+1)
       if (options["--on-port"] == port && options["--on-ip"] == "127.0.0.1" && options["--tproxy-mark"] == mark) {
@@ -488,11 +522,12 @@ status() {
 
 case "${1:-}" in
   up) up ;;
+  guard) guard ;;
   down) down ;;
   preflight) preflight ;;
   heal) heal ;;
   status) status ;;
-  *) echo "usage: $0 up|down|preflight|heal|status" >&2; exit 2 ;;
+  *) echo "usage: $0 up|guard|down|preflight|heal|status" >&2; exit 2 ;;
 esac
 """
 
@@ -500,7 +535,6 @@ _TPROXY_UNIT = """[Unit]
 Description=Amnezia Control: VPN containers egress into the cascade gateway
 After=network-online.target docker.service ufw.service systemd-networkd.service
 Wants=network-online.target docker.service
-PartOf=systemd-networkd.service
 
 [Service]
 Type=oneshot
@@ -512,13 +546,27 @@ ExecStop=@DIR@/cascade-tproxy.sh down
 WantedBy=multi-user.target
 """
 
+_GUARD_UNIT = """[Unit]
+Description=Amnezia Control: no direct egress for VPN containers before the cascade starts
+After=ufw.service firewalld.service netfilter-persistent.service iptables.service nftables.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@DIR@/cascade-tproxy.sh guard
+
+[Install]
+WantedBy=multi-user.target
+"""
+
 # циклом в одной службе, а не таймером: таймер раз в 20 секунд засорял бы журнал
 _HEAL_UNIT = """[Unit]
 Description=Amnezia Control: restore cascade routing rules if they are gone
 After=acontrol-cascade-tproxy.service acontrol-gre.service
 
 [Service]
-ExecStart=/bin/sh -c 'while :; do if systemctl is-active -q acontrol-cascade-tproxy.service; then @DIR@/cascade-tproxy.sh heal; fi; if systemctl is-active -q acontrol-gre.service; then @DIR@/gre-tun.sh heal; fi; sleep 20; done'
+ExecStart=/bin/sh -c 'while :; do if systemctl is-active -q acontrol-cascade-tproxy.service || systemctl is-failed -q acontrol-cascade-tproxy.service; then @DIR@/cascade-tproxy.sh heal; fi; if systemctl is-active -q acontrol-gre.service; then @DIR@/gre-tun.sh heal; fi; sleep 20; done'
 Restart=always
 RestartSec=20
 
@@ -704,6 +752,7 @@ _UNITS = {
     "acontrol-cascade-geo.service": _GEO_UNIT,
     "acontrol-cascade-geo.timer": _GEO_TIMER,
     "acontrol-cascade-heal.service": _HEAL_UNIT,
+    "acontrol-cascade-guard.service": _GUARD_UNIT,
 }
 
 
@@ -1101,7 +1150,7 @@ def build_entry_script(transport: str, exit_ip: str, cascade_id: int, params: di
         _put(f"{DIR}/geo-update.sh", _fill(_GEO_SH), "755"),
         _put(f"{DIR}/cascade-tproxy.sh", _fill(_TPROXY_SH), "755"),
     ]
-    for name in ("acontrol-cascade-tproxy.service", "acontrol-cascade-geo.service",
+    for name in ("acontrol-cascade-tproxy.service", "acontrol-cascade-guard.service", "acontrol-cascade-geo.service",
                  "acontrol-cascade-geo.timer", "acontrol-cascade-heal.service"):
         lines.append(_put(f"/etc/systemd/system/{name}", _fill(_UNITS[name])))
     if transport == "awg":
@@ -1146,6 +1195,7 @@ def build_entry_script(transport: str, exit_ip: str, cascade_id: int, params: di
         'sudo touch "$GW_TX/new-tproxy" || fail "gateway transaction state"; fi',
         "sudo systemctl enable --now acontrol-cascade-tproxy.service >/dev/null 2>&1 "
         "|| fail 'tproxy'",
+        "sudo systemctl enable acontrol-cascade-guard.service >/dev/null 2>&1 || fail 'guard'",
         f"sudo {DIR}/cascade-tproxy.sh heal || fail 'tproxy rules'",
         'if ! sudo systemctl is-active --quiet acontrol-cascade-heal.service; then '
         'sudo touch "$GW_TX/new-heal" || fail "gateway transaction state"; fi',
@@ -1270,11 +1320,15 @@ def build_entry_upgrade() -> str:
                  "! sudo test -e /lib65/scripts/acontrol-awg-link/node.json && "
                  "! ip -d tunnel show acgre 2>/dev/null | grep -q 'dev acawg'; then")
     lines.append("    " + _put(f"{DIR}/gre-tun.sh", _fill(_GRE_TUN_SH), "755"))
+    lines.append("    " + _put("/etc/systemd/system/acontrol-gre.service", _fill(_GRE_UNIT)))
     lines.append("  fi")
     lines.append("fi")
     lines += [
         _put("/etc/systemd/system/acontrol-cascade-heal.service", _fill(_HEAL_UNIT)),
+        _put("/etc/systemd/system/acontrol-cascade-tproxy.service", _fill(_TPROXY_UNIT)),
+        _put("/etc/systemd/system/acontrol-cascade-guard.service", _fill(_GUARD_UNIT)),
         "sudo systemctl daemon-reload",
+        "sudo systemctl enable acontrol-cascade-guard.service >/dev/null 2>&1 || fail 'guard'",
         "sudo systemctl enable acontrol-cascade-heal.service >/dev/null 2>&1",
         "sudo systemctl restart acontrol-cascade-heal.service || fail 'heal'",
         # первый круг heal
@@ -1472,7 +1526,7 @@ def verify_no_entry_gateway() -> str:
 def build_remove_entry(transport: str = "gre", cascade_id: int = 0, params: dict | None = None,
                        *, recover: bool = False) -> str:
     units = ("acontrol-cascade-geo.timer", "acontrol-cascade-geo.service", "acontrol-cascade-heal.service",
-             "acontrol-cascade-tproxy.service")
+             "acontrol-cascade-guard.service", "acontrol-cascade-tproxy.service")
     if transport != "awg":
         units += ("acontrol-gre.service",)
     remove_tproxy = _remove_tproxy(recover=recover)

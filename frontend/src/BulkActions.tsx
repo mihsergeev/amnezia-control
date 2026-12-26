@@ -93,7 +93,7 @@ export function BulkRevokeBar({
           </button>
         </div>
       )}
-      {error && <p className="form-error">{error}</p>}
+      {error && <p className="form-error">{t(error)}</p>}
       {result && (
         <div className="form-error">
           {t('Отозвано: {n}', { n: String(result.revoked) })}
