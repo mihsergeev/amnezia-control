@@ -4,6 +4,40 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.113] - 2026-12-26
+
+### Security
+
+- Password and 2FA confirmation inside the panel that gets locked after wrong attempts is written to the audit log and sends a security alert, like sign-in already did.
+- Turning on 2FA is refused if the password or the 2FA state changed while the setup window was open.
+- Creating a backup, adding or importing a server and applying SSH access settings are recorded in the audit log.
+- After a reboot of a cascade entry, client traffic stays blocked until the gateway rules are in place, instead of going out directly for a few seconds.
+
+### Fixed
+
+- Updating or reinstalling AmneziaWG and OpenVPN over Cloak on a node keeps the previous container until the new one is running. If anything fails, such as a full disk or a refused start, the container, its config and the image are put back. An Xray update interrupted by a reboot is recovered on the next run.
+- Updating an OpenVPN over Cloak container without a mounted directory takes its current clients instead of an older copy on the host.
+- AmneziaWG containers keep their connection to `amnezia-dns-net` after an update or a settings change.
+- AmneziaWG settings can be changed on a container that was upgraded to 3.1 in place, and such a container can be reinstalled even if it is missing.
+- The 2.0 engine refuses to start on a 3.1 config instead of disconnecting every client.
+- Restarting `systemd-networkd` on a node no longer takes the cascade down. The gateway rules are changed atomically and a failed gateway repairs itself.
+- A cascade whose reinstall failed while the previous gateway kept working is monitored again.
+- Force-deleting a cascade with an unreachable entry server still cleans up the exit server.
+- A VLESS cascade exit opens its port in firewalld.
+- Alerts about a dead AmneziaWG interface, a changed SSH host key, a sudden drop of clients, torrents and cascades are repeated until a channel accepts them.
+- One busy node no longer makes the panel lose torrent hits of the others, and requests waiting for a node no longer use up the database connections.
+- A slow external address check no longer marks a server as offline.
+- Expired clients on a node with an unfinished AmneziaWG settings change are reported instead of being retried silently.
+- A backup or restore interrupted by a restart is reported, and unfinished backup files are removed on start.
+- Client names cut in the middle of an emoji no longer break the client list.
+- Adding, checking, importing and preparing a server no longer fails with 504 while the node is slow.
+- The client list is refreshed when the answer to an issue or reissue is lost, and a note or an expiry date stays in the editor if saving fails. More server errors are shown in the interface language.
+- The host watchdog counts failed checks even when the disk is full.
+
+### Changed
+
+- Updated FastAPI, python-dotenv, Vite, the React plugin and oxlint.
+
 ## [0.84.112] - 2026-12-25
 
 ### Fixed
