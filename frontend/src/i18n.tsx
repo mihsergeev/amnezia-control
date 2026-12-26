@@ -1961,10 +1961,10 @@ const EN: Record<string, string> = {
     'The entry did not confirm removal of the old gateway. Retry recovery.',
   'Панель уберет шлюз и туннель с обоих серверов. Клиенты входа останутся подключенными, но в интернет пойдут с адреса самого входа.':
     'The panel removes the gateway and the tunnel from both servers. Entry clients stay connected but reach the internet from the entry\'s own address.',
-  'Убрать только из панели': 'Remove from the panel only',
+  'Убрать из панели': 'Remove from the panel',
   'Разобрать и выбрать новый выход': 'Tear down and choose a new exit',
-  'Если убрать запись из панели, на серверах могут остаться шлюз и туннель.':
-    'Removing the panel record may leave the gateway and tunnel on the servers.',
+  'Панель уберет запись и разберет тот сервер, который отвечает. На недоступном останутся шлюз и туннель. Если это вход, его клиенты будут без интернета, пока шлюз на нем не удален.':
+    'The panel removes its record and takes the cascade down on the server that responds. The gateway and tunnel stay on the unreachable one. If it is the entry, its clients have no internet until that gateway is removed.',
   'Запись каскада удалена. Проверьте, остались ли на серверах шлюз и туннель.':
     'The cascade record was removed. Check whether the gateway and tunnel remain on the servers.',
   'Панель еще устанавливает каскад. Дождитесь завершения.':

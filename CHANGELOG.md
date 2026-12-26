@@ -31,6 +31,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 - A backup or restore interrupted by a restart is reported, and unfinished backup files are removed on start.
 - Client names cut in the middle of an emoji no longer break the client list.
 - Adding, checking, importing and preparing a server no longer fails with 504 while the node is slow.
+- The installation window keeps following an installation after its first answer is lost, and does not take the log of an earlier one for it.
 - The client list is refreshed when the answer to an issue or reissue is lost, and a note or an expiry date stays in the editor if saving fails. More server errors are shown in the interface language.
 - The host watchdog counts failed checks even when the disk is full.
 

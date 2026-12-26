@@ -326,7 +326,19 @@ up() {
 guard() {
   systemctl is-enabled -q acontrol-cascade-tproxy.service 2>/dev/null || return 0
   GUARD=1
+  # Шлюз Docker поднимет раньше, чем появится туннель. Его помеченный трафик ушел бы
+  # напрямую: ставим тот же запрет, что и сам туннель, он же его потом и снимет
+  if grep -qsx 'ROLE=entry' @AWG_ENV@; then
+    link_only -o @AWG_IF@ || return 1
+  elif grep -qsx 'ROLE=entry' @DEFAULTS@; then
+    link_only -o @GRE_IF@ ! -p gre || return 1
+  fi
   up
+}
+
+link_only() {
+  iptables -w -C OUTPUT -m mark --mark @LINK_MARK@ ! "$@" -j DROP 2>/dev/null ||
+    iptables -w -I OUTPUT 1 -m mark --mark @LINK_MARK@ ! "$@" -j DROP
 }
 
 # Метка ведет пакет клиента в шлюз (таблица $TABLE). wg-quick и Tailscale включают на
@@ -762,6 +774,10 @@ def _fill(text: str) -> str:
     return (
         text.replace("@DIR@", DIR)
         .replace("@DEFAULTS@", GRE_DEFAULTS)
+        .replace("@AWG_ENV@", f"{cascade_awg.BASE}/node.env")
+        .replace("@AWG_IF@", cascade_awg.INTERFACE)
+        .replace("@GRE_IF@", GRE_IF)
+        .replace("@LINK_MARK@", hex(GRE_MARK))
         .replace("@PORT@", str(TPROXY_PORT))
         .replace("@MARK@", TPROXY_MARK)
         .replace("@TABLE@", str(TPROXY_TABLE))

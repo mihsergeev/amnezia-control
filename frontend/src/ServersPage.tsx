@@ -2282,7 +2282,7 @@ export function ServersPage({ onUnauthorized }: Props) {
             </p>}
             {unbuild.error && <p className="small err-text" role="alert">{t(unbuild.error)}</p>}
             {unbuild.canForget && (
-              <p className="muted small">{t('Если убрать запись из панели, на серверах могут остаться шлюз и туннель.')}</p>
+              <p className="muted small">{t('Панель уберет запись и разберет тот сервер, который отвечает. На недоступном останутся шлюз и туннель. Если это вход, его клиенты будут без интернета, пока шлюз на нем не удален.')}</p>
             )}
             <div className="modal-actions">
               <button className="ghost" disabled={unbuilding} onClick={() => setUnbuild(null)}>
@@ -2290,7 +2290,7 @@ export function ServersPage({ onUnauthorized }: Props) {
               </button>
               {unbuild.canForget && (
                 <button className="ghost" disabled={unbuilding} onClick={() => confirmUnbuild(true)}>
-                  {t('Убрать только из панели')}
+                  {t('Убрать из панели')}
                 </button>
               )}
               {unbuild.canForget && (

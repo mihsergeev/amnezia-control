@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app import cascade, cascade_exit, cascadejob
+from app import cascade, cascade_awg, cascade_exit, cascadejob
 from app.models import Cascade, Server
 from test_cascade_address_family import mock_unavailable_network_inventory
 
@@ -1016,6 +1016,28 @@ def test_guard_blocks_direct_egress_before_docker_starts(enabled, tmp_path) -> N
     assert "docker" not in text.splitlines()  # the daemon is not running yet
     for bridge in ("docker0", "br-aaaabbbbcccc"):
         assert (f"PREROUTING -i {bridge} -j ACONTROL_CASCADE" in text or f"PREROUTING 1 -i {bridge} -j ACONTROL_CASCADE" in text) is enabled
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("link", ["awg", "gre", "vless"])
+def test_guard_keeps_the_gateway_inside_a_link_that_is_not_up_yet(link, tmp_path) -> None:
+    # Docker starts the gateway before the link: its marked traffic must not leave directly
+    script = cascade._fill(cascade._TPROXY_SH).replace(f"{cascade.DIR}/bridges", str(tmp_path / "bridges"))
+    awg_env, gre_env = f"{cascade_awg.BASE}/node.env", cascade.GRE_DEFAULTS
+    assert awg_env in script and gre_env in script
+    script = script.replace(awg_env, str(tmp_path / "awg")).replace(gre_env, str(tmp_path / "gre"))
+    if link != "vless":
+        (tmp_path / link).write_text("IF=x\nROLE=entry\n")
+    log = tmp_path / "log"
+    result = subprocess.run(
+        [shutil.which("bash"), "-s", "--", "guard"], capture_output=True, text=True, timeout=10,
+        input=f"LOG={log}\nCHAIN_STATE=fresh\nsystemctl() {{ true; }}\n"
+        + _TPROXY_FAKES.replace("*'-C '*) return 0", "*'-C '*) return 1") + script)
+    assert result.returncode == 0, result.stderr
+    drops = [line for line in log.read_text().splitlines() if "--mark 0x200" in line and " -I " in line]
+    rule = {"awg": "-m mark --mark 0x200 ! -o acawg -j DROP",
+            "gre": "-m mark --mark 0x200 ! -o acgre ! -p gre -j DROP"}.get(link)
+    assert [line.split("OUTPUT 1 ", 1)[1] for line in drops] == ([rule] if rule else [])
 
 
 def test_guard_unit_is_installed_and_removed() -> None:

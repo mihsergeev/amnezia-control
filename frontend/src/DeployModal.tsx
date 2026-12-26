@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError, type DeployStatus, type DeployProtocol } from './api'
+import { trackLostStart, type LostStart } from './deployTracking'
 import { useI18n } from './i18n'
 import { useModalDismiss } from './useModalDismiss'
 import { AwgAdvanced, type AwgParameters } from './AwgSettings'
@@ -72,6 +73,9 @@ export function DeployModal({
   // сколько опросов статуса подряд упали; pollWarn - показать, что связь сбоит
   const pollFailsRef = useRef(0)
   const [pollWarn, setPollWarn] = useState(false)
+  // ответ на запуск потерян: на ноде мог остаться журнал прошлой установки. Верим
+  // статусу, только когда журнал изменился после первого опроса
+  const lostRef = useRef<LostStart | null>(null)
   // колбэки родителя пересоздаются при каждой его перерисовке (тема, язык):
   // через ref, чтобы опрос не перезапускал эффект и не обрывался
   const onDoneRef = useRef(onDone)
@@ -118,6 +122,16 @@ export function DeployModal({
       if (!aliveRef.current) return
       pollFailsRef.current = 0
       setPollWarn(false)
+      if (lostRef.current) {
+        const next = trackLostStart(lostRef.current, s)
+        if (next === 'stale') {
+          schedule(3000)
+          return
+        }
+        if (next === 'gone') return
+        lostRef.current = null
+        setError(null)
+      }
       setStatus(s)
       if (s.state === 'done') {
         onDoneRef.current()
@@ -160,6 +174,7 @@ export function DeployModal({
       setPortBusy(false)
       pollFailsRef.current = 0
       setPollWarn(false)
+      lostRef.current = null
       try {
         const path =
           mode === 'update'
@@ -185,7 +200,10 @@ export function DeployModal({
           setConfigured(false)
         }
         // ответ потерялся, а установка могла начаться: следим за ее ходом
-        if (!(err instanceof ApiError) || err.status === 502 || err.status === 504) schedule(2500)
+        if (!(err instanceof ApiError) || err.status === 502 || err.status === 504) {
+          lostRef.current = { polls: 0, first: null }
+          schedule(2500)
+        }
         return
       }
       schedule(2500)
