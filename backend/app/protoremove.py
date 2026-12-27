@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import awg, awg_heal, deploy, native_vpn, openvpn, xray
+from app import awg, awg_heal, deploy, firewall, native_vpn, openvpn, xray
 from app import bulk_issue_state
 from app.models import (
     AwgConfig,
@@ -34,29 +34,6 @@ _SNAP_TAG = {
     "wireguard": "wireguard", "openvpn-native": "openvpn-native",
 }
 
-# Порты удаленного контейнера, открытые установкой в ufw и firewalld. Установка пишет
-# правила без комментария и для всех адресов, точно такие и снимаем. Порт остается
-# открытым, если его слушает кто-то еще или он опубликован у другого контейнера,
-# в том числе остановленного. Не узнали, занят ли порт - не трогаем
-_CLOSE_PORTS = (
-    'for E in $(printf "%s\\n" "$PORTS" | sort -u | tr " " "="); do HP=${{E%%=*}}; PR=${{E##*/}}; '
-    'case "$HP" in ""|*[!0-9]*) continue ;; esac; '
-    'case "$PR" in tcp) SS=-ltnH ;; udp) SS=-lunH ;; *) continue ;; esac; '
-    'USED=$(sudo ss $SS "sport = :$HP" 2>/dev/null) || continue; [ -z "$USED" ] || continue; '
-    'IDS=$(sudo docker ps -aq) || continue; '
-    'if [ -n "$IDS" ]; then USED=$(sudo docker inspect -f "$PF" $IDS) || continue; '
-    'printf "%s\\n" "$USED" | grep -Eq "^$HP [0-9]+/$PR$" && continue; fi; '
-    'DONE=""; if command -v ufw >/dev/null 2>&1; then ADDED=$(sudo ufw show added 2>/dev/null); '
-    'if printf "%s\\n" "$ADDED" | grep -Fqx "ufw allow $HP/$PR"; then '
-    'sudo ufw --force delete allow "$HP/$PR" >/dev/null 2>&1 && DONE=1; fi; '
-    'if printf "%s\\n" "$ADDED" | grep -Fqx "ufw route allow $HP/$PR"; then '
-    'sudo ufw --force route delete allow proto "$PR" from any to any port "$HP" >/dev/null 2>&1 && DONE=1; fi; fi; '
-    'if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then '
-    'for OPT in --permanent ""; do sudo firewall-cmd $OPT --query-port="$HP/$PR" >/dev/null 2>&1 && '
-    'sudo firewall-cmd $OPT --remove-port="$HP/$PR" >/dev/null 2>&1 && DONE=1; done; fi; '
-    '[ -z "$DONE" ] || echo "CLOSED $HP/$PR"; done; '
-)
-
 # каталоги хоста, которые можно переименовать: только конфиги Amnezia и панели,
 # не системные маунты вроде /lib/modules. OpenVPN монтирует /opt/amnezia
 # целиком - тогда переименовываются только каталоги протокола (SUB), иначе
@@ -69,8 +46,7 @@ _REMOVE_SCRIPT = (
     "IMG=$(sudo docker inspect -f '{{{{.Config.Image}}}}' \"$C\"); "
     "MNT=$(sudo docker inspect -f '{{{{range .Mounts}}}}{{{{if eq .Type \"bind\"}}}}"
     "{{{{println .Source}}}}{{{{end}}}}{{{{end}}}}' \"$C\"); "
-    "PF='{{{{range $p, $b := .HostConfig.PortBindings}}}}{{{{range $b}}}}"
-    "{{{{println .HostPort $p}}}}{{{{end}}}}{{{{end}}}}'; "
+    + firewall.PORTS_FORMAT.replace("{", "{{").replace("}", "}}") +
     'PORTS=$(sudo docker inspect -f "$PF" "$C"); '
     # Keep the running container until all config directories have moved.
     # A failed mv used to leave the old config behind after reporting success;
@@ -88,7 +64,8 @@ _REMOVE_SCRIPT = (
     'for u in /etc/systemd/system/awg-up.service /etc/systemd/system/awg3-up.service; do '
     'sudo grep -qsw -- "$C" "$u" && {{ sudo systemctl disable --now "${{u##*/}}" >/dev/null 2>&1; '
     'sudo rm -f "$u"; sudo systemctl daemon-reload; echo "UNIT ${{u##*/}}"; }}; done; '
-    'sudo docker image rm "$IMG" >/dev/null 2>&1 && echo "IMAGE $IMG"; ' + _CLOSE_PORTS + 'true'
+    'sudo docker image rm "$IMG" >/dev/null 2>&1 && echo "IMAGE $IMG"; '
+    + firewall.CLOSE_PORTS.replace("{", "{{").replace("}", "}}") + 'true'
 )
 
 

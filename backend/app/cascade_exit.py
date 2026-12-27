@@ -4,7 +4,7 @@ import ipaddress
 import json
 import shlex
 
-from app import cascade_awg, cascade_endpoints, registry_pull
+from app import cascade_awg, cascade_endpoints, firewall, registry_pull
 
 INNER_POOL = ipaddress.IPv4Network("10.99.0.0/16")
 
@@ -275,7 +275,7 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
     if transport == "awg":
         lines += cascade_awg.install("exit", peer, cid, params, entry.split('/')[0],
                                      exit_.split('/')[0], scoped_exit=True)
-        return lines
+        return lines + [_firewalld("add", cid, transport, params)]
     values = {"CID": str(cid), "OWNER": owner["owner"], "TRANSPORT": transport,
               "IF": p["interface_gre"], "CONT": p["container_xray"],
               "PEER": cascade_endpoints.address(peer), "INNER": exit_.split('/')[0],
@@ -304,10 +304,10 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
     timer = f"[Timer]\nOnBootSec=20\nOnUnitActiveSec=20\nUnit={p['heal']}\n[Install]\nWantedBy=timers.target\n"
     for name, text in ((p["unit"],unit),(p["heal"],heal),(p["timer"],timer)):
         lines.append(cascade._put("/etc/systemd/system/" + name, text))
+    lines.append(_firewalld("add", cid, transport, params))
     if transport == "vless":
         # владелец контейнера проверен в preflight, создаст его снова exit.sh up
-        lines += [_firewalld("add", params),
-                  f"[ \"$REPLACE_XRAY\" -eq 0 ] || sudo docker rm -f {p['container_xray']} >/dev/null || fail 'exit container'"]
+        lines += [f"[ \"$REPLACE_XRAY\" -eq 0 ] || sudo docker rm -f {p['container_xray']} >/dev/null || fail 'exit container'"]
     lines += ["sudo systemctl daemon-reload",
               f"sudo systemctl enable {p['unit']} {p['timer']} >/dev/null 2>&1 || fail 'exit enable'",
               f"sudo systemctl restart {p['unit']} || fail 'exit start'",
@@ -315,30 +315,26 @@ def install(cid: int, transport: str, peer: str, params: dict) -> list[str]:
     return lines
 
 
-def _firewalld(action: str, params: dict) -> str:
-    """firewalld rejects in its own nftables table, an iptables ACCEPT does not help."""
-    peer = ipaddress.ip_address(params["entry_ip"])
-    rule = (f"rule family=ipv{peer.version} source address={peer} "
-            f"port port={int(params['port'])} protocol=tcp accept")
-    option = shlex.quote(f"--{action}-rich-rule={rule}")
-    return ("if command -v firewall-cmd >/dev/null 2>&1 && sudo firewall-cmd --state >/dev/null 2>&1; then "
-            f"sudo firewall-cmd --permanent {option} >/dev/null 2>&1; "
-            f"sudo firewall-cmd {option} >/dev/null 2>&1; fi")
+def _firewalld(action: str, cid: int, transport: str, params: dict) -> str:
+    p = paths(cid)
+    return firewall.cascade_exit_firewalld(
+        action, transport, params, p["interface" if transport == "awg" else "interface_gre"],
+        network(cid, params)[1].split("/")[0])
 
 
 def remove(cid: int, transport: str, params: dict) -> str:
     from app import cascade
 
     guard = preflight(cid, transport, params)
+    firewalld = _firewalld("remove", cid, transport, params)
     if transport == "awg":
-        return guard + cascade_awg.remove(cid, scoped_exit=True, owner=params["runtime_owner"]) + "echo CASCADE_REMOVED=yes\n"
+        return guard + firewalld + "\n" + cascade_awg.remove(cid, scoped_exit=True, owner=params["runtime_owner"]) + "echo CASCADE_REMOVED=yes\n"
 
     p = paths(cid)
     script = p["base"] + "/exit.sh"
     runtime = RUNTIME.replace("@BASE@", p["base"]).replace("@LOCK@", p["lock"]).replace(
         "@XRAY_CACHED@", cascade.xray_cached_image(),
     )
-    firewalld = _firewalld("remove", params) if transport == "vless" else ""
     return guard + cascade.stop_units(p["timer"], p["heal"], p["unit"]) + f'''
 {firewalld}
 if sudo test -L {p['base']}/exit.env || sudo test -L {script}; then exit 73; fi

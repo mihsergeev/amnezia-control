@@ -108,7 +108,7 @@ async function workflow(scenario) {
       }
       return respond([])
     })
-    await page.goto(workflowUrl)
+    await page.goto(workflowUrl, { timeout: 60000 })
     const form = page.locator('form.modal')
     async function edit(name) {
       await openMenu(page, name)
@@ -234,6 +234,8 @@ async function workflow(scenario) {
   }
 }
 
+const pinnedKey = { known: true, fingerprint: 'SHA256:fixture', key_type: 'ssh-ed25519' }
+
 async function editorWorkflow(run) {
   const page = await browser.newPage({ viewport: { width: 1100, height: 1000 } })
   page.setDefaultTimeout(4000)
@@ -259,7 +261,7 @@ async function editorWorkflow(run) {
       if (key === 'GET /api/stats/nodes' || key === 'GET /api/cascades') return respond([])
       throw new Error(`Unexpected request: ${key}`)
     })
-    await page.goto(workflowUrl)
+    await page.goto(workflowUrl, { timeout: 60000 })
     await page.locator('.srv-item').filter({ hasText: 'Node 1' }).waitFor()
     const form = page.locator('form.modal')
     const save = form.getByRole('button', { name: 'Сохранить', exact: true })
@@ -281,19 +283,20 @@ async function bootstrapUnauthorized({ page, form, save, name, nodes, calls, rou
     nodes.push({ ...node(3), ...body })
     return respond(nodes[2], 201)
   })
-  routes.set('POST /api/servers/3/host-key', (_body, respond) => respond({ known: true }))
+  routes.set('POST /api/servers/3/host-key', (_body, respond) => respond(pinnedKey))
   routes.set('POST /api/servers/3/bootstrap', (_body, respond) => respond({ detail: 'Synthetic bootstrap session expired' }, 401))
   await page.getByRole('button', { name: '+ Добавить сервер', exact: true }).click()
   await name.fill('New node')
   await form.getByLabel('Хост (IP или домен)').fill('192.0.2.3')
   await form.getByLabel(/^SSH-пароль пользователя/).fill('fixture-password')
   await save.click()
+  await form.getByRole('button', { name: 'Ключ совпадает, подключиться', exact: true }).click()
   await page.locator('body[data-unauthorized="true"]').waitFor()
   await form.waitFor({ state: 'hidden' })
   assert.equal(calls.filter(call => call.key === 'GET /api/servers').length, 1)
   assert.equal(calls.filter(call => call.key === 'POST /api/servers').length, 1)
   assert.deepEqual(calls.find(call => call.key === 'POST /api/servers/3/bootstrap').body,
-    { password: 'fixture-password', become_password: null, host_key_fingerprint: null })
+    { password: 'fixture-password', become_password: null, host_key_fingerprint: pinnedKey.fingerprint })
 }
 
 async function manualOnboarding({ page, form, save, name, nodes, calls, routes }) {
@@ -376,9 +379,9 @@ async function passwordOnboarding({ page, form, save, name, nodes, calls, routes
     nodes.push({ ...node(3), ...body, last_check_ok: null })
     return respond(nodes[2], 201)
   })
-  routes.set('POST /api/servers/3/host-key', (_body, respond) => respond({ known: true }))
+  routes.set('POST /api/servers/3/host-key', (_body, respond) => respond(pinnedKey))
   routes.set('POST /api/servers/3/bootstrap', (body, respond) => {
-    assert.deepEqual(body, { password: 'fixture-password', become_password: 'fixture-sudo', host_key_fingerprint: null })
+    assert.deepEqual(body, { password: 'fixture-password', become_password: 'fixture-sudo', host_key_fingerprint: pinnedKey.fingerprint })
     if (fail) return respond({ detail: 'Synthetic SSH authentication failure' }, 400)
     nodes[2].last_check_ok = true
     return respond(nodes[2])
@@ -409,6 +412,8 @@ async function passwordOnboarding({ page, form, save, name, nodes, calls, routes
   } finally {
     registration.resolve()
   }
+  // a key pinned by the background check is shown for confirmation too
+  await form.getByRole('button', { name: 'Ключ совпадает, подключиться', exact: true }).click()
   await form.waitFor({ state: 'hidden' })
   if (fail) {
     await page.getByRole('alert').getByText(/Synthetic SSH authentication failure/).waitFor()

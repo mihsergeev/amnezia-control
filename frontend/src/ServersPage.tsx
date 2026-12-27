@@ -923,7 +923,7 @@ export function ServersPage({ onUnauthorized }: Props) {
   }
 
   // панель сама зайдёт по паролю, поставит ключ и настроит фаервол
-  async function bootstrapCreated(created: Server, fingerprint: string | null) {
+  async function bootstrapCreated(created: Server, fingerprint: string) {
     setBusyLabel('Подключаюсь и настраиваю…')
     try {
       const configured = await api<Server>(`/api/servers/${created.id}/bootstrap`, {
@@ -1061,8 +1061,7 @@ export function ServersPage({ onUnauthorized }: Props) {
           await openScript(created, t('Сервер создан. Автонастройка не удалась. {msg}', { msg: t(msg) }))
           return
         }
-        if (hostKey.known) await bootstrapCreated(created, null)
-        else setHostKeyConfirm({ server: created, fingerprint: hostKey.fingerprint, key_type: hostKey.key_type })
+        setHostKeyConfirm({ server: created, fingerprint: hostKey.fingerprint, key_type: hostKey.key_type })
       } else {
         // ручной путь — показываем скрипт для запуска на сервере
         closeForm()

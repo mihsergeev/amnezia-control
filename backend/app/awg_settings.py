@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import HTTPException
 
-from app import awg, container_swap, deploy
+from app import awg, container_swap, deploy, firewall
 
 
 def version(params: dict) -> str:
@@ -506,6 +506,7 @@ rollback() {{
   readback "$(cat "$T/old-port")" "$(cat "$T/old-address")" || return 1
 {rollback_policy_readback.rstrip()}
   if [ -f "$T/ufw-added" ]; then ufw delete allow {port}/udp >/dev/null || return 1; fi
+  if [ -f "$T/ufw-route-added" ]; then ufw route delete allow proto udp from any to any port {port} >/dev/null || true; fi
   if [ -f "$T/firewalld-added" ]; then
     firewall-cmd --permanent --remove-port={port}/udp >/dev/null || return 1
     firewall-cmd --remove-port={port}/udp >/dev/null || return 1
@@ -526,6 +527,7 @@ case "$1" in
   docker exec "$C" ip -4 -o addr show dev awg0 | awk '{{print $4; exit}}' > "$T/old-address"
   [ ! -f "/etc/systemd/system/$UNIT" ] || cp -a "/etc/systemd/system/$UNIT" "$T/unit"
   if command -v ufw >/dev/null && ufw show added | grep -Fqx 'ufw allow {port}/udp'; then touch "$T/ufw-existed"; fi
+  if command -v ufw >/dev/null && ufw show added | grep -Fqx 'ufw route allow {port}/udp'; then touch "$T/ufw-route-existed"; fi
   if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1 && firewall-cmd --permanent --query-port={port}/udp >/dev/null; then touch "$T/firewalld-existed"; fi
   mark prepared;;
  apply)
@@ -573,6 +575,8 @@ case "$1" in
   if command -v ufw >/dev/null; then
     [ -f "$T/ufw-existed" ] || touch "$T/ufw-added"
     ufw allow {port}/udp >/dev/null
+    [ -f "$T/ufw-route-existed" ] || touch "$T/ufw-route-added"
+    ufw route allow proto udp from any to any port {port} >/dev/null || rm -f "$T/ufw-route-added"
   fi
   if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
     [ -f "$T/firewalld-existed" ] || touch "$T/firewalld-added"
@@ -592,7 +596,9 @@ case "$1" in
   [ "$(state)" != committed ] || exit 0
   mark committed
   systemctl stop "$WATCH.timer" >/dev/null 2>&1 || true
-  docker rm "$OLD" >/dev/null 2>&1 || true;;
+  docker rm "$OLD" >/dev/null 2>&1 || true
+  OLD_PORT=$(cat "$T/old-port" 2>/dev/null || true)
+  {firewall.close_replaced_port("$OLD_PORT", str(port), "udp")};;
  *) exit 1;;
 esac
 '''

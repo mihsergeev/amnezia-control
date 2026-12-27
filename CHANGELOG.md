@@ -4,6 +4,18 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.115] - 2026-12-27
+
+### Security
+
+- Adding a single server with a password always shows the SSH key fingerprint first. A key that a background check had already pinned used to count as confirmed, so the password went out without a question. Scripts that call `/api/servers/{id}/bootstrap` have to send `host_key_fingerprint`, which `/api/servers/{id}/host-key` returns.
+- Changing the port of AmneziaWG or OpenVPN over Cloak closes the previous port in ufw and firewalld. The port stays open if something still listens on it, another container publishes it, or the rule carries a comment.
+
+### Fixed
+
+- GRE and AmneziaWG cascades work through an exit with firewalld. It rejected the tunnel and the traffic from it to the internet. Ports of the exit itself stay closed for the tunnel. Reinstall an existing cascade to get the rules.
+- Changing the AmneziaWG port also adds the `ufw route` rule, like the installation does. Without it nodes with strict Docker rules in ufw did not accept clients on the new port.
+
 ## [0.84.114] - 2026-12-26
 
 ### Security

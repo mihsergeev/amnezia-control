@@ -267,8 +267,8 @@ class DeleteServerResult(BaseModel):
 class BootstrapRequest(BaseModel):
     password: str = Field(min_length=1)
     become_password: str | None = None
-    # SHA256-отпечаток ключа сервера, который подтвердил пользователь. Нужен,
-    # пока ключ не закреплен: иначе пароль ушел бы непроверенному хосту.
+    # SHA256-отпечаток ключа сервера, который подтвердил пользователь. Без него
+    # пароль не отправляется, даже если ключ уже закреплен.
     host_key_fingerprint: str | None = Field(default=None, max_length=128)
 
 

@@ -749,8 +749,8 @@ async def bootstrap_server(
     host_key_fingerprint: str | None = None,
 ) -> BootstrapResult:
     """Заходит по паролю, ставит ключ панели и настраивает фаервол.
-    Ключ хоста - как у остальных подключений (TOFU): у знакомой ноды
-    проверяется строго, иначе пароли SSH и sudo ушли бы подменному хосту."""
+    host_key_fingerprint - отпечаток, который подтвердил человек, иначе пароли
+    SSH и sudo ушли бы непроверенному хосту."""
     import uuid
     from app.ssh_access import options, write_key, _run
     token = uuid.uuid4().hex
@@ -761,17 +761,16 @@ async def bootstrap_server(
     password_connected = False
     pinned = {}
     try:
-        known = _host_known(_kh_path(key_path), host, port)
         # Пароли SSH и sudo уходят только хосту, чей ключ подтвердил человек.
-        if not known and not host_key_fingerprint:
+        # Закрепленного ключа мало: фоновая проверка запоминает его сама.
+        if not host_key_fingerprint:
             return BootstrapResult(ok=False, error="Подтвердите отпечаток ключа сервера: пароль отправляется только после этого")
-        if host_key_fingerprint:
-            key, _known = await fetch_host_key(host, port, key_path, timeout, jump=jump)
-            if not same_fingerprint(host_key_fingerprint, key):
-                return BootstrapResult(ok=False, error=(
-                    f"Ключ сервера ({fingerprint(key)}) {KEY_MISMATCH}. "
-                    "Пароль не отправлен. Проверьте сервер и повторите"))
-            pinned = {} if known else {"pinned_key": key}
+        key, known = await fetch_host_key(host, port, key_path, timeout, jump=jump)
+        if not same_fingerprint(host_key_fingerprint, key):
+            return BootstrapResult(ok=False, error=(
+                f"Ключ сервера ({fingerprint(key)}) {KEY_MISMATCH}. "
+                "Пароль не отправлен. Проверьте сервер и повторите"))
+        pinned = {} if known else {"pinned_key": key}
         async with asyncio.timeout(timeout * 3):
             async with connect(host, port, username, key_path, timeout, password=password, **pinned, **({"jump": jump} if jump else {})) as conn:
                 password_connected = True

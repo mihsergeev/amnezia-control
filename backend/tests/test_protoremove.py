@@ -12,7 +12,7 @@ import sys
 import pytest
 from sqlalchemy import select
 
-from app import awg, cascade_alias, deploy, expiry, nodelock, pausestore, protoremove, sshops
+from app import awg, cascade_alias, deploy, expiry, firewall, nodelock, pausestore, protoremove, sshops
 from app.models import AwgConfig, AwgNote, ClientLimit, ClientName, PausedClient, Server
 
 
@@ -116,6 +116,20 @@ def test_removed_protocol_closes_the_ports_it_opened(tmp_path, other, busy, comm
     assert calls == (ufw + rest if closed is not False else [])
     assert ("CLOSED 443/tcp" in result.stdout) is (closed is not False)
     assert "CLOSED 8443" not in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="requires bash")
+@pytest.mark.parametrize("old, new, other, closed", [
+    ("443", "9443", "", True), ("443", "443", "", False), ("", "443", "", False), ("443", "9443", "443 443/tcp", False),
+])
+def test_moved_protocol_closes_its_old_port(tmp_path, old, new, other, closed) -> None:
+    script = f"set -eu\nOLD={old}\n" + firewall.close_replaced_port("$OLD", new, "tcp") + "\necho DONE\n"
+    env = f"OTHER={shlex.quote(other)}\nBUSY=\nCOMMENT=\n"
+    result = subprocess.run([shutil.which("bash"), "-s"], input=env + _PORT_FAKES + script, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and "DONE" in result.stdout, result.stderr
+    assert ("CLOSED 443/tcp" in result.stdout) is closed
+    assert (tmp_path / "calls").exists() is closed
 
 
 async def test_remove_aborts_without_snapshot(monkeypatch):

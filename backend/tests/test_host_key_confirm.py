@@ -137,6 +137,15 @@ async def test_bootstrap_refuses_unconfirmed_or_mismatched_key_before_sending_pa
                                                timeout=5, key_path=panel, host_key_fingerprint=sshops.fingerprint(other))
         assert result.ok is False and "не совпадает" in result.error and "Пароль не отправлен" in result.error
         assert _Server.seen == []
+        # the background check pinned the key by itself: nobody has seen it yet
+        conn = await sshops._tofu_connect("127.0.0.1", port, "root", panel, password="fixture-password")
+        conn.close()
+        await conn.wait_closed()
+        assert sshops._host_known(sshops._kh_path(panel), "127.0.0.1", port)
+        _Server.seen = []
+        result = await sshops.bootstrap_server("127.0.0.1", port, "root", "fixture-password", public, "192.0.2.7",
+                                               timeout=5, key_path=panel)
+        assert result.ok is False and "отпечаток" in result.error and _Server.seen == []
     finally:
         await _stop(server)
 

@@ -336,6 +336,10 @@ def test_update_can_move_the_published_port() -> None:
     script = openvpn.build_deploy_script(8443, "x", update=True, new_port=9443)
     assert script.index('[ -n "$DPORT" ] && PORT=$DPORT') < script.index("  PORT=9443")
     assert "PORT=9443" not in openvpn.build_deploy_script(8443, "x", update=True)
+    # the old port closes only after the new container took over
+    close = '[ -n "$DPORT" ] && [ "$DPORT" != "$PORT" ]'
+    assert script.index("\nac_done\n") < script.index(close)
+    assert close not in openvpn.build_deploy_script(8443, "x", update=True)
 
 
 def _write_node(tmp_path, conf=SERVER_CONF, ck=None, ss_port=6789):

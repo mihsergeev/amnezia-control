@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from app import container_swap, docker_install, image_build, nodejson
+from app import container_swap, docker_install, firewall, image_build, nodejson
 
 OVPN_DIR = "/opt/amnezia/openvpn"
 CCD_DIR = f"{OVPN_DIR}/ccd"  # client-config-dir: файл ccd/<CN> с `disable` = пауза
@@ -987,6 +987,8 @@ def build_deploy_script(
         "sudo docker exec \"$C\" sh -c 'pidof openvpn >/dev/null && pidof ck-server >/dev/null' || "
         '{ sudo docker logs "$C" 2>&1 | tail -20; fail "openvpn or cloak is not running"; }',
         "ac_done",
+        # прежний порт больше никто не слушает
+        *([firewall.close_replaced_port("$DPORT", "$PORT", "tcp")] if new_port else []),
         'log "openvpn-cloak запущен, Cloak на хост-порту $PORT"',
         "echo DEPLOY_DONE",
     ]

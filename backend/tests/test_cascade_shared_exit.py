@@ -599,9 +599,22 @@ async def test_forced_delete_dismantles_the_exit_of_an_unreachable_entry(
     assert removed == ["exit"]
 
 
-def test_vless_exit_opens_its_port_in_firewalld():
-    values = params("vless") | {"entry_ip": "192.0.2.10", "port": 8443}
-    install = cascade_exit._firewalld("add", values)
-    assert "--add-rich-rule=rule family=ipv4 source address=192.0.2.10 port port=8443 protocol=tcp accept" in install
-    assert "--remove-rich-rule=" in cascade_exit.remove(1, "vless", values)
-    assert "firewall-cmd" not in cascade_exit.remove(1, "gre", params())
+@pytest.mark.parametrize("transport, service, interface", [
+    ("vless", "port port=8443 protocol=tcp", None),
+    ("awg", "port port=47001 protocol=udp", "acax1"),
+    ("gre", "protocol value=gre", "acgx1"),
+])
+def test_exit_opens_the_tunnel_in_firewalld(transport, service, interface):
+    values = params(transport) | {"entry_ip": "192.0.2.10", "port": 8443, "exit_port": 47001}
+    script = "\n".join(cascade_exit.install(1, transport, "192.0.2.10", values))
+    peer = cascade_exit.network(1, values)[1].split("/")[0]
+    removal = cascade_exit.remove(1, transport, values)
+    for action, text in (("add", script), ("remove", removal)):
+        for mode in (" --permanent ", " "):
+            assert f"firewall-cmd{mode}'--{action}-rich-rule=rule family=ipv4 source address=192.0.2.10 {service} accept'" in text
+            # transit needs the trusted zone, the ports of the node itself stay closed
+            assert (f"firewall-cmd{mode}--zone=trusted --{action}-interface={interface}" in text) is bool(interface)
+            assert (f"firewall-cmd{mode}--zone=trusted '--{action}-rich-rule=rule family=ipv4 source address={peer} "
+                    "port port=1-65535 protocol=tcp reject'" in text) is bool(interface)
+    if interface:  # the node ports are closed before the zone starts to accept
+        assert script.index("protocol=udp reject") < script.index("--add-interface=")
