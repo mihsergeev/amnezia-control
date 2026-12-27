@@ -104,7 +104,7 @@ def test_heartbeat_is_read_only_from_a_regular_file(tmp_path, kind):
     # no values from the link target, the missing heartbeat is the problem
     assert calls == []
     # and with no channel known the alert stays undelivered
-    assert (root / "state").read_text() == "ok\n1\n"
+    assert (root / "state").read_text() == "ok\n1\ndead\n"
 
 
 @pytest.mark.skipif(not os.access("/run", os.W_OK), reason="needs /run")
@@ -121,3 +121,16 @@ def test_strikes_are_counted_when_the_state_file_cannot_be_written(tmp_path):
         assert spare.exists()
     finally:
         spare.unlink(missing_ok=True)
+
+
+def test_dead_panel_is_reported_after_a_broken_channel(tmp_path):
+    channel = f"ts={int(time.time())}\nalerts_ok=0\nwebhook=https://hooks.example/h\n"
+    dead = "ts=1\nalerts_ok=1\nwebhook=https://hooks.example/h\n"
+    assert len(run_watchdog(tmp_path, channel)[0]) == 1
+    assert len(run_watchdog(tmp_path, dead)[0]) == 2
+    assert len(run_watchdog(tmp_path, dead)[0]) == 2
+
+
+def test_state_of_the_previous_version_does_not_repeat_the_alert(tmp_path):
+    (tmp_path / "state").write_text("problem\n9\n")
+    assert run_watchdog(tmp_path, "ts=1\nalerts_ok=1\nwebhook=https://hooks.example/h\n")[0] == []

@@ -312,6 +312,11 @@ def parse_conf(text: str) -> tuple[dict[str, str], list[dict[str, str]]]:
     return interface, peers
 
 
+def _counter(text: str) -> int:
+    """Число из вывода ноды: isdigit() пропустил бы и степени, на которых int() падает."""
+    return int(text) if text.isdecimal() and len(text) <= 20 else 0
+
+
 def _parse_dump(text: str) -> dict[str, dict]:
     """wg dump: первая строка — интерфейс, дальше пиры (8 полей)."""
     stats: dict[str, dict] = {}
@@ -323,9 +328,9 @@ def _parse_dump(text: str) -> dict[str, dict]:
         pub, _psk, endpoint, _allowed, handshake, rx, tx, _keep = parts[:8]
         stats[pub] = {
             "endpoint": "" if endpoint == "(none)" else endpoint,
-            "latest_handshake": int(handshake) if handshake.isdigit() else 0,
-            "rx_bytes": int(rx) if rx.isdigit() else 0,
-            "tx_bytes": int(tx) if tx.isdigit() else 0,
+            "latest_handshake": _counter(handshake),
+            "rx_bytes": _counter(rx),
+            "tx_bytes": _counter(tx),
         }
     return stats
 

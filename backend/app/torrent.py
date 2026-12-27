@@ -354,6 +354,23 @@ async def _pause(server: Server, settings: Settings, protocol: str, client_id: s
             return await awg.pause_client(conn, state, client_id)
 
 
+# A paused client makes no new hits, so an alert about the pause that did not get
+# through would have nothing to repeat it. (server, protocol, client) -> hit
+_unsent_pauses: dict[tuple[int, str, str], dict] = {}
+
+
+async def _retry_pauses(session_factory, settings: Settings, cfg: dict,
+                        servers: dict[int, Server], now) -> None:
+    for key, hit in list(_unsent_pauses.items()):
+        server = servers.get(key[0])
+        if server is None or not server.alerts_enabled:
+            del _unsent_pauses[key]
+            continue
+        await _alert_hits(session_factory, settings, cfg, key[1], [(server, hit, "ok")], now)
+        if key in _unsent_pauses:
+            return  # the channel is still down, the rest waits for the next poll
+
+
 async def record(session_factory, settings: Settings, samples: list[dict],
                  servers: dict[int, Server]) -> None:
     """Пишет попадания в torrent_hits, ставит на паузу (если включено) и шлет
@@ -367,7 +384,9 @@ async def record(session_factory, settings: Settings, samples: list[dict],
         for hit in sample.get("torrent") or []:
             groups.setdefault((sid, hit["protocol"]), []).append(hit)
     async with session_factory() as session:
-        cfg = await settings_store.get_alert_config(session, settings) if groups else {}
+        cfg = await settings_store.get_alert_config(session, settings) if groups or _unsent_pauses else {}
+    if _unsent_pauses and alerts.alerts_enabled(cfg):
+        await _retry_pauses(session_factory, settings, cfg, servers, now)
     # Порядок как в API/remove/expiry: сначала одна нода, затем ее транзакция.
     # Иначе autoflush предыдущего hit держал DB-lock, пока autopause ожидала
     # node-lock, а remove уже держал node-lock и ждал DELETE torrent_hits.
@@ -429,7 +448,12 @@ async def _alert_hits(session_factory, settings: Settings, cfg: dict, protocol: 
         card = alerts.Card("warn", "🧲", alerts.t("Клиент качает торренты"), detail,
                            subject=server.name)
         # отметку о сутках тишины ставим только после доставки
-        if await alerts.deliver(cfg, settings, card):
+        key = (server.id, protocol, h["client_id"])
+        if not await alerts.deliver(cfg, settings, card):
+            if paused == "ok":
+                _unsent_pauses[key] = h
+        else:
+            _unsent_pauses.pop(key, None)
             async with session_factory() as session:
                 await session.execute(update(TorrentHit).where(
                     TorrentHit.server_id == server.id, TorrentHit.protocol == protocol,

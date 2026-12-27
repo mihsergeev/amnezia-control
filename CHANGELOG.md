@@ -4,6 +4,40 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.116] - 2026-12-27
+
+### Security
+
+- A cascade entry keeps every known Docker network behind the gateway when Docker does not answer. Clients of `amnezia-dns-net` could go out directly after a reboot at such a moment. A protocol whose traffic bypasses the exit is now reported by the cascade check.
+- Removing a protocol asks for the password and the 2FA code before it waits for the node, so a code cannot expire in the queue.
+
+### Fixed
+
+- The cascade wizard could not add a new server by password: since 0.84.115 the panel requires a confirmed SSH key fingerprint and the wizard did not ask for it. It now shows the fingerprint and sends the password only after you confirm.
+- Updating or reinstalling AmneziaWG no longer removes another container that uses the same UDP port. The operation stops and names that container.
+- Updates of AmneziaWG and OpenVPN over Cloak keep the published address of the container, not only its port. The firewall is opened for the actual port, after the container has started.
+- A config snapshot with another port or subnet is not restored over a running container.
+- After a restore from a backup, clients whose term has expired are not revoked for 7 days. Extending a client after the backup was made used to be lost, and the panel deleted its keys at once. The panel sends an alert with the names instead.
+- A restore keeps traffic history only for servers that are still the same nodes, and a damaged archive is noticed even if the damage is after the data.
+- A backup with traffic history that is too big to restore is made again without the history.
+- Two devices on one OpenVPN profile no longer inflate the traffic of the panel.
+- Traffic charts count the data transferred between a panel restart and a counter reset.
+- A cascade interrupted by a panel restart is monitored again, a hanging check is reported as a failure, and the watcher does not take a gateway installed by another panel for its own.
+- Forced removal of a cascade cleans the exit when the connection to the entry is lost halfway.
+- A failed gateway service on the entry starts again without a reboot. An interrupted update of the geo databases does not leave files behind.
+- The connection check in the cascade wizard works on nodes with firewalld. Removing an old VLESS exit closes its firewalld port.
+- An alert about a client paused for torrents is repeated if it was not delivered.
+- `ops/panel-watchdog.sh` reports a dead panel even if it has already reported a broken alert channel. Copy the new script over the installed one.
+- The host updater finishes the rollback when the disk is full.
+- Invalid values such as a NUL byte or a number out of range return 422 instead of 500, and one bad server does not stop an import.
+
+### Changed
+
+- Server error messages are shown in the language of the interface. The audit log has names for all actions and records a changed server address.
+- Mass revocation works for more than 500 clients.
+- FastAPI 0.169.0.
+- The Russian README covers IPv6 between cascade nodes, image downloads, server country and SSH access settings. Both versions explain how to go back to the previous release.
+
 ## [0.84.115] - 2026-12-27
 
 ### Security

@@ -113,6 +113,21 @@ def _fields(b: memoryview):
         yield num, value
 
 
+MAX_NETWORKS = 5_000_000  # in the file; the real one has about a million
+
+
+def _bytes(value) -> memoryview:
+    if isinstance(value, int):
+        raise GeoVetError("damaged file (number instead of data)")
+    return value
+
+
+def _number(value) -> int:
+    if not isinstance(value, int):
+        raise GeoVetError("damaged file (data instead of a number)")
+    return value
+
+
 def _check_order(field: int, code: str) -> None:
     """The name of a list comes once and first. The checks below rely on it, and Xray
     would read a file written in another way differently from the panel."""
@@ -126,28 +141,34 @@ def parse_geoip(data: bytes, keep: frozenset[str] = frozenset({"ru", *FOREIGN_CO
     a million networks, too many objects to hold on a small panel host."""
     stats: dict[str, list[int]] = {}
     kept: dict[str, list[tuple[int, int, int]]] = {}
+    total = 0
     for num, entry in _fields(memoryview(data)):
         if num != 1:
             continue
         code, count, v4, widest4, widest6, nets = "", 0, 0, 129, 129, []
-        for field, value in _fields(entry):
+        for field, value in _fields(_bytes(entry)):
             _check_order(field, code)
             if field == 1:
-                code = bytes(value).decode("ascii", "replace").lower()
+                code = bytes(_bytes(value)).decode("ascii", "replace").lower()
             elif field == 2:
+                total += 1
+                if total > MAX_NETWORKS:
+                    raise GeoVetError("too many networks")
                 length, prefix, ip = 0, 0, b""
-                for sub, item in _fields(value):
+                for sub, item in _fields(_bytes(value)):
                     if sub == 1:
-                        length = len(item)
+                        length = len(_bytes(item))
                         if code in keep:
                             ip = bytes(item)
                     elif sub == 2:
-                        prefix = item
+                        prefix = _number(item)
                 if length not in (4, 16):
                     raise GeoVetError("damaged file (address length)")
+                if prefix > length * 8:
+                    raise GeoVetError("damaged file (prefix length)")
                 count += 1
                 if length == 4:
-                    v4 += 1 << (32 - min(prefix, 32))
+                    v4 += 1 << (32 - prefix)
                     widest4 = min(widest4, prefix)
                 else:
                     widest6 = min(widest6, prefix)
@@ -168,17 +189,17 @@ def parse_geosite(data: bytes, wanted: set[str]) -> dict[str, list[tuple[int, st
         if num != 1:
             continue
         code, domains = "", []
-        for field, value in _fields(entry):
+        for field, value in _fields(_bytes(entry)):
             _check_order(field, code)
             if field == 1:
-                code = bytes(value).decode("ascii", "replace").lower()
+                code = bytes(_bytes(value)).decode("ascii", "replace").lower()
             elif field == 2 and code in wanted:
                 kind, text = 0, ""
-                for sub, item in _fields(value):
+                for sub, item in _fields(_bytes(value)):
                     if sub == 1:
-                        kind = item
+                        kind = _number(item)
                     elif sub == 2:
-                        text = bytes(item).decode("utf-8", "replace").lower()
+                        text = bytes(_bytes(item)).decode("utf-8", "replace").lower()
                 domains.append((kind, text))
         if code in out:
             raise GeoVetError(f"list {code} is repeated")

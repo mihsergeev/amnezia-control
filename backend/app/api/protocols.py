@@ -69,7 +69,6 @@ async def rename_client(
 
 
 @router.post("/{protocol}/remove", response_model=ProtocolRemoveOut)
-@nodelock.operation()
 async def remove_protocol(
     server_id: int,
     protocol: str,
@@ -82,17 +81,24 @@ async def remove_protocol(
     клиентов (снимок конфига остается на ноде), поэтому требует пароль."""
     if protocol not in protoremove.PROTOCOLS:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Неизвестный протокол")
-    server = await _get_or_404(server_id, session, recover_settings=protocol.startswith("awg"))
+    server = await _get_or_404(server_id, session)
+    # до очереди к ноде: за время ожидания код 2FA успел бы устареть
     try:
         await stepup.verify(user, body.password, request)
     except HTTPException as exc:
-        if exc.status_code == status.HTTP_403_FORBIDDEN:
+        if reason := stepup.denied_reason(exc):
             await audit.record(
-                session, user.username, "protocol_remove_denied", server.name,
-                f"{protocol}: неверный пароль",
+                session, user.username, "protocol_remove_denied", server.name, f"{protocol}: {reason}",
             )
         raise
+    return await _remove_protocol(server_id, protocol, user, session)
 
+
+@nodelock.operation()
+async def _remove_protocol(
+    server_id: int, protocol: str, user: CurrentUser, session: SessionDep
+) -> ProtocolRemoveOut:
+    server = await _get_or_404(server_id, session, recover_settings=protocol.startswith("awg"))
     settings = get_settings()
     ensure_panel_key(settings.data_dir)
     key_path, _pub = key_paths(settings.data_dir)

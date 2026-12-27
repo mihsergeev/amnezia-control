@@ -3,6 +3,7 @@ import asyncio
 import asyncssh
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import amnezia_import, audit, server_ops, sshops
 from app.amnezia_import import ImportParseError, ServerSpec
@@ -30,6 +31,17 @@ def _confirmed(keys: list[ConfirmedHostKey]) -> dict[tuple[str, int], str]:
 
 
 async def _import_spec(
+    session: SessionDep, spec: ServerSpec, confirmed: dict[tuple[str, int], str]
+) -> ImportResult:
+    """Один сервер из списка: ошибка базы на нем не обрывает остальные."""
+    try:
+        return await _add_server(session, spec, confirmed)
+    except SQLAlchemyError:
+        await session.rollback()
+        return ImportResult(name=spec.name, host=spec.host, ok=False, message="не удалось записать в базу панели")
+
+
+async def _add_server(
     session: SessionDep, spec: ServerSpec, confirmed: dict[tuple[str, int], str]
 ) -> ImportResult:
     settings = get_settings()

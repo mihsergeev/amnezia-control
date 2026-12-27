@@ -246,8 +246,8 @@ The panel holds its own SSH keypair and connects to each node as an unprivileged
 
 ```bash
 git clone https://github.com/mihsergeev/amnezia-control.git acontrol && cd acontrol
-cp .env.example .env
-# edit .env: set ACONTROL_ADMIN_PASSWORD, ACONTROL_DB_PASSWORD,
+cp .env.example .env && chmod 600 .env
+# edit .env: set ACONTROL_ADMIN_PASSWORD, ACONTROL_DB_PASSWORD (openssl rand -hex 24),
 # ACONTROL_JWT_SECRET (openssl rand -hex 32) and ACONTROL_PANEL_IP
 docker compose pull && docker compose up -d
 ```
@@ -269,7 +269,7 @@ The panel serves plain HTTP — **put a reverse proxy with TLS in front**. It's 
 ```bash
 # in .env — use YOUR server's public IP with dashes:
 #   ACONTROL_DOMAIN=203-0-113-10.sslip.io
-#   ACONTROL_ALLOW_IPS=          # empty = open to everyone (login + 2FA guard it)
+# leave ACONTROL_ALLOW_IPS= empty to open it to everyone (login + 2FA guard it)
 docker compose -f compose.yml -f compose.tls.yml up -d
 ```
 
@@ -307,6 +307,21 @@ docker network inspect caddy -f '{{(index .IPAM.Config 0).Gateway}}'
 The bundled Caddy (`compose.tls.yml`) publishes its ports from the panel's own network, which has no IPv6: with an allow-list set, IPv6 clients get 403. Reach the panel over IPv4, or enable IPv6 on that network in a compose override (`networks: internal: enable_ipv6: true`, Docker 27+).
 
 **Any other proxy** (plain Caddy with a Caddyfile, nginx, Traefik) doesn't read these labels — use standalone mode instead: publish the port (`ACONTROL_BIND`) and point your proxy at it, or attach your proxy to the `acontrol_internal` network and proxy to `acontrol-frontend-1:80`. The proxy must replace `X-Forwarded-For` with the client address rather than append to it (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`; Caddy does this by default): the panel trusts Docker networks by default, so an appended header lets a client choose the address the sign-in limit and the audit log see. Keep containers you don't control off the networks that reach the panel frontend.
+
+With nginx, raise its defaults as well: a node operation can take several minutes, and a restored backup is larger than 1 MB. On a timeout the browser gets an error while the operation still completes, so a repeated click can issue a second client.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 800s;
+    proxy_send_timeout 800s;
+    client_max_body_size 200m;
+    proxy_request_buffering off;
+}
+```
 
 ---
 
@@ -493,6 +508,8 @@ All backup actions are in the ⚙ menu in the header.
 Open **Settings > Updates** to see the installed version and the latest stable GitHub release. The backend checks automatically when the signed-in panel opens, caches the result and supports a manual check. The release link opens its notes on GitHub. To disable these requests to `api.github.com`, set `VPNPANEL_RELEASE_CHECK_ENABLED=false` in the backend service's environment.
 
 Grab a DB backup first (**⚙ > Download backup**) as a restore point, and read the [CHANGELOG](CHANGELOG.md) for the versions you skip.
+
+**Going back.** A migrated database does not open in an older version, so changing the image tag alone is not enough. Set the previous version, start it with an empty database (keep the old one: rename the volume or the directory instead of deleting it), sign in with the initial account and restore the backup taken before the update.
 
 **Prebuilt images (default).** Update the checkout so the compose files match the release, then pull the new images. With `ACONTROL_VERSION=latest` in `.env` this takes the newest release; if you pinned a version, change `ACONTROL_VERSION` to the one you want first:
 

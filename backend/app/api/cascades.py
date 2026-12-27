@@ -204,8 +204,7 @@ def _desired_country(params: dict, entry: Server | None) -> str:
 async def _settle(session, c: Cascade) -> None:
     """Установка «идет», а задачи нет - панель перезапустили посреди установки."""
     if c.status == "installing" and not cascadejob.running(c.id):
-        c.status = "error"
-        c.error = "установка прервана перезапуском панели, запустите ее еще раз"
+        cascadejob.mark_interrupted(c)
         await session.commit()
 
 
@@ -902,18 +901,25 @@ async def _teardown_deadline(conn, seconds: int):
         raise
 
 
-async def _dismantle(server: Server, script: str, cascade_id: int, side: str) -> str:
-    """Пусто - разобрано, иначе текст ошибки."""
+class _Lost(str):
+    """Ошибка связи: нода не ответила, а не отказалась."""
+
+
+async def _dismantle(server: Server, script: str, cascade_id: int, side: str, *, retry: bool = True) -> str:
+    """Пусто - разобрано, иначе текст ошибки (_Lost - связь пропала и после повтора)."""
     try:
         async with _locked(server) as conn, _teardown_deadline(conn, _REMOVE_COMMAND_TIMEOUT):
             r = await conn.run(script, check=False)
     except Exception as exc:  # noqa: BLE001
+        # обрыв посреди разборки: скрипт повторяемый, и часть работы уже сделана
+        if retry and isinstance(exc, (asyncssh.Error, OSError)) and not isinstance(exc, TimeoutError):
+            return await _dismantle(server, script, cascade_id, side, retry=False)
         error = _ssh_error(exc)
         if error.status_code == status.HTTP_409_CONFLICT:
             raise error from exc
         if isinstance(exc, TimeoutError):
             await debug_context.arecord(operation="cascade", code="timeout", server_id=server.id, stage="remove")
-        return f"«{server.name}»: {error.detail}"
+        return _Lost(f"«{server.name}»: {error.detail}")
     if "CASCADE_EXTERNAL_UNDERLAY" in (r.stdout or ""):
         raise conflict("cascade_external_underlay",
                        "Канал защищен внешним AWG helper. Сначала отключите его штатным способом",
@@ -1123,6 +1129,9 @@ async def _delete(cascade_id: int, user: CurrentUser, session: SessionDep, force
         entry_error = await _dismantle(entry, script, c.id, "entry")
         if entry_error:
             errors.append(entry_error)
+            # связь пропала посреди разборки, а удаление принудительное: выход больше
+            # убрать нечем. Отказ самой ноды выход не трогает: клиенты еще идут через него
+            entry_unreachable = force and isinstance(entry_error, _Lost)
     if exit_ is not None and not exit_error and (not entry_error or entry_unreachable):
         script = cascade.build_remove_exit(c.transport, c.id, params)
         if c.transport != "awg" and not cascade_exit.scoped(params):

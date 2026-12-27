@@ -210,3 +210,19 @@ def test_new_update_keeps_only_the_newest_earlier_attempt(updater):
     assert (panel.store / newest / "data.previous").is_dir()
     assert (panel.store / JOB / "data.previous" / "fixture").read_text() == "original"
     assert (panel.store / "c").is_dir()
+
+
+def test_full_disk_does_not_leave_the_panel_stopped(updater, monkeypatch):
+    panel = updater.panel
+    panel.fail_shadow = True
+    write = worker.write_file
+
+    def full(path, *args, **kwargs):
+        if panel.stops and path == updater.state_path:
+            raise OSError("no space left")
+        return write(path, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "write_file", full)
+    install(updater)
+    assert updater.status()["phase"] == "rolled_back"
+    assert panel.configured_images() == panel.old_images

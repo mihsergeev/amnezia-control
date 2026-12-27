@@ -4,13 +4,13 @@ import asyncio
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import alerts
-from app.api.backup import _build_archive, verify_archive
+from app.api.backup import build_restorable, verify_archive
 from app.config import Settings
 
 log = logging.getLogger("acontrol.autobackup")
@@ -89,7 +89,10 @@ def _prune(d: str, keep: int) -> None:
         return
     # отсчет от самой свежей копии: панель, выключенная на месяц, не должна
     # после старта стереть все, кроме одной
-    newest = _stamp(files[0]).date()
+    # A copy "from the future" (the clock was wrong) does not count: every real
+    # copy would look too old next to it.
+    limit = datetime.now(timezone.utc) + timedelta(days=1)
+    newest = next((_stamp(fn) for fn in files if _stamp(fn) <= limit), _stamp(files[0])).date()
     keep_names = {files[0]}
     days: set = set()
     weeks: set = set()
@@ -118,9 +121,7 @@ async def write_backup(
     записи). Возвращает (путь, список проблем); пустой список = бэкап целый."""
     d = ensure_backups_dir(settings.data_dir)
     async with session_factory() as session:
-        archive = await _build_archive(
-            session, settings.data_dir, settings.version, settings.backup_include_traffic
-        )
+        archive = await build_restorable(session, settings)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path, problems = save_checked(d, f"acontrol-backup-{stamp}.tar.gz", archive)
     if not problems:

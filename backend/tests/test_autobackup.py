@@ -189,3 +189,11 @@ async def test_unfinished_copies_are_removed_on_start(tmp_path, monkeypatch):
     except asyncio.CancelledError:
         pass
     assert done.exists() and not part.exists()
+
+
+def test_a_copy_from_the_future_does_not_push_out_the_real_ones(tmp_path):
+    now = datetime.now(timezone.utc)
+    future = _touch(tmp_path, now + timedelta(days=900))
+    real = [_touch(tmp_path, now - timedelta(days=i)) for i in range(5)]
+    autobackup._prune(str(tmp_path), 14)
+    assert {future, *real} >= set(os.listdir(tmp_path)) >= set(real)

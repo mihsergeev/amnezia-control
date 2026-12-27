@@ -415,3 +415,26 @@ async def test_busy_node_does_not_lose_hits_of_the_others(factory, sent, monkeyp
     async with factory() as session:
         assert [row.server_id for row in await session.scalars(select(TorrentHit))] == [2]
     assert len(sent) == 1
+
+
+async def test_lost_pause_alert_is_sent_later(factory, sent, monkeypatch):
+    async def pause(server, settings, protocol, client_id):
+        return {"ip": "10.8.1.2"}
+
+    up = [False]
+
+    async def deliver(cfg, settings, card):
+        if up[0]:
+            sent.append(card)
+        return up[0]
+
+    monkeypatch.setattr(torrent, "_pause", pause)
+    monkeypatch.setattr(alerts, "deliver", deliver)
+    torrent._unsent_pauses.clear()
+    settings, srv = config.get_settings(), _server(torrent_autopause=True)
+    await torrent.record(factory, settings, [_hit(9)], {1: srv})
+    assert sent == [] and torrent._unsent_pauses
+    up[0] = True
+    for _ in range(2):  # the client is paused: no new hits
+        await torrent.record(factory, settings, [{"server_id": 1, "torrent": []}], {1: srv})
+    assert len(sent) == 1 and not torrent._unsent_pauses

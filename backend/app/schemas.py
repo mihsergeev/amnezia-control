@@ -25,7 +25,10 @@ def _utc(value: datetime | None) -> datetime | None:
         return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("дата вне допустимых пределов") from None
 
 
 def _client_expiry(value: datetime | None) -> datetime | None:

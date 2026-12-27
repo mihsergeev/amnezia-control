@@ -23,6 +23,7 @@ import {
   type CascadeProbePurpose,
   type CascadeSideProgress,
   type CascadeTransport,
+  type HostKey,
   type Server,
 } from './api'
 import { copyText } from './clipboard'
@@ -43,6 +44,7 @@ import { CascadeSecurity } from './CascadeSecurity'
 import { cascadeEntryHasExistingRoute, cascadeServerEligible } from './serverList'
 import { useI18n } from './i18n'
 import { useModalDismiss } from './useModalDismiss'
+import { HostKeyPrompt } from './HostKeyPrompt'
 import { SshAccessEditor } from './SshAccessEditor'
 import { accessPolicyPayload, DEFAULT_ACCESS, type AccessPolicy } from './sshAccess'
 
@@ -273,6 +275,8 @@ export function CascadeWizard({
   const [nfMode, setNfMode] = useState<'password' | 'script'>('password')
   const [script, setScript] = useState<{ server: Server; text: string } | null>(null)
   const [copied, setCopied] = useState(false)
+  // пароль уходит только серверу, чей ключ подтвержден: мастер ждет ответа
+  const [hostKey, setHostKey] = useState<{ fingerprint: string; key_type: string; answer: (ok: boolean) => void } | null>(null)
   const [probeRows, setProbeRows] = useState<TransportProbeRows>(idleProbeRows)
   const [speedProbe, setSpeedProbe] = useState<TransportProbeRow>(IDLE_SPEED_PROBE)
   const activeProbe = useRef<ActiveProbe | null>(null)
@@ -423,9 +427,13 @@ export function CascadeWizard({
         return null
       }
       setNf(current => ({ ...current, password: '' }))
+      const key = await api<HostKey>(`/api/servers/${server.id}/host-key`, { method: 'POST' })
+      const confirmed = await new Promise<boolean>(answer => setHostKey({ ...key, answer }))
+      setHostKey(null)
+      if (!confirmed) return null
       const ready = await api<Server>(`/api/servers/${server.id}/bootstrap`, {
         method: 'POST',
-        body: JSON.stringify({ password: nf.password, become_password: null }),
+        body: JSON.stringify({ password: nf.password, become_password: null, host_key_fingerprint: key.fingerprint }),
       })
       return eligibleServer(ready, currentCascades) ? checkedServer(ready) : null
     } catch (err) {
@@ -618,7 +626,7 @@ export function CascadeWizard({
           if (expiresAt > performance.now()) setAwgProof({ key: awgKey, receipt: result.probe_receipt, expiresAt })
         }
       }, controller.signal, err => {
-        requestFailure = err instanceof ApiError ? probeRequestFailure(err.status, err.code, err.message, err.side)
+        requestFailure = err instanceof ApiError ? probeRequestFailure(err.status, err.code, err.raw, err.side)
           : { code: err instanceof TypeError ? 'network_error' : 'invalid_response' }
         return PROBE_REQUEST_ERROR_LABELS[requestFailure.code]
       }, prepareTransport, selectedTransport, runId, purpose)
@@ -1113,6 +1121,7 @@ export function CascadeWizard({
                     'Пароль нужен один раз: панель заходит по нему, ставит свой ключ и дальше работает по ключу.',
                   )}
                 </p>
+                {hostKey && <HostKeyPrompt fingerprint={hostKey.fingerprint} keyType={hostKey.key_type} />}
               </>
             ) : (
               <p className="muted small">
@@ -1348,7 +1357,11 @@ export function CascadeWizard({
             </button>
           )}
           <div className="cas-actions-r">
-            {(step === 'entry' || step === 'exit') && (
+            {hostKey && <>
+              <button className="ghost" onClick={() => hostKey.answer(false)}>{t('Не отправлять пароль')}</button>
+              <button onClick={() => hostKey.answer(true)}>{t('Ключ совпадает, подключиться')}</button>
+            </>}
+            {(step === 'entry' || step === 'exit') && !hostKey && (
               <button disabled={busy || !pickReady} onClick={next}>
                 {busy ? t('Подключаюсь…') : t('Дальше')}
               </button>

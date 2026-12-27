@@ -32,11 +32,12 @@ import { ClientsModal } from './ClientsModal'
 import { RemoveProtocolModal } from './BulkActions'
 import { ImportModal } from './ImportModal'
 import { DeployModal } from './DeployModal'
+import { HostKeyPrompt } from './HostKeyPrompt'
 import { HostKeyReplacement } from './HostKeyReplacement'
 import { Menu, type MenuItem } from './Menu'
 import { ServerExportModal, ServerImportModal } from './ServerTransfer'
 import { SshAccessEditor } from './SshAccessEditor'
-import { accessChanged, accessPolicy, accessPolicyPayload, DEFAULT_ACCESS, keyFileType, type AccessPreview } from './sshAccess'
+import { accessChanged, accessPolicy, accessPolicyPayload, DEFAULT_ACCESS, type AccessPreview } from './sshAccess'
 import { copyText } from './clipboard'
 import { countryFlag, formatBytes, formatUptime } from './format'
 import { CascadeWizard } from './CascadeWizard'
@@ -693,6 +694,8 @@ export function ServersPage({ onUnauthorized }: Props) {
     server: Server
     onboardingError?: string
     text?: string
+    jumpNotice?: string
+    jumpError?: string
     error?: string
   } | null>(null)
   const [deleteFor, setDeleteFor] = useState<Server | null>(null)
@@ -700,6 +703,7 @@ export function ServersPage({ onUnauthorized }: Props) {
   const [removeProto, setRemoveProto] = useState<{ server: Server; protocol: Protocol } | null>(null)
   const [deleteRemoveKey, setDeleteRemoveKey] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const [cascades, setCascades] = useState<Cascade[]>([])
   // мастер каскада: новый (resume нет) или ход установки уже созданного
@@ -1129,6 +1133,7 @@ export function ServersPage({ onUnauthorized }: Props) {
   async function confirmDelete() {
     if (!deleteFor) return
     setDeleting(true)
+    setDeleteError(null)
     try {
       const res = await api<{ key_removed: boolean | null; message: string }>(
         `/api/servers/${deleteFor.id}?remove_key=${deleteRemoveKey}`,
@@ -1138,7 +1143,9 @@ export function ServersPage({ onUnauthorized }: Props) {
       await load()
       setNotice(res.message || t('Сервер «{name}» убран из панели.', { name: deleteFor.name }))
     } catch (err) {
-      handleError(err)
+      if (err instanceof ApiError && err.status === 401) return onUnauthorized()
+      // ошибку страницы закрывает само окно
+      setDeleteError(err instanceof Error ? t(err.message) : t('Неизвестная ошибка'))
     } finally {
       setDeleting(false)
     }
@@ -1997,17 +2004,7 @@ export function ServersPage({ onUnauthorized }: Props) {
                 {savedSsh.warning && <p>{t(savedSsh.warning)}</p>}
               </div>
             )}
-            {hostKeyConfirm && (
-              <div className="bootstrap-block" role="status">
-                <p>{t('Сервер добавлен. Перед отправкой пароля сверьте ключ SSH сервера:')}</p>
-                <p className="mono">{hostKeyConfirm.fingerprint} ({hostKeyConfirm.key_type})</p>
-                <p className="muted small">
-                  {t('На самом сервере (консоль хостера или уже открытая сессия) выполните')}{' '}
-                  <span className="mono">ssh-keygen -lf /etc/ssh/ssh_host_{keyFileType(hostKeyConfirm.key_type)}_key.pub</span>.{' '}
-                  {t('Отпечатки должны совпасть. Пароль уйдет только серверу с этим ключом.')}
-                </p>
-              </div>
-            )}
+            {hostKeyConfirm && <HostKeyPrompt fingerprint={hostKeyConfirm.fingerprint} keyType={hostKeyConfirm.key_type} />}
             {formError && <p className="error" role="alert">{t(formError)}</p>}
             <div className="modal-actions">
               <button type="button" className="ghost" disabled={busy} onClick={hostKeyConfirm ? () => void declineHostKey() : closeForm}>
@@ -2382,8 +2379,14 @@ export function ServersPage({ onUnauthorized }: Props) {
               />
               {t('Также убрать с сервера SSH-ключ панели и ключ полного доступа (панель зайдёт по SSH)')}
             </label>
+            {cascades.some((c) => c.entry_server_id === deleteFor.id || c.exit_server_id === deleteFor.id) && (
+              <p className="form-error">
+                {t('Сервер участвует в каскаде. Панель забудет каскад, но шлюз на нодах останется, и разобрать его отсюда будет нельзя. Сначала разберите каскад.')}
+              </p>
+            )}
+            {deleteError && <p className="form-error" role="alert">{deleteError}</p>}
             <div className="modal-actions">
-              <button className="ghost" onClick={() => setDeleteFor(null)}>
+              <button className="ghost" disabled={deleting} onClick={() => { setDeleteFor(null); setDeleteError(null) }}>
                 {t('Отмена')}
               </button>
               <button
@@ -2413,6 +2416,8 @@ export function ServersPage({ onUnauthorized }: Props) {
               </p>
               <pre className="script-box">{scriptFor.text}</pre>
             </>}
+            {scriptFor.jumpNotice && <p className="form-notice" role="status">{scriptFor.jumpNotice}</p>}
+            {scriptFor.jumpError && <p className="error" role="alert">{scriptFor.jumpError}</p>}
             <div className="modal-actions">
               {scriptFor.error && <button className="ghost" onClick={() => openScript(scriptFor.server, scriptFor.onboardingError)}>
                 {t('Повторить')}
@@ -2420,8 +2425,11 @@ export function ServersPage({ onUnauthorized }: Props) {
               {scriptFor.text !== undefined && scriptFor.server.ssh_jump_server_id && <button className="ghost" onClick={async () => {
                 try {
                   await api(`/api/servers/${scriptFor.server.id}/ssh-access/prepare`, { method: 'POST' })
-                  setNotice(t('Промежуточная SSH-нода подготовлена. Выполните скрипт на целевом сервере.'))
-                } catch (err) { handleError(err) }
+                  setScriptFor(previous => previous && { ...previous, jumpNotice: t('Промежуточная SSH-нода подготовлена. Выполните скрипт на целевом сервере.'), jumpError: undefined })
+                } catch (err) {
+                  if (err instanceof ApiError && err.status === 401) return onUnauthorized()
+                  setScriptFor(previous => previous && { ...previous, jumpNotice: undefined, jumpError: err instanceof Error ? t(err.message) : t('Неизвестная ошибка') })
+                }
               }}>{t('Подготовить промежуточную ноду')}</button>}
               <button className="ghost" onClick={() => setScriptFor(null)}>
                 {t('Закрыть')}

@@ -276,6 +276,14 @@ async def _entry_country(entry: Server, params: dict) -> str:
         return ""
 
 
+def mark_interrupted(c: Cascade) -> None:
+    """Панель перезапустили посреди установки. failed_phase оставляет каскад под
+    наблюдением: прежний шлюз на входе мог уцелеть."""
+    c.status = "error"
+    c.error = "установка прервана перезапуском панели, запустите ее еще раз"
+    c.result = json.dumps({"failed_phase": "exit"})
+
+
 async def _finish(factory, cid: int, status: str, error: str, text: str, result: dict) -> None:
     metadata = {}
     async with factory() as session:

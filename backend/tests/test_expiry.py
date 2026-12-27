@@ -642,3 +642,31 @@ async def test_unfinished_awg_recovery_is_reported_but_a_busy_node_is_not(factor
     monkeypatch.setattr(expiry, "_alert_failed", capture)
     assert await expiry.expiry_once(factory, config.get_settings()) == 0
     assert bool(reported) is pending
+
+
+async def test_terms_from_an_archive_wait_a_week_before_a_revoke(factory, monkeypatch):
+    from app.models import AppSetting
+
+    now = datetime.now(timezone.utc)
+    await _seed(factory, now - timedelta(days=3))
+    async with factory() as s:
+        for lim in await s.scalars(select(ClientLimit)):
+            lim.created_at = now - timedelta(days=30)
+        s.add(AppSetting(key=expiry.RESTORED_KEY, value=(now - timedelta(hours=1)).isoformat()))
+        await s.commit()
+    revoked, sent = [], _capture_alerts(monkeypatch)
+
+    async def revoke(server, protocol, client_ids, key_path, timeout):
+        revoked.extend(client_ids)
+        return {}
+
+    monkeypatch.setattr(expiry, "revoke_many_on_node", revoke)
+    for _ in range(2):
+        await expiry.expiry_once(factory, config.get_settings())
+    assert await _left(factory) and revoked == []
+    assert len(sent) == 1  # one alert a day
+    async with factory() as s:
+        (await s.get(AppSetting, expiry.RESTORED_KEY)).value = (now - timedelta(days=8)).isoformat()
+        await s.commit()
+    await expiry.expiry_once(factory, config.get_settings())
+    assert revoked == ["PUB="] and await _left(factory) == []

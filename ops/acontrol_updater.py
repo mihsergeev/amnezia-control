@@ -51,8 +51,10 @@ def trusted(path, *, directory=False, private=False):
         info = item.lstat()
         expected = stat.S_ISDIR if item != path or directory else stat.S_ISREG
         if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
+            LOG.warning("%s must belong to root and not be writable by others", item)
             raise Refused("incompatible")
     if private and path.stat().st_mode & 0o077:
+        LOG.warning("%s must be readable by root only (chmod 600)", path.name)
         raise Refused("incompatible")
     return path
 
@@ -355,6 +357,17 @@ class Updater:
             write_file(self.state_path, json.dumps(new).encode("ascii") + b"\n")
             self.state = new
 
+    def journal_or_keep(self, **fields):
+        """A full disk must not leave the panel stopped: the rollback goes on and
+        the phase stays in memory. After a restart the last written phase is still
+        an active one, so the recovery runs again."""
+        try:
+            self.journal(**fields)
+        except OSError as exc:
+            LOG.error("Update journal was not written (%s)", type(exc).__name__)
+            with self.lock:
+                self.state = {**self.state, **fields}
+
     def status(self):
         with self.lock:
             return {field: self.state[field] for field in PUBLIC}
@@ -446,7 +459,7 @@ class Updater:
 
     def restore(self, error):
         if not self.state.get("stopped"):
-            self.journal(phase="failed", error=error)
+            self.journal_or_keep(phase="failed", error=error)
             return
         panel = self.panel
         job = self.state["job"]
@@ -454,7 +467,7 @@ class Updater:
             raise Refused("unusable_state")
         attempt = panel.store / job
         try:
-            self.journal(phase="rolling_back", error=error)
+            self.journal_or_keep(phase="rolling_back", error=error)
             panel.check_inputs()
             if panel.local_image_ids(self.state["images"]) != self.state["image_ids"]:
                 raise Refused("recovery_failed")
@@ -475,10 +488,10 @@ class Updater:
             panel.check_frontend()
             if panel.check_active_images(self.state["images"]) != self.state["image_ids"]:
                 raise Refused("recovery_failed")
-            self.journal(phase="rolled_back", stopped=False)
+            self.journal_or_keep(phase="rolled_back", stopped=False)
         except Exception as exc:
             LOG.error("Rollback needs operator recovery (%s)", type(exc).__name__)
-            self.journal(phase="recovery_required", error="recovery_failed")
+            self.journal_or_keep(phase="recovery_required", error="recovery_failed")
 
 
 class RequestHandler(socketserver.StreamRequestHandler):

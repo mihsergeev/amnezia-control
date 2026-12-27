@@ -1,8 +1,11 @@
 import base64
+import io
+import os
 import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 from types import SimpleNamespace
 
 import pytest
@@ -422,3 +425,59 @@ async def test_snapshot_remembers_container():
     assert '.c" 2>/dev/null); C=${C:-amnezia-awg2}' in cmd
     assert 'grep -qxF -- "$C" || { echo NO_CONT; exit 0; }' in cmd
     assert 'sudo docker restart "$C"' in cmd
+
+
+def test_replacement_never_touches_a_foreign_container():
+    cfg = deploy.generate_server_config(47180)
+    for script in (deploy.build_script("update", 47180, cfg), deploy.build_script("deploy", 47180, cfg),
+                   deploy.build_script_v3("update", 47300, deploy.generate_server_config_v3(47300))):
+        assert "publish=$PORT/udp" not in script  # only the own container is set aside
+        assert script.index("ac_port_taken udp") < script.index("ac_set_aside $RM")
+        # the firewall is opened for the port of the config, after the interface is up
+        assert "ufw allow $PORT" not in script
+        assert script.index("listening port") < script.index("\nac_open udp") < script.index("\nac_done\n")
+    adopt = deploy.build_script("adopt", 47180, cfg)
+    assert '--filter "publish=$PORT/udp" --filter "name=awg"' in adopt
+
+
+def test_base_image_marker_returns_with_the_container():
+    script = deploy.build_script("update", 47180, deploy.generate_server_config(47180))
+    assert script.index(f"ac_keep {deploy.BASE_DIGEST_MARKER}") < script.index(f"tee {deploy.BASE_DIGEST_MARKER}")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs bash")
+@pytest.mark.parametrize("snapshot,ok", [
+    ("Address = 10.8.1.0/24\nListenPort = 50000\n", True),
+    ("listenport=50000\nAddress=10.8.1.0/24\n", True),
+    ("Address = 10.8.1.0/24\nListenPort = 47180\n", False),
+    ("Address = 10.9.1.0/24\nListenPort = 50000\n", False),
+])
+async def test_snapshot_of_another_port_or_subnet_is_not_restored(tmp_path, snapshot, ok):
+    root = tmp_path / ".acontrol/snapshots/awg"
+    root.mkdir(parents=True)
+    conf = tmp_path / "live.conf"
+    conf.write_text("[Interface]\nAddress = 10.8.1.0/24\nListenPort = 50000\n")
+    with tarfile.open(root / "20261227-100000.tar.gz", "w:gz") as tar:
+        info = tarfile.TarInfo("opt/amnezia/awg/awg0.conf")
+        info.size = len(snapshot)
+        tar.addfile(info, io.BytesIO(snapshot.encode()))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+    (bin_dir / "docker").write_text(
+        '#!/bin/sh\necho "$*" >> "$HOME/calls"\ncase "$*" in ps*) echo amnezia-awg2 ;; '
+        '*" cat "*awg0.conf) cat "$HOME/live.conf" ;; esac\n')
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+
+    class Conn:
+        async def run(self, cmd, **kw):
+            return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
+                                  env={"HOME": str(tmp_path), "PATH": f"{bin_dir}:/usr/bin:/bin"})
+
+    if ok:
+        assert await deploy.restore_snapshot(Conn(), "awg", "20261227-100000") is True
+    else:
+        with pytest.raises(ValueError, match="порте или подсети"):
+            await deploy.restore_snapshot(Conn(), "awg", "20261227-100000")
+        assert "tar -xzf" not in (tmp_path / "calls").read_text()

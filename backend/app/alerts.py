@@ -48,6 +48,8 @@ EN = {
     "из сети клиентов не удалось получить внешний адрес": "could not obtain a public address from the client network",
     "внешние адреса клиентов и шлюза различаются": "the clients and gateway have different public addresses",
     "пропало правило маршрутизации в шлюз": "the routing rule into the gateway is gone",
+    "часть протоколов выходит в интернет мимо выхода": "some protocols reach the internet bypassing the exit",
+    "проверка каскада на входе не завершается вовремя": "the cascade check on the entry does not finish in time",
     "клиенты выходят в интернет мимо выхода": "clients reach the internet bypassing the exit",
     "Сменился SSH-ключ сервера": "Server SSH host key changed",
     "возможна подмена. Если сервер пересоздавали, откройте в его карточке «Заменить ключ SSH»":
@@ -70,8 +72,13 @@ EN = {
     "{n} неверных паролей или кодов из открытой сессии с {ip}. Если это не вы, смените пароль":
         "{n} wrong passwords or codes from an open session at {ip}. If this was not you, change the password",
     "Восстановление панели прервано": "Panel restore was interrupted",
-    "остались каталоги {names} с исходными файлами. Если ноды недоступны, верните файлы из них или повторите восстановление":
-        "folders {names} with the original files are left. If nodes are unreachable, put the files back or repeat the restore",
+    "остались каталоги {names} с исходными файлами. Если ноды недоступны, верните файлы "
+    "из них или повторите восстановление. Когда все проверите, каталоги можно удалить":
+        "folders {names} with the original files are left. If nodes are unreachable, put the files back "
+        "or repeat the restore. Once everything is checked, the folders can be deleted",
+    "Срок клиентов из бэкапа истек: {n}": "Clients from the backup are past their term: {n}",
+    "{clients}. Продлите нужных, остальных панель отзовет {at} UTC":
+        "{clients}. Extend the ones you need, the panel revokes the rest at {at} UTC",
     "{n} неудачных входов подряд с {ip}, адрес временно заблокирован":
         "{n} failed logins in a row from {ip}, the address is blocked for a while",
     "Подбор пароля к «{user}»": "Password guessing for \"{user}\"",
@@ -414,6 +421,10 @@ async def reconcile(
     await session.commit()
 
     mins = max(0, settings.server_down_minutes)
+    # When the panel itself loses the network, every node is down and no channel
+    # answers. Two refusals in a row and the channel waits for the next cycle,
+    # otherwise dozens of timeouts hold the collector for minutes.
+    refused: dict[str, int] = {}
     for row in pending:
         name = names.get(row.server_id, str(row.server_id))
         # длительность в тексте — сразу видно, что это не блип, а реальная авария
@@ -450,10 +461,12 @@ async def reconcile(
             current_channels = _availability_channels(
                 settings_store.alert_config_from_raw(current[1], settings)
             )
-            if channel not in current_channels:
+            if channel not in current_channels or refused.get(channel, 0) >= 2:
                 continue
             if await send_card(current_channels[channel], settings, card):
+                refused[channel] = refused.get(channel, 0) + 1
                 continue
+            refused[channel] = 0
             if row.online:
                 del delivery[channel]
             else:

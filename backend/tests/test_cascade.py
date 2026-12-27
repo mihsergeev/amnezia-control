@@ -1403,3 +1403,38 @@ def test_geo_download_timeout_preserves_existing_databases(tmp_path) -> None:
     assert "docker restart" not in log
     assert all((geo / name).read_bytes() == name.encode() for name in names)
     assert not list(geo.glob(".update.*"))
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs sh")
+@pytest.mark.parametrize("docker,expected", [
+    ("return 1", ["docker0", "br-aaaabbbbcccc"]),  # the daemon does not answer
+    ('[ "$2" = ls ]', ["docker0"]),  # it answers, and the network is gone
+])
+def test_bridges_are_not_forgotten_while_docker_is_down(tmp_path, docker, expected):
+    saved = tmp_path / "bridges"
+    saved.write_text("docker0\nbr-aaaabbbbcccc\n")
+    script = cascade._fill(cascade._TPROXY_SH).replace(f"{cascade.DIR}/bridges", str(saved))
+    script = script[:script.index('case "${1:-}" in')]
+    result = subprocess.run(["sh", "-s"], input=f"{script}\ndocker() {{ {docker}; }}\nbridges\n",
+                            capture_output=True, text=True)
+    assert result.stdout.split() == expected, result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="needs bash")
+def test_check_command_is_valid_shell_and_reports_the_owner(tmp_path):
+    text = cascade.build_check_command("ru")
+    assert subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True).stderr == ""
+    line = next(x for x in text.splitlines() if "CASCADE_OWNER" in x)
+    marker = tmp_path / "owner.json"
+    marker.write_text('{"cascade_id": 1, "transport": "gre", "owner": "' + "ab" * 16 + '", "layout": 2}')
+    result = subprocess.run(["bash", "-s"], input="sudo() { shift; \"$@\"; }\n"
+                            + line.replace(f"{cascade.DIR}/owner.json", str(marker)), text=True, capture_output=True)
+    assert result.stdout.strip() == "CASCADE_OWNER=" + "ab" * 16, result.stderr
+
+
+def test_old_vless_exit_closes_its_firewalld_port():
+    script = cascade.ufw_cleanup("203.0.113.10", 8443)
+    _bash_ok(script)
+    rule = "'rule family=ipv4 source address=203.0.113.10 port port=8443 protocol=tcp accept'"
+    assert f"--permanent --remove-rich-rule={rule}" in script and f"firewall-cmd --remove-rich-rule={rule}" in script
+    assert "firewall-cmd" not in cascade.ufw_cleanup("203.0.113.10", None)

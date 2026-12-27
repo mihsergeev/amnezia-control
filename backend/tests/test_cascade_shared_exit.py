@@ -618,3 +618,56 @@ def test_exit_opens_the_tunnel_in_firewalld(transport, service, interface):
                     "port port=1-65535 protocol=tcp reject'" in text) is bool(interface)
     if interface:  # the node ports are closed before the zone starts to accept
         assert script.index("protocol=udp reject") < script.index("--add-interface=")
+
+
+@pytest.mark.parametrize("lost", [True, False])
+async def test_forced_delete_after_a_lost_connection(client, auth_headers, session_factory, monkeypatch, lost):
+    """A node that has refused keeps its clients on the exit, a vanished one does not."""
+    a, _, x, _ = await setup_nodes(session_factory)
+    async with session_factory() as session:
+        row = Cascade(entry_server_id=a, exit_server_id=x, transport='gre', status='ready', params=json.dumps(params()))
+        session.add(row)
+        await session.commit()
+        cid = row.id
+    removed = []
+
+    async def check(server, cascade_id, owner, side):
+        return ""
+
+    async def dismantle(server, script, cascade_id, side):
+        removed.append(side)
+        return "" if side == "exit" else api._Lost("нет связи") if lost else "нода отказала"
+
+    monkeypatch.setattr(api, "_check_remove_node", check)
+    monkeypatch.setattr(api, "_dismantle", dismantle)
+    assert (await client.delete(f'/api/cascades/{cid}', headers=auth_headers)).status_code == 502
+    assert removed == ["entry"]
+    assert (await client.delete(f'/api/cascades/{cid}?force=true', headers=auth_headers)).status_code == 204
+    assert removed == ["entry", "entry"] + (["exit"] if lost else [])
+
+
+async def test_dismantling_is_repeated_once_after_a_broken_connection(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    attempts = []
+
+    class Conn:
+        async def run(self, script, check):
+            attempts.append(script)
+            if len(attempts) == 1:
+                raise ConnectionResetError("synthetic")
+            return SimpleNamespace(exit_status=0, stdout="CASCADE_REMOVED=yes\n")
+
+    @asynccontextmanager
+    async def locked(server):
+        yield Conn()
+
+    @asynccontextmanager
+    async def deadline(conn, seconds):
+        yield
+
+    monkeypatch.setattr(api, "_locked", locked)
+    monkeypatch.setattr(api, "_teardown_deadline", deadline)
+    assert await api._dismantle(SimpleNamespace(id=1, name="n"), "script", 1, "entry") == ""
+    assert len(attempts) == 2

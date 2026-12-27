@@ -17,6 +17,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 
+import asyncssh
 from sqlalchemy import select, update
 
 from app import (alerts, cascade, cascade_awg, cascade_exit, cascade_lock, cascade_observations, cascade_routes,
@@ -144,7 +145,8 @@ async def _return_to_ready(session_factory, c: Cascade, kv: dict, now: datetime)
     clients, so it goes back under watch: alerts, geo databases, route changes."""
     res = cascade.check_result(kv)
     ok, _reason = cascade.health(c.transport, kv, res)
-    if not ok:
+    # установка могла упасть и потому, что на входе чужой шлюз: он работает, но не наш
+    if not ok or kv.get("owner", "") != json.loads(c.params or "{}").get("runtime_owner", ""):
         return
     result = {**res, "checked_at": now.isoformat(), "health": {"ok": True, "checked_at": now.isoformat()}}
     async with session_factory() as session:
@@ -187,11 +189,13 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
         try:
             country = json.loads(c.params or "{}").get("entry_country") or entry.country
             out = await check(entry) if check else await _ssh_check(entry, country, settings)
+        except asyncssh.TimeoutError:  # связь есть, а команда зависла: об этом больше никто не скажет
+            out = None
         except Exception as exc:  # noqa: BLE001 - вход недоступен: скажет алерт о сервере
             log.info("каскад %s: вход не проверить: %s", c.id, exc)
             continue
         stamp = now or datetime.now(timezone.utc)
-        kv = cascade.parse_kv(out)
+        kv = cascade.parse_kv(out or "")
         if c.status == "error":
             await _return_to_ready(session_factory, c, kv, stamp)
             continue
@@ -211,6 +215,8 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
                 log.warning("каскад %s: геобазы шлюзу не переданы: %s", c.id, exc)
         res = cascade.check_result(kv)
         ok, reason = cascade.health(c.transport, kv, res)
+        if out is None:
+            reason = "проверка каскада на входе не завершается вовремя"
         for _attempt in range(cascade_observations.WRITE_ATTEMPTS):
             async with session_factory() as session:
                 fresh = await session.get(Cascade, c.id)
@@ -238,7 +244,8 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
                         health["since"] = stamp.isoformat()
                         health["alerted"] = False
                 result["health"] = health
-                cascade_observations.merge_paths(result, res, stamp)
+                if out is not None:
+                    cascade_observations.merge_paths(result, res, stamp)
                 if not await cascade_observations.save(session, generation, fresh.result, result):
                     continue
                 await session.commit()
@@ -256,7 +263,18 @@ async def watch_once(session_factory, settings: Settings, *, now: datetime | Non
                 break
 
 
+async def settle_interrupted(session_factory) -> None:
+    """Установка «идет», а задачи нет - панель перезапустили посреди нее. Прежний
+    шлюз мог уцелеть, поэтому такой каскад остается под наблюдением."""
+    async with session_factory() as session:
+        for c in list(await session.scalars(select(Cascade).where(Cascade.status == "installing"))):
+            if not cascadejob.running(c.id):
+                cascadejob.mark_interrupted(c)
+        await session.commit()
+
+
 async def cascade_watch_loop(session_factory, settings: Settings) -> None:
+    await settle_interrupted(session_factory)
     if settings.cascade_down_minutes < 0:
         log.info("проверка каскадов выключена (cascade_down_minutes < 0)")
         return

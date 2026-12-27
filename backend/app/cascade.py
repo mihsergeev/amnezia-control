@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "15"
+SCRIPTS_REV = "16"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -306,7 +306,12 @@ bridges() {
   # до запуска Docker спрашивать его нельзя: guard идет раньше docker.service
   if [ -n "${GUARD:-}" ]; then { echo docker0; cat "$SAVED" 2>/dev/null; } | sort -u; return 0; fi
   echo docker0
-  l=$(docker network inspect -f '{{.Id}}|{{index .Options "com.docker.network.bridge.name"}}' amnezia-dns-net 2>/dev/null) || return 0
+  if ! l=$(docker network inspect -f '{{.Id}}|{{index .Options "com.docker.network.bridge.name"}}' amnezia-dns-net 2>/dev/null); then
+    # сети нет или Docker не ответил. Во втором случае список прежний: сокращенный
+    # guard после перезагрузки пропустил бы клиентов этой сети мимо каскада
+    docker network ls -q >/dev/null 2>&1 || grep -vx docker0 "$SAVED" 2>/dev/null
+    return 0
+  fi
   name=${l#*|}
   # имя моста не задано - docker печатает "<no value>", мост тогда br-<начало id>
   case "$name" in ""|"<no value>") name="br-$(echo "${l%%|*}" | cut -c1-12)" ;; esac
@@ -473,7 +478,7 @@ heal_v4() {
     ok=0
     chain || { jumps; return 1; }
   fi
-  [ -s "$SAVED" ] || ok=0
+  [ "$(cat "$SAVED" 2>/dev/null)" = "$(bridges)" ] || ok=0
   for IF in $(bridges); do
     iptables -t mangle -C PREROUTING -i $IF -j $CHAIN 2>/dev/null || ok=0
     iptables -C INPUT -i $IF -m mark --mark $MARK/$MARK -j ACCEPT 2>/dev/null || ok=0
@@ -653,7 +658,7 @@ Description=Amnezia Control: restore cascade routing rules if they are gone
 After=acontrol-cascade-tproxy.service acontrol-gre.service
 
 [Service]
-ExecStart=/bin/sh -c 'while :; do if systemctl is-active -q acontrol-cascade-tproxy.service || systemctl is-failed -q acontrol-cascade-tproxy.service; then @DIR@/cascade-tproxy.sh heal; fi; if systemctl is-active -q acontrol-gre.service; then @DIR@/gre-tun.sh heal; fi; sleep 20; done'
+ExecStart=/bin/sh -c 'while :; do if systemctl is-active -q acontrol-cascade-tproxy.service || systemctl is-failed -q acontrol-cascade-tproxy.service; then @DIR@/cascade-tproxy.sh heal && if systemctl is-failed -q acontrol-cascade-tproxy.service; then systemctl start acontrol-cascade-tproxy.service; fi; fi; if systemctl is-active -q acontrol-gre.service; then @DIR@/gre-tun.sh heal; fi; sleep 20; done'
 Restart=always
 RestartSec=20
 
@@ -690,8 +695,12 @@ if [ -s "$DIR/pin" ]; then
 fi
 # on disk next to the databases: /tmp is often in memory, and the files are ~100 MiB
 mkdir -p "$DIR"
+# what an update killed by a reboot has left
+find "$DIR" -maxdepth 1 -type d -name '.update.*' -mmin +60 -exec rm -rf {} +
 TMP=$(mktemp -d "$DIR/.update.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+# dash does not run the EXIT trap when a signal ends the script
+trap 'exit 143' HUP INT TERM
 cd "$TMP"
 # Test the route with the real HTTPS transfer, including redirects to the CDN.
 # Skip a failed proxy for the rest of the update. Use explicit address families
@@ -1310,6 +1319,24 @@ def _client_container_select(docker: str = "sudo docker") -> list[str]:
     return lines
 
 
+def _other_clients(host: str) -> list[str]:
+    """Addresses the other VPN containers of the entry have on the internet: one of
+    them in a network of its own can bypass the gateway while the first one works."""
+    from app import native_deploy
+    native = "|".join(spec.container for spec in native_deploy.SPECS.values())
+    return [
+        "{ OTHER=$(for N in $(sudo docker ps --format '{{.Names}}' 2>/dev/null | "
+        f"grep -iE '^(amnezia.*|{native})$' | grep -vx amnezia-dns | grep -vxF -- \"$C\" | head -8); do",
+        "  { Q=$(sudo docker container inspect -f '{{.State.Pid}}' \"$N\" 2>/dev/null)",
+        '    [ -n "$Q" ] && [ "$Q" != 0 ] || exit 0',
+        f"    A=$(timeout 3s getent ahostsv4 {host} | awk 'NR == 1 {{print $1}}'); [ -n \"$A\" ] || exit 0",
+        "    sudo -n nsenter -t \"$Q\" -n curl -4 -fsS -m 10 --noproxy '*' "
+        f"--resolve \"{host}:443:$A\" https://{host} 2>/dev/null; echo; }} &",
+        "done; wait)",
+        "echo \"CASCADE_OTHERS=$(echo $OTHER | tr -cd '0-9. ')\"; } &",
+    ]
+
+
 def build_check_command(country: str = "") -> str:
     """Check the gateway, the host and both client routes from the VPN network."""
     local_url = _LOCAL_IP_URL.get((country or "").lower())
@@ -1324,6 +1351,7 @@ def build_check_command(country: str = "") -> str:
         f'''{{ echo "CASCADE_ALTDIRECT=$(curl -4 -fsS -m 10 --noproxy '*' https://{fallback} 2>/dev/null)"; }} &''',
         "{",
         *_client_container_select(),
+        *_other_clients(primary),
         'P=""; [ -z "$C" ] || P=$(sudo docker container inspect -f \'{{.State.Pid}}\' "$C" 2>/dev/null)',
         'client_https() {',
         '  [ -n "$P" ] && [ "$P" != 0 ] || return 1',
@@ -1347,6 +1375,8 @@ def build_check_command(country: str = "") -> str:
         f"RULE=$(ip rule show | grep -q 'fwmark {TPROXY_MARK} lookup {TPROXY_TABLE}' && echo yes || echo no)",
         f"GRERULE=$(ip rule show | grep -q 'fwmark {hex(GRE_MARK)} lookup {GRE_TABLE}' && echo yes || echo no)",
         'echo "CASCADE_GW=$GW"',
+        # чей это шлюз: на вход могли поставить каскад с другой панели
+        f"echo \"CASCADE_OWNER=$(sudo -n sed -n 's/.*\"owner\": *\"\\([0-9a-f]*\\)\".*/\\1/p' {DIR}/owner.json 2>/dev/null)\"",
         'echo "CASCADE_TPROXY=$TP"',
         'echo "CASCADE_TUN=$TUN"',
         'echo "CASCADE_RULE=$RULE"',
@@ -1534,6 +1564,8 @@ def health(transport: str, kv: dict[str, str], res: dict[str, str]) -> tuple[boo
         return False, "клиенты выходят в интернет мимо выхода"
     if res["client"] != res["egress"]:
         return False, "внешние адреса клиентов и шлюза различаются"
+    if res["direct"] in kv.get("others", "").split():
+        return False, "часть протоколов выходит в интернет мимо выхода"
     return True, ""
 
 
@@ -1683,7 +1715,14 @@ def ufw_cleanup(peer_ip: str, port: int | None) -> str:
         cmds.append(f"sudo ufw delete allow from {peer_ip} to any port {int(port)} proto tcp")
     cmds.append(f"sudo ufw route delete allow in on {GRE_IF} out on $(ip -4 route get 1.1.1.1 | {_DEV_OF} | head -1)")
     body = "; ".join(f"{c} >/dev/null 2>&1" for c in cmds)
-    return f"if command -v ufw >/dev/null 2>&1; then {body}; fi; true\n"
+    text = f"if command -v ufw >/dev/null 2>&1; then {body}; fi; true\n"
+    if port:
+        rule = (f"rule family=ipv{ipaddress.ip_address(peer_ip).version} source address={peer_ip} "
+                f"port port={int(port)} protocol=tcp accept")
+        text += ("if command -v firewall-cmd >/dev/null 2>&1; then "
+                 f"sudo firewall-cmd --permanent --remove-rich-rule='{rule}' >/dev/null 2>&1; "
+                 f"sudo firewall-cmd --remove-rich-rule='{rule}' >/dev/null 2>&1; fi; true\n")
+    return text
 
 
 # --- проверка канала ---------------------------------------------------------

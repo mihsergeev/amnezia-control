@@ -77,6 +77,9 @@ def _xray_active(server_id: int, counters: dict[str, tuple[int, int]] | None) ->
     return active
 
 
+_GONE_KEEP = 20_000  # counters remembered for clients missing from the last poll
+
+
 def _client_delta(sample: dict) -> tuple[int, int] | None:
     """Прирост rx/tx сервера с прошлого цикла по клиентам. None - сравнивать
     не с чем (первый цикл после старта панели)."""
@@ -86,7 +89,12 @@ def _client_delta(sample: dict) -> tuple[int, int] | None:
         p.split(":", 1)[0]: {} for p in sample.get("parts", ())
     }
     for c in sample.get("clients", []):
-        cur.setdefault(c["protocol"], {})[c["client_id"]] = (c["rx"], c["tx"])
+        counters = cur.setdefault(c["protocol"], {})
+        if "sessions" in c:
+            for session, value in c["sessions"].items():
+                counters[f"{c['client_id']} {session}"] = value
+        else:
+            counters[c["client_id"]] = (c["rx"], c["tx"])
     drx = dtx = 0
     merged = dict(prev or {})
     for proto, clients in cur.items():
@@ -99,6 +107,9 @@ def _client_delta(sample: dict) -> tuple[int, int] | None:
                 dtx += tx - ptx if tx >= ptx else tx
         # протокол прочитался впервые - только запоминаем, прирост со следующего
         merged[proto] = {**(before or {}), **clients}
+        if len(merged[proto]) > len(clients) + _GONE_KEEP:
+            # ended sessions never come back: keep the newest ones only
+            merged[proto] = {**dict(list((before or {}).items())[-_GONE_KEEP:]), **clients}
     _last_clients[sid] = merged
     return None if prev is None else (drx, dtx)
 
@@ -185,7 +196,8 @@ async def _openvpn_part(conn, host) -> tuple[dict, list[dict]]:
         online += 1
         clients.append(
             {"protocol": "openvpn", "client_id": cid,
-             "rx": st["rx"], "tx": st["tx"], "name": ovpn_names.get(cid, "")}
+             "rx": st["rx"], "tx": st["tx"], "name": ovpn_names.get(cid, ""),
+             "sessions": st["sessions"]}
         )
     known = [("openvpn", e.get("clientId")) for e in table
              if isinstance(e, dict) and e.get("clientId")]
@@ -281,6 +293,8 @@ def _sanitize(sample: dict) -> dict:
     for c in rows:
         c["rx"], c["tx"] = _counter(c["rx"]), _counter(c["tx"])
         c["name"] = _text(c.get("name"))[:128]
+        if "sessions" in c:
+            c["sessions"] = {key: (_counter(rx), _counter(tx)) for key, (rx, tx) in c["sessions"].items()}
     sample["clients"] = rows
     sample["known"] = [(proto, cid) for proto, cid in sample["known"] if _known_id(cid)]
     sample["torrent"] = [

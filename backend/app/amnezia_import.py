@@ -7,6 +7,7 @@
 import base64
 import binascii
 import json
+import unicodedata
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -161,7 +162,8 @@ def parse_amnezia_link(text: str) -> ServerSpec:
     name = name or creds.get("description") or host
     if not isinstance(name, str):
         raise ImportParseError("в конфиге неверное название сервера")
-    name = name[:128]  # как Server.name в базе
+    # управляющие символы и одиночные суррогаты база не принимает; длина - как Server.name
+    name = "".join(ch for ch in name if unicodedata.category(ch) not in ("Cc", "Cs"))[:128].strip() or host
 
     return ServerSpec(
         host=host,

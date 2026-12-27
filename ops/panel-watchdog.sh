@@ -94,8 +94,10 @@ say(){ if [ "$lang" = en ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 
 # проблема карточкой, как алерты панели: уровень, заголовок, подробность
 problem=""
+kind=""  # dead - панель молчит, channel - жива, но сломан канал алертов
 if ! hb_ok; then
   problem="🔴|$(say 'Панель не пишет пульс' 'The panel writes no heartbeat')|$(say     'файла heartbeat нет, похоже, панель не запущена' 'no heartbeat file, the panel is probably not running')"
+  kind=dead
 else
   ts=$(val ts); ok=$(val alerts_ok)
   # digits only: bash arithmetic would run $(...) hidden in an array index
@@ -103,8 +105,10 @@ else
   age=$(( NOW - ts ))
   if [ "${ts:-0}" -eq 0 ] || [ "$age" -gt "$MAX_AGE" ]; then
     problem="🔴|$(say "Панель молчит $(( age / 60 )) мин" "The panel is silent for $(( age / 60 )) min")|$(say       'контейнер или база упали либо зависли' 'the container or the database is down or stuck')"
+    kind=dead
   elif [ "$ok" = "0" ]; then
     problem="⚠️|$(say 'Канал алертов сломан' 'The alert channel is broken')|$(say       'панель жива, но Telegram не отвечает или токен неверный' 'the panel is up, but Telegram does not answer or the token is wrong')"
+    kind=channel
   fi
 fi
 
@@ -124,26 +128,32 @@ card(){  # card "уровень|заголовок|подробность"
 
 # Дебаунс: тревогу шлём лишь после STRIKES проверок ПОДРЯД с проблемой — чтобы
 # кратковременные события (рестарт панели при деплое, разовый блип канала) не
-# будили сторожа. Состояние: строка1 = слали ли уже (ok|problem), строка2 = стрик.
+# будили сторожа. Состояние: строка1 = о чем уже сообщили (ok|dead|channel),
+# строка2 = стрик, строка3 = вид проблемы, которую считает стрик. Виды раздельно:
+# иначе после "сломан канал" сторож промолчал бы о смерти самой панели.
 # Диск полон - обычная причина упавшей панели, и тогда состояние не записать:
 # серия не набиралась бы никогда. Запасная копия лежит в /run (память).
 SPARE="/run/$(printf %s "${STATE#/}" | tr / _)"
 [ -s "$SPARE" ] && STATE_FROM="$SPARE" || STATE_FROM="$STATE"
 alerted=$(sed -n 1p "$STATE_FROM" 2>/dev/null); [ -z "$alerted" ] && alerted=ok
 strikes=$(sed -n 2p "$STATE_FROM" 2>/dev/null); case "$strikes" in ''|*[!0-9]*) strikes=0;; esac
+counted=$(sed -n 3p "$STATE_FROM" 2>/dev/null)
 
 if [ -n "$problem" ]; then
+  # состояние прежней версии сторожа (problem, без вида): о текущей беде уже сообщили
+  [ "$alerted" = "problem" ] && alerted=$kind
+  [ -n "$counted" ] && [ "$counted" != "$kind" ] && strikes=0
   strikes=$((strikes + 1))
-  if [ "$alerted" != "problem" ] && [ "$strikes" -ge "$STRIKES" ]; then
+  if [ "$alerted" != "$kind" ] && [ "$strikes" -ge "$STRIKES" ]; then
     # не доставили - состояние не меняем, следующая проверка повторит тревогу
-    send "$(card "$problem")" && alerted=problem
+    send "$(card "$problem")" && alerted=$kind
   fi
 else
   strikes=0
-  if [ "$alerted" = "problem" ]; then
+  if [ "$alerted" != "ok" ]; then
     send "$(card "✅|$(say 'Панель снова в норме' 'The panel is fine again')|")" && alerted=ok
   fi
 fi
 mkdir -p "$(dirname "$STATE")" 2>/dev/null
-save(){ printf '%s\n%s\n' "$alerted" "$strikes" > "$1" && [ -s "$1" ]; } 2>/dev/null
+save(){ printf '%s\n%s\n%s\n' "$alerted" "$strikes" "$kind" > "$1" && [ -s "$1" ]; } 2>/dev/null
 if save "$STATE"; then rm -f "$SPARE"; else save "$SPARE"; fi

@@ -28,7 +28,7 @@ from urllib.parse import quote
 import asyncssh
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from app import docker_install, image_build, nodejson
+from app import container_swap, docker_install, image_build, nodejson
 
 # Версия xray-core, которую ставит панель: установка, обновление и переустановка.
 # Закреплена, а не releases/latest. В 26.10.31 MPTCP выключен по умолчанию
@@ -960,15 +960,8 @@ trap 'fail "Xray deployment interrupted"' HUP INT TERM
 # ни порт VLESS внутри, ни адрес привязки.
 BIND=
 DNS_NET=
-if ! sudo docker inspect "$C" >/dev/null 2>&1; then
-  # перезагрузка ноды посреди прошлой замены: рабочий контейнер остался под
-  # временным именем, и без возврата установка создала бы пустой Xray рядом
-  LEFT=$(sudo docker ps -a --filter "name=^$C-previous-[0-9]+$" --format '{{{{.Names}}}}' | head -n 1)
-  if [ -n "$LEFT" ]; then
-    log "Restoring the Xray container left by an interrupted update."
-    sudo docker rename "$LEFT" "$C" && sudo docker start "$C" >/dev/null || fail "could not restore the previous Xray container"
-  fi
-fi
+{container_swap.RECOVER}
+ac_recover "$C" || fail "could not restore the previous Xray container"
 EXISTING=$(sudo docker inspect -f '{{{{.State.Running}}}}' "$C" 2>/dev/null) || EXISTING=
 if [ {int(preserve_port)} -eq 1 ] && [ -z "$EXISTING" ]; then
   fail "Xray container changed during update. Retry the update."

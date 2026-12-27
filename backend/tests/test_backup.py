@@ -17,6 +17,8 @@ import pytest
 from app import apikeys
 from app.api.backup import _skip_data_dir, verify_archive
 from sqlalchemy import delete, select
+
+from app.db import Base, create_engine_and_factory
 from app.models import AwgConfig, AwgSettingsChange, NodeResourceSample, PausedClient, Server
 
 
@@ -283,7 +285,7 @@ async def test_restore_preserves_panel_state_if_replacement_fails(
     from sqlalchemy.exc import DBAPIError, IntegrityError
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from app import backup_files, native_snapshots, ssh_archives
+    from app import backup_files, expiry, native_snapshots, ssh_archives
     from app.api.backup import _build_archive
     from app.models import AppSetting, NativeVpnConfig
 
@@ -339,7 +341,8 @@ async def test_restore_preserves_panel_state_if_replacement_fails(
             server = (await session.execute(select(Server.name, Server.host))).one()
             awg = await session.scalar(select(AwgConfig.config))
             native = await session.scalar(select(NativeVpnConfig.config))
-            snapshot = (await session.execute(select(AppSetting.key, AppSetting.value))).one()
+            snapshot = (await session.execute(select(AppSetting.key, AppSetting.value).where(
+                AppSetting.key != expiry.RESTORED_KEY))).one()
         return {
             "server": tuple(server), "awg": digest(awg.encode()), "native": digest(native.encode()),
             "snapshot": (snapshot.key, digest(snapshot.value.encode())),
@@ -816,13 +819,68 @@ async def test_interrupted_restore_is_reported_and_its_files_stay(tmp_path, monk
 
     async def alert(session_factory, settings, card):
         cards.append(card)
+        return True
 
+    engine, factory = create_engine_and_factory(f"sqlite+aiosqlite:///{(tmp_path / 'r.db').as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
     monkeypatch.setattr(alerts, "maybe_alert", alert)
     settings = SimpleNamespace(data_dir=str(tmp_path))
-    await backup_files.report_interrupted(None, settings)
+    await backup_files.report_interrupted(factory, settings)
     assert cards == []
     work = tmp_path / f"{backup_files.WORK_PREFIX}test"
     work.mkdir()
     (work / "original").write_bytes(b"synthetic")
-    await backup_files.report_interrupted(None, settings)
+    await backup_files.report_interrupted(factory, settings)
     assert len(cards) == 1 and (work / "original").is_file()
+    # the next restart of the panel does not repeat it
+    await backup_files.report_interrupted(factory, settings)
+    assert len(cards) == 1
+    await engine.dispose()
+
+
+def test_flipped_bit_after_the_data_is_noticed():
+    archive = bytearray(_mk_archive({"users": 1}, {"users": [{"id": 1, "username": "a" * 200}]}))
+    assert verify_archive(bytes(archive)) == []
+    archive[-6] ^= 1  # the gzip checksum: tarfile itself never reads up to it
+    assert verify_archive(bytes(archive))
+
+
+async def test_backup_too_big_to_restore_is_made_without_history(monkeypatch):
+    from app.api import backup
+
+    built = []
+
+    async def build(session, data_dir, version, traffic):
+        built.append(traffic)
+        return b"full" if traffic else b"short"
+
+    monkeypatch.setattr(backup, "_build_archive", build)
+    monkeypatch.setattr(backup, "verify_archive", lambda a: [backup._TOO_BIG] if a == b"full" else [])
+    settings = SimpleNamespace(data_dir="x", version="1", backup_include_traffic=True)
+    assert await backup.build_restorable(None, settings) == b"short" and built == [True, False]
+
+
+async def test_restore_drops_history_of_another_node_and_holds_old_terms(client, auth_headers, session_factory):
+    from datetime import timedelta
+
+    from app import expiry
+    from app.models import AppSetting, ClientLimit, TrafficSample
+
+    now = datetime.now(timezone.utc)
+    async with session_factory() as s:
+        s.add_all([Server(id=1, name="a", host="203.0.113.1"), Server(id=2, name="b", host="203.0.113.2"),
+                   ClientLimit(server_id=1, protocol="awg", client_id="k", expires_at=now - timedelta(days=1))])
+        await s.commit()
+    archive = (await client.post("/api/backup/download", headers=auth_headers, json={"password": "testpass"})).content
+    async with session_factory() as s:
+        (await s.get(Server, 1)).host = "203.0.113.99"
+        s.add_all([TrafficSample(server_id=i, rx_total=1, tx_total=1, ts=now) for i in (1, 2)])
+        await s.commit()
+    response = await client.post("/api/backup/restore", headers=auth_headers | {"X-Confirm-Password": "testpass"},
+                                 content=archive)
+    assert response.status_code == 200, response.text
+    assert response.json()["expired_held"] == {"clients": 1, "days": expiry.RESTORE_HOLD.days}
+    async with session_factory() as s:
+        assert list(await s.scalars(select(TrafficSample.server_id))) == [2]
+        assert await s.get(AppSetting, expiry.RESTORED_KEY)

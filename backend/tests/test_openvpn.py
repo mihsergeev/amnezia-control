@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app import openvpn
+from app import container_swap, openvpn
 
 TABLE = """[
     {
@@ -49,6 +49,7 @@ def test_parse_status_log() -> None:
     assert set(m) == {"abc123", "def456"}
     assert m["abc123"] == {
         "rx": 1048576, "tx": 2097152, "since": "Thu May 14 11:00:00 2026",
+        "sessions": {"10.0.0.2:5000 Thu May 14 11:00:00 2026": (1048576, 2097152)},
     }
     assert m["def456"]["rx"] == 500 and m["def456"]["tx"] == 700
     # строки из ROUTING TABLE не считаются клиентами
@@ -79,6 +80,7 @@ def test_deploy_script_preserves_live_pki_before_guard() -> None:
     assert "DPORT=$(sudo docker inspect" in s
     assert '[ -n "$DPORT" ] && PORT=$DPORT' in s
     # A native or unrelated OpenVPN container must never be removed.
+    s = s.replace(container_swap.RECOVER, "")
     removals = [line for line in s.splitlines() if "docker rm" in line]
     assert 'docker rm -f "$SRC"' not in s and 'ac_set_aside "$SRC"' in s
     assert [line.strip() for line in removals if "AC_NAME" not in line and "-previous-" not in line] == [
@@ -157,3 +159,25 @@ async def test_revoke_requires_success_or_an_already_revoked_certificate(tmp_pat
         write_table.assert_not_awaited()
         assert active_crl.read_text(encoding="utf-8") == "old"
         assert cert.exists()
+
+
+@pytest.mark.parametrize("text", ["[0]", "0", '"x"', "null", '{"a": 1}'])
+def test_parse_clients_survives_any_json(text):
+    assert openvpn.parse_clients(text) == []
+
+
+def test_parse_clients_without_user_data():
+    assert [c.name for c in openvpn.parse_clients('[{"clientId": "a", "userData": ""}]')] == ["—"]
+
+
+def test_devices_of_one_profile_are_summed_and_counted_apart():
+    head = "OpenVPN CLIENT LIST\nUpdated,x\nCommon Name,Real Address,Bytes Received,Bytes Sent,Connected Since\n"
+    both = openvpn.parse_status_log(
+        head + "c,192.0.2.1:1,100,10,Thu May 14 11:00:00 2026\nc,192.0.2.1:2,5,1,Thu May 14 12:00:00 2026\nROUTING TABLE\n")
+    assert (both["c"]["rx"], both["c"]["tx"]) == (105, 11) and len(both["c"]["sessions"]) == 2
+
+
+def test_cloak_update_keeps_the_address_and_opens_the_port_last():
+    script = openvpn.build_deploy_script(443, "example.com", "192.0.2.1", update=True, new_port=8443)
+    assert 'ac_publish "$SRC" 443 tcp "$PORT" move' in script and '-p "${PORT}"' not in script
+    assert script.index('fail "openvpn or cloak is not running"') < script.index("\nac_open tcp")

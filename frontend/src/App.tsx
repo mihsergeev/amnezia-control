@@ -148,10 +148,12 @@ function App() {
   async function restore(file: File, password: string) {
     let total: number
     let sshRequiresPrepare: number[] = []
+    let held: { clients: number; days: number } | undefined
     try {
       const r = await restoreBackup(file, password)
       total = Object.values(r.restored).reduce((a, b) => a + b, 0)
       sshRequiresPrepare = r.ssh_requires_check ?? []
+      held = r.expired_held
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         logout()
@@ -165,7 +167,8 @@ function App() {
     }
     setStepUp(null)
     const sshNotice = sshRequiresPrepare.length ? '\n' + t('Для серверов {ids} проверьте SSH-доступ и при необходимости подготовьте маршрут. Клиенты и конфиги восстановлены.', { ids: sshRequiresPrepare.join(', ') }) : ''
-    window.alert(t('Восстановлено записей: {n}. Страница перезагрузится.', { n: total }) + sshNotice)
+    const heldNotice = held ? '\n' + t('Клиентов с истекшим сроком в архиве: {n}. Панель отзовет их через {days} дн., до этого можно продлить срок.', { n: held.clients, days: held.days }) : ''
+    window.alert(t('Восстановлено записей: {n}. Страница перезагрузится.', { n: total }) + sshNotice + heldNotice)
     window.location.reload()
   }
 

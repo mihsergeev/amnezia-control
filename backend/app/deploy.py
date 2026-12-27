@@ -565,19 +565,11 @@ def build_script(
         docker_install.command(),
         'ac_swap_begin "$CONT" "$IMG"',
         "",
-        'log "[2/6] tun + ip_forward + фаервол"',
+        'log "[2/6] tun + ip_forward"',
         "sudo modprobe tun || true",
         "echo tun | sudo tee /etc/modules-load.d/tun.conf >/dev/null",
         'echo "net.ipv4.ip_forward=1" | sudo tee /etc/sysctl.d/99-acontrol.conf >/dev/null',
         "sudo sysctl -p /etc/sysctl.d/99-acontrol.conf >/dev/null",
-        # VPN-порт наружу: Docker публикует, но ufw (особенно ufw-docker) / firewalld
-        # по умолчанию блокируют — открываем best-effort (клиентам порт нужен снаружи)
-        'if command -v ufw >/dev/null 2>&1; then sudo ufw allow $PORT/udp >/dev/null 2>&1 || true; '
-        'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
-        'if command -v firewall-cmd >/dev/null 2>&1; then '
-        'sudo firewall-cmd --permanent --add-port=$PORT/udp >/dev/null 2>&1 && '
-        # не --reload: он сбрасывает чужие runtime-правила
-        'sudo firewall-cmd --add-port=$PORT/udp >/dev/null 2>&1 || true; fi',
         "",
         'log "[3/6] Dockerfile + start.sh"',
         'sudo mkdir -p "$BUILD" "$D" /opt/acontrol',
@@ -591,6 +583,7 @@ def build_script(
         # несобравшегося образа). Прерываемся ДО удаления контейнера.
         f'{image_build.DOCKER_BUILD} -t $IMG "$BUILD" 2>&1 | tail -3; '
         '[ ${PIPESTATUS[0]} -eq 0 ] || { echo DEPLOY_ERROR; exit 1; }',
+        f'ac_keep {BASE_DIGEST_MARKER}',
         # запоминаем точный digest базового образа, на котором собрались, — детект
         # версий читает этот маркер (не зависит от того, пином или тегом тянули).
         f'sudo docker inspect --format "{{{{index .RepoDigests 0}}}}" {base_ref} 2>/dev/null '
@@ -677,27 +670,21 @@ def build_script(
             'echo "DEPLOY_ERROR: протокол уже стоит на порту $DPORT"; exit 1; fi',
         ] if mode == "deploy" else []),
         '[ -n "$DPORT" ] && PORT=$DPORT',
-        'if command -v ufw >/dev/null 2>&1; then sudo ufw allow $PORT/udp >/dev/null 2>&1 || true; '
-        'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
         'log "порт контейнера: $PORT"',
         # движок 2.x конфиг 3.1 не поднимет, и отвалились бы все клиенты
         'if sudo grep -qE "^ *(RandomTrailers|DisableCookies) *=" "$D/awg0.conf"; then '
         'echo "DEPLOY_ERROR: конфиг AmneziaWG 3.1, движок 2.0 его не запустит. Контейнер не тронут"; exit 1; fi',
-        # Сносим ТОЛЬКО контейнер на целевом порту (его и заменяем) и свой прежний
-        # ($CONT). AWG-контейнеры на ДРУГИХ портах (второй протокол, напр. legacy
-        # рядом с awg2) НЕ трогаем — их снос убил бы клиентов (инцидент ru-be 12.07).
-        # Порт-совпадение сохраняет и фикс инцидента uz (клиентский контейнер на том
-        # же порту, что разворачивает панель, всё так же удаляется).
-        'RM="$(sudo docker ps -aq --filter "name=^${CONT}$" 2>/dev/null; '
-        'sudo docker ps -aq --filter "publish=$PORT/udp" 2>/dev/null)"; '
-        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true)',
+        # Заменяем только свой контейнер ($CONT) и тот AWG, из которого взят конфиг,
+        # если он на том же порту. AWG на других портах (legacy рядом с awg2) и чужие
+        # программы на этом порту не трогаем: их снос убил бы клиентов или чужие данные.
+        *_replace_lines(adopt=mode == "adopt"),
         # не удаляем, а откладываем: при любом сбое ниже прежний вернется
         'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
         "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
-        '  -v "$D":/opt/amnezia/awg -p $PORT:$PORT/udp $IMG >/dev/null '
+        '  -v "$D":/opt/amnezia/awg "${AC_PUB[@]}" $IMG >/dev/null '
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
@@ -719,6 +706,7 @@ def build_script(
         'echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
         'log "readback: awg0 поднят и слушает — ok"',
+        "ac_open udp",
         "ac_done",
         "echo DEPLOY_DONE",
     ]
@@ -750,17 +738,11 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         docker_install.command(),
         'ac_swap_begin "$CONT" "$IMG"',
         "",
-        'log "[2/6] tun + ip_forward + фаервол"',
+        'log "[2/6] tun + ip_forward"',
         "sudo modprobe tun || true",
         "echo tun | sudo tee /etc/modules-load.d/tun.conf >/dev/null",
         'echo "net.ipv4.ip_forward=1" | sudo tee /etc/sysctl.d/99-acontrol.conf >/dev/null',
         "sudo sysctl -p /etc/sysctl.d/99-acontrol.conf >/dev/null",
-        'if command -v ufw >/dev/null 2>&1; then sudo ufw allow $PORT/udp >/dev/null 2>&1 || true; '
-        'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
-        'if command -v firewall-cmd >/dev/null 2>&1; then '
-        'sudo firewall-cmd --permanent --add-port=$PORT/udp >/dev/null 2>&1 && '
-        # не --reload: он сбрасывает чужие runtime-правила
-        'sudo firewall-cmd --add-port=$PORT/udp >/dev/null 2>&1 || true; fi',
         "",
         'log "[3/6] Dockerfile + start.sh"',
         'sudo mkdir -p "$BUILD" "$D" /opt/acontrol',
@@ -770,6 +752,7 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         f'log "[4/6] сборка из исходников: go {AWG3_GO_TAG} + tools {AWG3_TOOLS_TAG}"',
         'log "(первая сборка тянет тулчейны и компилирует — это несколько минут)"',
         *_v3_build_lines(5),
+        f'ac_keep {AWG3_VERSION_MARKER}',
         f'printf "go={AWG3_GO_TAG}\\ntools={AWG3_TOOLS_TAG}\\n" '
         f'| sudo tee {AWG3_VERSION_MARKER} >/dev/null || true',
         "",
@@ -823,21 +806,16 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
             'echo "DEPLOY_ERROR: протокол уже стоит на порту $DPORT"; exit 1; fi',
         ] if mode == "deploy" else []),
         '[ -n "$DPORT" ] && PORT=$DPORT',
-        'if command -v ufw >/dev/null 2>&1; then sudo ufw allow $PORT/udp >/dev/null 2>&1 || true; '
-        'sudo ufw route allow proto udp from any to any port $PORT >/dev/null 2>&1 || true; fi',
         'log "порт контейнера: $PORT"',
-        # сносим ТОЛЬКО свой контейнер 3.0 и то, что занимает наш порт: контейнеры
-        # других протоколов (2.0/legacy) на этой ноде не трогаем
-        'RM="$(sudo docker ps -aq --filter "name=^${CONT}$" 2>/dev/null; '
-        'sudo docker ps -aq --filter "publish=$PORT/udp" 2>/dev/null)"; '
-        'RM=$(printf "%s\\n" "$RM" | sort -u | grep . || true)',
+        # заменяем только свой контейнер 3.0, остальные на этой ноде не трогаем
+        *_replace_lines(),
         # не удаляем, а откладываем: при любом сбое ниже прежний вернется
         'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
         "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
-        '  -v "$D":/opt/amnezia/awg -p $PORT:$PORT/udp $IMG >/dev/null '
+        '  -v "$D":/opt/amnezia/awg "${AC_PUB[@]}" $IMG >/dev/null '
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
@@ -861,10 +839,26 @@ def build_script_v3(mode: str, port: int, cfg: dict[str, str]) -> str:
         'echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
         'log "readback: awg0 (3.1) поднят и слушает — ok"',
+        "ac_open udp",
         "ac_done",
         "echo DEPLOY_DONE",
     ]
     return "\n".join(parts) + "\n"
+
+
+def _replace_lines(*, adopt: bool = False) -> list[str]:
+    """Кого заменить ($RM) и с какого адреса публиковать."""
+    return [
+        'RM=$(sudo docker ps -a --filter "name=^${CONT}$" --format "{{.Names}}")',
+        *([
+            # клиентский AWG под любым именем на том же порту (инцидент uz)
+            'RM="$RM $(sudo docker ps -a --filter "publish=$PORT/udp" --filter "name=awg" --format "{{.Names}}")"',
+            'RM=$(printf "%s\\n" $RM | sort -u)',
+        ] if adopt else []),
+        'ac_publish "${SRC:-$CONT}" "$PORT" udp "$PORT"',
+        'OTHER=$(ac_port_taken udp $CONT $RM)',
+        '[ -z "$OTHER" ] || { echo "DEPLOY_ERROR: порт занят контейнером $OTHER, он не тронут"; exit 1; }',
+    ]
 
 
 def _heal_lines(instance: str) -> list[str]:
@@ -1018,6 +1012,16 @@ async def list_snapshots(conn: asyncssh.SSHClientConnection, tag: str) -> list[d
     return res
 
 
+# Порт публикует сам контейнер, и конфиг с другим портом или подсетью в нем не заработает
+_SAME_NETWORK = (
+    'net() { grep -iE "^[[:space:]]*(ListenPort|Address)[[:space:]]*=" | tr -d "[:blank:]\\r" '
+    '| tr "A-Z" "a-z" | sort; }; '
+    'for N in awg0 wg0; do P=opt/amnezia/awg/$N.conf; WAS=$(tar -xzOf "$F" "$P" 2>/dev/null | net); '
+    '[ -n "$WAS" ] || continue; NOW=$(sudo docker exec "$C" cat "/$P" 2>/dev/null | net); '
+    '[ -z "$NOW" ] || [ "$NOW" = "$WAS" ] || { echo OTHER_NETWORK; exit 0; }; done; '
+)
+
+
 async def restore_snapshot(
     conn: asyncssh.SSHClientConnection, tag: str, snap_id: str
 ) -> bool:
@@ -1037,13 +1041,20 @@ async def restore_snapshot(
         f'[ -f "$F" ] || {{ echo NO_SNAP; exit 0; }}; '
         f'C=$(head -n1 "${{F%.tar.gz}}.c" 2>/dev/null); C=${{C:-{default}}}; '
         f'sudo docker ps --format "{{{{.Names}}}}" | grep -qxF -- "$C" || {{ echo NO_CONT; exit 0; }}; '
+        + (_SAME_NETWORK if tag in ("awg", "awg3") else "") +
         f'if ! sudo docker exec -i "$C" tar -xzf - -C / < "$F"; then echo RESTORE_FAIL; exit 0; fi; '
         f'if [ "$C" = "{default}" ]; then {reload_cmd} >/dev/null 2>&1; '
         f'else sudo docker restart "$C" >/dev/null 2>&1; fi '
         f'&& echo RESTORE_OK || echo RESTORE_FAIL'
     )
     out = await conn.run(cmd, check=False)
-    return (out.stdout or "").splitlines()[-1:] == ["RESTORE_OK"]
+    last = (out.stdout or "").splitlines()[-1:]
+    if last == ["OTHER_NETWORK"]:
+        raise ValueError(
+            "Снимок сделан при другом порте или подсети AmneziaWG. Сначала верните их в настройках протокола, "
+            "потом повторите откат"
+        )
+    return last == ["RESTORE_OK"]
 
 
 async def launch(
@@ -1655,13 +1666,13 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         f'{{ echo {_b64(conf_text)} | base64 -d | sudo tee "$D/awg0.conf.new" >/dev/null '
         '&& sudo mv -f "$D/awg0.conf.new" "$D/awg0.conf"; } || { sudo rm -f "$D/awg0.conf.new"; '
         'echo "DEPLOY_ERROR: не удалось записать конфиг 3.1 на диск"; exit 1; }',
-        'RM=$(sudo docker ps -aq --filter "name=^${CONT}$")',
+        *_replace_lines(),
         'ac_set_aside $RM || { echo "DEPLOY_ERROR: не удалось остановить прежний контейнер"; exit 1; }',
         "AC_NEW=1",
         "sudo docker run -d --name $CONT --restart always --privileged \\",
         "  --cap-add NET_ADMIN --cap-add SYS_MODULE \\",
         "  --sysctl net.ipv4.conf.all.src_valid_mark=1 \\",
-        '  -v "$D":/opt/amnezia/awg -p $PORT:$PORT/udp $IMG >/dev/null '
+        '  -v "$D":/opt/amnezia/awg "${AC_PUB[@]}" $IMG >/dev/null '
         # не запустился - убираем созданный контейнер: иначе он висит в "created"
         # с ошибкой (мониторинг алертит, а повтор упирается в занятое имя)
         '|| { sudo docker rm -f $CONT >/dev/null 2>&1; echo "DEPLOY_ERROR: run"; exit 1; }',
@@ -1674,6 +1685,7 @@ def build_script_upgrade31(conf_text: str, *, rebuild: bool = False, source: str
         'if ! printf "%s" "$AWGSHOW" | grep -qE "listening port"; then '
         'echo "READBACK: awg0 не поднялся"; echo DEPLOY_ERROR; exit 1; fi',
         'printf "%s" "$AWGSHOW" | grep -E "interface|listening" || true',
+        "ac_open udp",
         "ac_done",
         *done,
         "echo DEPLOY_DONE",

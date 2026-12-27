@@ -14,6 +14,7 @@ from pathlib import Path
 from app import ssh_archives
 
 WORK_PREFIX = ".panel-restore-"
+REPORTED_KEY = "restore_leftovers_reported"
 log = logging.getLogger(__name__)
 
 
@@ -47,12 +48,21 @@ async def report_interrupted(session_factory, settings) -> None:
     if not names:
         return
     log.error("Interrupted panel restore; original files kept in %s", ", ".join(names))
-    from app import alerts  # noqa: PLC0415 - only this path needs it
-    await alerts.maybe_alert(session_factory, settings, alerts.Card(
+    from app import alerts, settings_store  # noqa: PLC0415 - only this path needs it
+    # the owner keeps the directory for as long as they need it: one alert is enough
+    async with session_factory() as session:
+        told = await settings_store._get_raw(session, REPORTED_KEY)
+    if told == json.dumps(names):
+        return
+    sent = await alerts.maybe_alert(session_factory, settings, alerts.Card(
         "crit", "🗄", alerts.t("Восстановление панели прервано"),
         alerts.t("остались каталоги {names} с исходными файлами. Если ноды недоступны, верните файлы "
-                 "из них или повторите восстановление", names=", ".join(names[:3])),
+                 "из них или повторите восстановление. Когда все проверите, каталоги можно удалить",
+                 names=", ".join(names[:3])),
     ))
+    if sent:
+        async with session_factory() as session:
+            await settings_store._set_raw(session, REPORTED_KEY, json.dumps(names))
 
 
 @contextmanager

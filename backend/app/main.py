@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
 
 from app.api import (
@@ -48,10 +49,13 @@ from app.expiry import expiry_loop
 from app.heartbeat import heartbeat_loop
 from app.config import get_settings
 from app.db import create_engine_and_factory
-from app.debug_context import DiagnosticMiddleware, diagnostic_http_exception, bind, arecord
+from app.debug_context import (
+    DiagnosticMiddleware, arecord, bind, database_exception, diagnostic_http_exception, validation_exception,
+)
 from app.debuglog import DebugLogStore
 from app.release_check import ReleaseCheck
 from app.sshkeys import ensure_panel_key
+from sqlalchemy.exc import DBAPIError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
@@ -160,6 +164,8 @@ def create_app() -> FastAPI:
     app.state.release_check = ReleaseCheck(settings.version, enabled=settings.release_check_enabled)
     app.add_middleware(DiagnosticMiddleware, store=app.state.debug_logs)
     app.add_exception_handler(StarletteHTTPException, diagnostic_http_exception)
+    app.add_exception_handler(RequestValidationError, validation_exception)
+    app.add_exception_handler(DBAPIError, database_exception)
 
     app.include_router(health.router, prefix="/api")
     app.include_router(auth.router, prefix="/api")

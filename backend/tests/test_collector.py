@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from app import cascade_alias, collector, config, settings_store
+from app import awg, cascade_alias, collector, config, settings_store
 from app.db import Base, create_engine_and_factory
 from app.models import Server, TrafficSample
 from app.sshops import CheckResult
@@ -430,3 +430,21 @@ async def test_deleted_during_collect_leaves_no_orphans(factory, monkeypatch):
     async with factory() as s:
         for model in (TrafficSample, NodeMetric, ClientName, ServerStatus):
             assert list(await s.scalars(select(model))) == [], model.__tablename__
+
+
+def test_second_device_of_a_profile_is_not_counted_as_new_traffic():
+    collector._last_clients.clear()
+    big, small = ("a 1", (100, 0)), ("b 2", (3, 0))
+    total = 0
+    for sessions in ([big], [big, small], [big], [big, ("c 3", (4, 0))], [big]):
+        rx = sum(v[0] for _, v in sessions)
+        delta = collector._client_delta({"server_id": 9, "parts": ["openvpn"], "clients": [
+            {"protocol": "openvpn", "client_id": "c", "rx": rx, "tx": 0, "sessions": dict(sessions)}]})
+        total += (delta or (0, 0))[0]
+    collector._last_clients.clear()
+    assert total == 7  # only what the second device has really transferred
+
+
+def test_awg_dump_counters_accept_only_plain_numbers():
+    text = "x\n" + "\t".join(["pk", "psk", "(none)", "a", "²", "9" * 30, "7", "off"])
+    assert awg._parse_dump(text)["pk"] == {"endpoint": "", "latest_handshake": 0, "rx_bytes": 0, "tx_bytes": 7}

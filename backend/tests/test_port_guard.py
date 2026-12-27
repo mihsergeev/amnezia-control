@@ -86,9 +86,9 @@ def test_busy_detail_mentions_web_server_on_443() -> None:
     lambda: deploy.build_script_v3("deploy", 47300, deploy.generate_server_config_v3(47300)),
 ])
 def test_awg_scripts_remove_only_udp_holders(build) -> None:
-    # TCP-контейнер на том же номере порта (веб-сервер) сценарий AWG не трогает
+    # чужой контейнер на том же порту сценарий AWG не трогает, а останавливается
     s = build()
-    assert '--filter "publish=$PORT/udp"' in s
+    assert "ac_port_taken udp" in s and '--filter "publish=$host/$proto"' in s
     assert '--filter "publish=$PORT"' not in s
 
 

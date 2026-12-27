@@ -243,7 +243,8 @@ async def overview(
     cutoff = datetime.now(timezone.utc) - staleness
     smp_query = (
         select(TrafficSample)
-        .where(TrafficSample.ts >= cutoff)
+        # снимок "из будущего" (часы сбились) оставался бы последним навсегда
+        .where(TrafficSample.ts >= cutoff, TrafficSample.ts <= datetime.now(timezone.utc) + staleness)
         .order_by(TrafficSample.ts)
     )
     if server_id:
@@ -281,9 +282,9 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
     sums = (
         func.sum(TrafficSample.rx_delta).label("rx_delta"),
         func.sum(TrafficSample.tx_delta).label("tx_delta"),
-        # прирост есть не у всех снимков бакета (старая история, первый
-        # снимок после старта панели) - бакет считаем по-старому
-        (func.count(TrafficSample.rx_delta) == func.count()).label("complete"),
+        # У первого снимка после старта панели прироста нет. Бакет все равно
+        # считаем по остальным: разность сумм ушла бы в ноль при любом сбросе
+        # счетчика. По-старому - только там, где прироста нет совсем
     )
     last = (TrafficSample.rx_total, TrafficSample.tx_total, TrafficSample.clients_online)
     if dialect == "sqlite":
@@ -306,7 +307,7 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
         )
         query = (
             select(TrafficSample.server_id, TrafficSample.ts, *last,
-                   grp.c.rx_delta, grp.c.tx_delta, grp.c.complete)
+                   grp.c.rx_delta, grp.c.tx_delta)
             .join(grp, and_(TrafficSample.server_id == grp.c.sid,
                             TrafficSample.ts == grp.c.last_ts))
             .order_by(TrafficSample.ts)
@@ -315,8 +316,8 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
         SimpleNamespace(
             server_id=r.server_id, ts=r.ts, rx_total=r.rx_total, tx_total=r.tx_total,
             clients_online=r.clients_online,
-            rx_delta=int(r.rx_delta) if r.complete and r.rx_delta is not None else None,
-            tx_delta=int(r.tx_delta) if r.complete and r.tx_delta is not None else None,
+            rx_delta=int(r.rx_delta) if r.rx_delta is not None else None,
+            tx_delta=int(r.tx_delta) if r.tx_delta is not None else None,
         )
         for r in (await session.execute(query)).all()
     ]

@@ -348,6 +348,22 @@ class _Failed:
     items: list[tuple[int, str]] = field(default_factory=list)  # (limit_id, имя для алерта)
 
 
+RESTORED_KEY = "panel_restored_at"
+# An archive carries old expiry dates: a client extended after the backup looks
+# expired again, and a revoke deletes its keys for good. For this long after a
+# restore the dates from the archive only alert, so the owner can renew them.
+RESTORE_HOLD = timedelta(days=7)
+
+
+async def _restored_at(session, now: datetime) -> datetime | None:
+    raw = await settings_store._get_raw(session, RESTORED_KEY)
+    try:
+        at = alerts._aware(datetime.fromisoformat(raw)) if raw else None
+    except ValueError:
+        return None
+    return at if at and at <= now < at + RESTORE_HOLD else None
+
+
 async def _load_marks(session_factory) -> dict[str, dict[str, str]]:
     async with session_factory() as session:
         raw = await settings_store._get_raw(session, _MARKS_KEY)
@@ -360,7 +376,7 @@ async def _load_marks(session_factory) -> dict[str, dict[str, str]]:
     return {
         kind: {str(k): str(v) for k, v in data[kind].items()}
         if isinstance(data.get(kind), dict) else {}
-        for kind in ("deferred", "warned")
+        for kind in ("deferred", "warned", "held")
     }
 
 
@@ -390,6 +406,16 @@ async def expiry_once(
                 ).order_by(ClientLimit.id)
             )
         )
+        restored_at = await _restored_at(session, now)
+    if restored_at:
+        # a changed expiry is a new row, so an older one came from the archive
+        held = [lim for lim in expired if alerts._aware(lim.created_at) < restored_at]
+        kept = {lim.id for lim in held}
+        expired = [lim for lim in expired if lim.id not in kept]
+        try:
+            await _alert_held(session_factory, settings, held, restored_at + RESTORE_HOLD, now)
+        except Exception:  # noqa: BLE001 - алерт не должен ронять проход
+            log.exception("алерт о сроках из бэкапа не отправлен")
     # одно SSH-соединение на (сервер, протокол): раньше шел отдельный SSH на
     # каждого клиента подряд, и зависшая нода тормозила отзыв всех остальных
     groups: dict[tuple[int, str], list[ClientLimit]] = {}
@@ -474,6 +500,34 @@ async def _alert_failed(session_factory, settings, failed: dict[int, _Failed], n
             deferred.update(dict.fromkeys(keys, today))
     if deferred != marks["deferred"]:
         marks["deferred"] = deferred
+        await _save_marks(session_factory, marks)
+
+
+async def _alert_held(session_factory, settings, held: list[ClientLimit], until: datetime, now) -> None:
+    """Раз в день на сервер: кого панель отзовет, когда кончится отсрочка после восстановления."""
+    today = now.strftime("%Y-%m-%d")
+    marks = await _load_marks(session_factory)
+    told = {k: v for k, v in marks["held"].items() if v == today}
+    groups: dict[int, list[ClientLimit]] = {}
+    for lim in held:
+        if str(lim.id) not in told:
+            groups.setdefault(lim.server_id, []).append(lim)
+    for server_id, lims in groups.items():
+        async with session_factory() as session:
+            server = await session.get(Server, server_id)
+        if server is None:
+            continue
+        card = alerts.Card(
+            "warn", "⏳", alerts.t("Срок клиентов из бэкапа истек: {n}", n=len(lims)),
+            alerts.t("{clients}. Продлите нужных, остальных панель отзовет {at} UTC",
+                     clients=_names([lim.name or lim.client_id[:12] for lim in lims]),
+                     at=f"{until:%d.%m %H:%M}"),
+            subject=server.name,
+        )
+        if await alerts.maybe_alert(session_factory, settings, card, server_id=server_id):
+            told.update({str(lim.id): today for lim in lims})
+    if told != marks["held"]:
+        marks["held"] = told
         await _save_marks(session_factory, marks)
 
 

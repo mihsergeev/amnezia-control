@@ -1,5 +1,6 @@
 import { passwordHeaders } from './passwordHeaders'
 import { translate } from './i18n'
+import { serverMessage } from './serverErrors'
 import { downloadResponse } from './download'
 import type { LogoTheme } from './logoAdapt'
 import { debugLogsPath, type DebugLogFilters, type DebugLogsResponse } from './debugLogs'
@@ -51,9 +52,11 @@ export class ApiError extends Error {
   code?: string
   hasJsonBody: boolean
   side?: 'entry' | 'exit'
+  raw: string // текст сервера до перевода: по нему узнают ошибку
 
   constructor(message: string, status: number, code?: string, hasJsonBody = true, side?: 'entry' | 'exit') {
-    super(message)
+    super(serverMessage(message))
+    this.raw = message
     this.status = status
     this.code = code
     this.hasJsonBody = hasJsonBody
@@ -277,7 +280,11 @@ export function errorDetail(body: unknown, status: number): string {
     return detail
       .map((d: { loc?: unknown[]; msg?: string }) => {
         const field = (d.loc ?? []).filter((x) => x !== 'body').join('.')
-        return field ? `${field}: ${d.msg ?? ''}` : (d.msg ?? '')
+        // свой текст ошибки схемы pydantic отдает с приставкой "Value error, "
+        const own = /^Value error, (.+)$/s.exec(d.msg ?? '')?.[1]
+        if (own) return serverMessage(own)
+        const text = serverMessage(d.msg ?? '')
+        return field ? `${field}: ${text}` : text
       })
       .join('; ')
   }
@@ -429,11 +436,12 @@ export async function downloadBackup(password: string): Promise<void> {
 export async function restoreBackup(
   file: File | Blob,
   password: string,
-): Promise<{ restored: Record<string, number>; ssh_requires_check?: number[] }> {
+): Promise<{ restored: Record<string, number>; ssh_requires_check?: number[]; expired_held?: { clients: number; days: number } }> {
   return changeSession(
     async () => responseData<{
       restored: Record<string, number>
       ssh_requires_check?: number[]
+      expired_held?: { clients: number; days: number }
       access_token?: string
     }>(await stepUpFetch('/api/backup/restore', {
       method: 'POST',
@@ -1353,14 +1361,23 @@ export function searchClients(q: string, paused = false): Promise<ClientHit[]> {
   return api<ClientHit[]>(`/api/clients/search?${qs}`)
 }
 
-export function revokeClientsBulk(
+const REVOKE_CHUNK = 500 // столько клиентов бэкенд берет одним запросом
+
+export async function revokeClientsBulk(
   items: { server_id: number; protocol: string; client_id: string }[],
   query: string,
 ): Promise<RevokeBulkResult> {
-  return api<RevokeBulkResult>('/api/clients/revoke-bulk', {
-    method: 'POST',
-    body: JSON.stringify({ items, query }),
-  })
+  const total: RevokeBulkResult = { revoked: 0, failed: 0, items: [] }
+  for (let from = 0; from < items.length; from += REVOKE_CHUNK) {
+    const part = await api<RevokeBulkResult>('/api/clients/revoke-bulk', {
+      method: 'POST',
+      body: JSON.stringify({ items: items.slice(from, from + REVOKE_CHUNK), query: query.slice(0, 128) }),
+    })
+    total.revoked += part.revoked
+    total.failed += part.failed
+    total.items.push(...part.items)
+  }
+  return total
 }
 
 export type ProtocolRemoved = {
@@ -1814,7 +1831,7 @@ export async function deleteCascade(id: number, force = false): Promise<void> {
     try {
       await api<Cascade>(path, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
     } catch (checkError) {
-      if (checkError instanceof ApiError && checkError.status === 404 && checkError.message === 'Каскад не найден') return
+      if (checkError instanceof ApiError && checkError.status === 404 && checkError.raw === 'Каскад не найден') return
     }
     throw error
   }

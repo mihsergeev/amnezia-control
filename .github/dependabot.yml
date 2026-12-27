@@ -10,6 +10,14 @@ updates:
     groups:
       base-images:
         patterns: ["*"]
+  # postgres and caddy: the images named in the compose files
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      compose-images:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

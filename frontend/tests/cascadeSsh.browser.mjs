@@ -17,6 +17,7 @@ try {
   let registered
   let ready = false
   const bootstrapBodies = []
+  const fingerprint = 'SHA256:fixture'
   const prepareStarted = Promise.withResolvers()
   const prepareResponse = Promise.withResolvers()
   const origin = new URL(server.resolvedUrls.local[0]).origin
@@ -32,6 +33,9 @@ try {
     }
     if (url.pathname === '/api/cascades') return route.fulfill({ json: [] })
     if (url.pathname === '/api/servers/4/check') return route.fulfill({ json: { ...registered, last_check_ok: ready } })
+    if (url.pathname === '/api/servers/4/host-key') {
+      return route.fulfill({ json: { known: false, fingerprint, key_type: 'ssh-ed25519' } })
+    }
     if (url.pathname === '/api/servers/4/bootstrap') {
       bootstrapBodies.push(request.postDataJSON())
       if (bootstrapBodies.length === 1) return route.fulfill({ status: 400, json: { detail: 'Synthetic SSH setup failure' } })
@@ -109,6 +113,16 @@ try {
   await addresses.fill('invalid-draft')
   await source.selectOption('panel')
   await button('Дальше').click()
+  // пароль не уходит, пока отпечаток не подтвержден
+  await page.getByText(fingerprint).waitFor()
+  assert.deepEqual(bootstrapBodies, [])
+  await button('Не отправлять пароль').click()
+  assert.equal(await page.locator('input[type=password]').inputValue(), '')
+  await page.locator('input[type=password]').fill('fixture-only-password')
+  await button('Дальше').click()
+  await page.getByText(fingerprint).waitFor()
+  assert.deepEqual(bootstrapBodies, [])
+  await button('Ключ совпадает, подключиться').click()
   await page.getByRole('alert').getByText('Synthetic SSH setup failure').waitFor()
   assert.equal(await page.locator('input[type=password]').inputValue(), '')
   assert.equal(await button('Дальше').isDisabled(), true)
@@ -118,14 +132,16 @@ try {
   assert.equal(await page.locator('input[type=password]').inputValue(), '')
   await page.locator('input[type=password]').fill('fixture-retry-password')
   await button('Дальше').click()
+  await button('Ключ совпадает, подключиться').click()
   await button('Назад').waitFor()
   assert.deepEqual(registered.ssh_source_ips, [])
   assert.equal(registered.password, undefined)
   assert.deepEqual(bootstrapBodies, [
-    { password: 'fixture-only-password', become_password: null },
-    { password: 'fixture-retry-password', become_password: null },
+    { password: 'fixture-only-password', become_password: null, host_key_fingerprint: fingerprint },
+    { password: 'fixture-retry-password', become_password: null, host_key_fingerprint: fingerprint },
   ])
-  assert.deepEqual(requests.slice(-4), ['/api/servers', '/api/cascades', '/api/servers/4/check', '/api/servers/4/bootstrap'])
+  assert.deepEqual(requests.slice(-5), ['/api/servers', '/api/cascades', '/api/servers/4/check',
+    '/api/servers/4/host-key', '/api/servers/4/bootstrap'])
   assert.deepEqual(errors, [])
   console.log('Cascade SSH: script preparation serialized, entry and exit settings isolated')
 } finally {

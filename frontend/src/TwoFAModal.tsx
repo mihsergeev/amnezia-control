@@ -106,7 +106,7 @@ export function TwoFAModal({ onClose, onUnauthorized }: Props) {
         </div>
 
         {enabled === null ? (
-          <p className="muted">{t('загрузка…')}</p>
+          error ? <p className="form-error" role="alert">{error}</p> : <p className="muted">{t('загрузка…')}</p>
         ) : enabled ? (
           <>
             <p className="form-ok">{t('2FA включена. Вход требует код из приложения.')}</p>

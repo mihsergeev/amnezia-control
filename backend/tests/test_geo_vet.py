@@ -349,3 +349,18 @@ async def test_abandoned_workdirs_are_removed_on_start(tmp_path, monkeypatch):
     with pytest.raises(Stop):
         await geo_vet.geo_vet_loop(None, SimpleNamespace(data_dir=str(tmp_path)))
     assert sorted(p.name for p in tmp_path.iterdir()) == [f"{geo_vet.WORK_PREFIX}note", "ssh"]
+
+
+def test_wrong_field_types_are_a_vetting_error():
+    number = b"\x08\x05"  # field 1 as a number where a message is expected
+    for parse in (geo_vet.parse_geoip, lambda data: geo_vet.parse_geosite(data, {"x"})):
+        with pytest.raises(geo_vet.GeoVetError):
+            parse(number)
+    with pytest.raises(geo_vet.GeoVetError, match="prefix"):
+        geo_vet.parse_geoip(_geoip({"ru": [("198.51.100.0", 40)]}))
+
+
+def test_the_number_of_networks_is_limited(monkeypatch):
+    monkeypatch.setattr(geo_vet, "MAX_NETWORKS", 1)
+    with pytest.raises(geo_vet.GeoVetError, match="too many"):
+        geo_vet.parse_geoip(_geoip({"ru": [("198.51.100.0", 24), ("192.0.2.0", 24)]}))

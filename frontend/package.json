@@ -15,6 +15,7 @@
     "test:workflow": "node tests/quickIssue.browser.mjs",
     "test:awg-settings": "node tests/awgSettings.browser.mjs",
     "test:cascade-wizard": "node tests/cascadeIpv6.browser.mjs",
+    "test:cascade-ssh": "node tests/cascadeSsh.browser.mjs",
     "test:ssh-access": "node tests/sshAccess.browser.mjs",
     "test:import-keys": "node tests/importKeys.browser.mjs",
     "test:remembered-login": "node tests/rememberedLogin.browser.mjs",

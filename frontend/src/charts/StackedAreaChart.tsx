@@ -208,7 +208,8 @@ export function StackedAreaChart({
     const fi = frac * (n - 1)
     const i0 = Math.floor(fi)
     const i1 = Math.min(n - 1, i0 + 1)
-    return ts[i0] + (ts[i1] - ts[i0]) * (fi - i0)
+    // целые миллисекунды: бэкенд не принимает дробные границы
+    return Math.round(ts[i0] + (ts[i1] - ts[i0]) * (fi - i0))
   }
 
   function onMove(e: React.MouseEvent) {

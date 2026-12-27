@@ -4,7 +4,9 @@ import asyncio
 import ipaddress
 import json
 import shlex
+from contextlib import asynccontextmanager
 
+import asyncssh
 from fastapi import APIRouter, HTTPException, Query, Response
 from sqlalchemy import or_, select
 
@@ -19,6 +21,18 @@ router = APIRouter(prefix="/servers/{server_id}", tags=["awg-settings"])
 def allowed(protocol):
     if protocol not in ("awg", "awg3"):
         raise HTTPException(404, "Настройки этого протокола недоступны")
+
+
+@asynccontextmanager
+async def _node(server):
+    """SSH session of a settings request: an unreachable node, a missing container
+    and a running deployment get the same answers as on the AWG tab, not a bare 500."""
+    from app.api.awg import _connect, _ssh_error
+    try:
+        async with _connect(server) as conn:
+            yield conn
+    except (asyncssh.Error, OSError, awg.AwgError, deploy.DeployBusy) as exc:
+        raise _ssh_error(exc) from exc
 
 
 async def state(conn, server, protocol):
@@ -102,11 +116,11 @@ async def recover(server, session):
 @router.get("/{protocol}/settings")
 @nodelock.operation("awg")
 async def get_settings(server_id: int, protocol: str, _: CurrentUser, session: SessionDep, response: Response):
-    from app.api.awg import _connect, _get_or_404
+    from app.api.awg import _get_or_404
     allowed(protocol)
     response.headers["Cache-Control"] = "no-store"
     server = await _get_or_404(server_id, session)
-    async with _connect(server) as conn:
+    async with _node(server) as conn:
         current = await state(conn, server, protocol)
         conf = await awg.read_awg_conf(conn, current.container, current.interface)
         ver = settings.version(current.params)
@@ -138,7 +152,7 @@ async def defaults(server_id: int, protocol: str, _: CurrentUser, session: Sessi
 @bulk_issue_state.guard()
 async def update_settings(server_id: int, protocol: str, body: AwgSettingsRequest,
                           user: CurrentUser, session: SessionDep):
-    from app.api.awg import _connect, _get_or_404
+    from app.api.awg import _get_or_404
     allowed(protocol)
     if not body.acknowledge_disconnect:
         raise HTTPException(422, "Подтвердите отключение клиентов и необходимость обновить профили")
@@ -149,7 +163,7 @@ async def update_settings(server_id: int, protocol: str, body: AwgSettingsReques
         raise HTTPException(409, "Сервер участвует в каскаде. Изменение настроек AmneziaWG заблокировано до штатного отключения каскада")
     if list(await bulk_issue_state.pending(session, server_id, protocol)):
         raise HTTPException(409, "Завершите групповую выдачу клиентов перед изменением настроек")
-    async with _connect(server) as conn:
+    async with _node(server) as conn:
         await deploy.ensure_idle(conn, tag=protocol)
         # External helpers are never adopted or rewritten by a settings edit.
         external = await conn.run("sudo -n test ! -e /opt/acontrol/cascade/config && sudo -n test ! -e /opt/acontrol/cascade-exit/config && sudo -n test ! -e /opt/acontrol/cascade-awg/node.env && sudo -n test ! -e /etc/systemd/system/acontrol-awg-link.service && sudo -n test ! -e /lib65/scripts/acontrol-awg-link/node.json && ! sudo -n docker inspect acontrol-awg-link >/dev/null 2>&1", check=False)

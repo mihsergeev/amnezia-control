@@ -222,7 +222,7 @@ def main():
     directory=Path('/run')/('acontrol-probe-'+tag)
     if directory.exists(): raise Unavailable('lease already exists')
     directory.mkdir(mode=0o700)
-    rules=[]; interface_created=False; container_attempted=False; container_launch_uncertain=False
+    rules=[]; firewalld_rules=[]; interface_created=False; container_attempted=False; container_launch_uncertain=False
     def save_owner(record):
         temporary=directory/'link-owner.json.tmp'
         with temporary.open('x',encoding='utf-8') as stream:
@@ -233,6 +233,14 @@ def main():
         spec=['INPUT',*parts,'-m','comment','--comment',tag,'-j',target]
         rules.append(spec)
         command([firewall(spec),'-w','3','-I',*spec])
+    def open_firewalld(source,service):
+        # firewalld rejects in a table of its own, an iptables ACCEPT does not help.
+        # A runtime rule with a timeout goes away even if this worker is killed.
+        if not shutil.which('firewall-cmd') or command(['firewall-cmd','--state'],False).returncode: return
+        family='ipv6' if ':' in source else 'ipv4'
+        text='rule family='+family+' source address='+source+' '+service+' accept'
+        if command(['firewall-cmd','--timeout='+str(cfg['lease']),'--add-rich-rule='+text],False).returncode==0:
+            firewalld_rules.append(text)
     def firewall(spec):
         return 'ip6tables' if version==6 and cfg['peer_source'] in spec else 'iptables'
     def launch_container(args,required=True):
@@ -291,6 +299,8 @@ def main():
         for spec in reversed(rules):
             good=remove([firewall(spec),'-w','3','-C',*spec],[firewall(spec),'-w','3','-D',*spec],
                 rule_missing,lambda item: True) and good
+        for text in firewalld_rules:
+            command(['firewall-cmd','--remove-rich-rule='+text],False)
         # An interrupted Docker client may leave a pending daemon operation.
         # Keep the lease for a later recheck even if no container exists yet.
         if not good or container_launch_uncertain: return False
@@ -369,6 +379,7 @@ def main():
             save_owner(record)
             command(['ip','link','set','dev',iface,'alias',tag])
             rule(['-p','gre','-s',cfg['peer_source']])
+            open_firewalld(cfg['peer_source'],'protocol value=gre')
         if transport=='awg':
             path=directory/'link.conf'; path.write_text(cfg['awg_config']); path.chmod(0o600)
             interface_created=True
@@ -383,12 +394,14 @@ def main():
             command(['docker','exec',name,'awg','setconf',iface,'/probe/link.conf'])
             rule(['-p','udp','-s',cfg['peer_source'],'--dport',str(cfg['port'])])
             rule(['-p','udp','!','-s',cfg['peer_source'],'--dport',str(cfg['port'])],'DROP')
+            open_firewalld(cfg['peer_source'],'port port='+str(cfg['port'])+' protocol=udp')
         if transport!='vless':
             command(['ip','address','add',own+'/32','dev',iface])
             command(['ip','link','set',iface,'mtu',str(1280 if transport=='awg' else 1452 if version==6 else 1472),'up'])
             command(['ip','route','add',peer+'/32','dev',iface,'src',own])
             command(['sysctl','-qw','net.ipv4.conf.'+iface+'.rp_filter=2'])
             rule(['-i',iface,'-s',peer+'/32','-d',own+'/32','-p','tcp'])
+            open_firewalld(peer,'port port=1-65535 protocol=tcp')
         if role=='exit':
             listener=socket.socket(); listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             listener.bind(('127.0.0.1' if transport=='vless' else own,0)); listener.listen(1)
@@ -400,6 +413,7 @@ def main():
                 bind_receiver(config,receiver_port)
                 rule(['-p','tcp','-s',cfg['peer_source'],'--dport',str(cfg['port'])])
                 rule(['-p','tcp','!','-s',cfg['peer_source'],'--dport',str(cfg['port'])],'DROP')
+                open_firewalld(cfg['peer_source'],'port port='+str(cfg['port'])+' protocol=tcp')
             else:
                 config['inbounds'][0]['settings']['port']=receiver_port
             path=directory/'config.json'; path.write_text(json.dumps(config)); path.chmod(0o600)

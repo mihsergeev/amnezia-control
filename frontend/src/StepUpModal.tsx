@@ -26,7 +26,8 @@ export function StepUpModal(props: Props) {
   const [busy, setBusy] = useState(false)
   const submitting = useRef(false)
   const [error, setError] = useState<string | null>(null)
-  useModalDismiss(() => { if (!requiredOtp || !submitting.current) onCancel() })
+  // отправленную операцию отмена не остановит, а ее ошибка ушла бы в закрытое окно
+  useModalDismiss(() => { if (!submitting.current) onCancel() })
 
   // поле кода сразу, если 2FA включена; иначе его покажет ответ бэкенда
   useEffect(() => {
@@ -77,7 +78,7 @@ export function StepUpModal(props: Props) {
           aria-label={t('Пароль')}
           placeholder={t('Пароль')}
           value={password}
-          disabled={requiredOtp && busy}
+          disabled={busy}
           onChange={(e) => setPassword(e.target.value)}
         />
         {(requiredOtp || needOtp) && (
@@ -88,12 +89,12 @@ export function StepUpModal(props: Props) {
             aria-label={t('Код 2FA из приложения')}
             placeholder={t('Код 2FA из приложения')}
             value={otp}
-            disabled={requiredOtp && busy}
+            disabled={busy}
             onChange={(e) => setOtp(e.target.value)}
           />
         )}
         <div className="modal-actions">
-          <button type="button" className="ghost" disabled={requiredOtp && busy} onClick={onCancel}>
+          <button type="button" className="ghost" disabled={busy} onClick={onCancel}>
             {t('Отмена')}
           </button>
           <button type="submit" disabled={busy || !ready}>

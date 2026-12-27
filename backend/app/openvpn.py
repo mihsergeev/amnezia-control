@@ -188,8 +188,11 @@ def parse_clients(text: str) -> list[OvpnClient]:
     except (json.JSONDecodeError, ValueError):
         return []
     clients = []
-    for entry in data:
-        ud = entry.get("userData", {})
+    for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        ud = entry.get("userData")
+        ud = ud if isinstance(ud, dict) else {}
         clients.append(
             OvpnClient(
                 client_id=entry.get("clientId", ""),
@@ -207,7 +210,11 @@ async def read_clients(conn: asyncssh.SSHClientConnection) -> list[OvpnClient]:
 
 
 def parse_status_log(text: str) -> dict[str, dict]:
-    """openvpn-status.log (v1 CSV) → {common_name: {rx, tx, since}}.
+    """openvpn-status.log (v1 CSV) → {common_name: {rx, tx, since, sessions}}.
+
+    The server allows several devices with one profile (duplicate-cn), and each
+    has its own line and counters: the totals are summed, the sessions stay apart
+    so the collector can tell a device that left from a counter reset.
 
     common_name в статус-логе совпадает с clientId из clientsTable, так что по нему
     доклеиваем к клиентам онлайн и трафик."""
@@ -226,10 +233,12 @@ def parse_status_log(text: str) -> dict[str, dict]:
                     rx, tx = int(parts[2]), int(parts[3])
                 except ValueError:
                     continue
-                out[parts[0]] = {
-                    "rx": rx, "tx": tx,
-                    "since": parts[4].strip() if len(parts) >= 5 else "",
-                }
+                since = parts[4].strip() if len(parts) >= 5 else ""
+                entry = out.setdefault(parts[0], {"rx": 0, "tx": 0, "since": since, "sessions": {}})
+                entry["rx"] += rx
+                entry["tx"] += tx
+                entry["since"] = since
+                entry["sessions"][f"{parts[1]} {since}"] = (rx, tx)
     return out
 
 
@@ -950,7 +959,7 @@ def build_deploy_script(
         '  log "конфиг уже есть — сохранён, клиенты не тронуты"',
         "fi",
         "",
-        'log "[5/6] настройки, start.sh, фаервол"',
+        'log "[5/6] настройки, start.sh"',
         'for file in openvpn/server.conf cloak/ck-config.json start.sh; do '
         'ac_keep "$D/$file" || fail "keep the current configuration"; done',
         # same validation as on the panel: only digits and dots reach the script
@@ -961,21 +970,18 @@ def build_deploy_script(
         'sudo grep -q "^SETTINGS_OK" "$BUILD/settings.out" || fail "OpenVPN settings"',
         f'echo {start_b64} | base64 -d | sed "s/@SRVIP@/$SRVIP/" | sudo tee "$D/start.sh" >/dev/null || fail startwrite',
         'sudo chmod +x "$D/start.sh"',
-        # Cloak слушает TCP → открываем PORT/tcp наружу (Docker публикует, но
-        # ufw/firewalld могут блокировать)
-        'if command -v ufw >/dev/null 2>&1; then sudo ufw allow "$PORT"/tcp >/dev/null 2>&1 || true; '
-        'sudo ufw route allow proto tcp from any to any port "$PORT" >/dev/null 2>&1 || true; fi',
-        'if command -v firewall-cmd >/dev/null 2>&1; then '
-        'sudo firewall-cmd --permanent --add-port="$PORT"/tcp >/dev/null 2>&1 && '
-        'sudo firewall-cmd --add-port="$PORT"/tcp >/dev/null 2>&1 || true; fi',
         "",
         'log "[6/6] контейнер"',
         'RUN_DIR=$(mktemp -d) || fail "mktemp"',
         'trap \'rc=$?; rm -f -- "$RUN_DIR/container.id"; rmdir -- "$RUN_DIR"; (exit $rc); ac_swap_exit\' EXIT',
+        # адрес публикации прежнего контейнера остается (Cloak за прокси слушает 127.0.0.1)
+        f'ac_publish "$SRC" 443 tcp "$PORT"{" move" if new_port else ""}',
+        'OTHER=$(ac_port_taken tcp "$C")',
+        '[ -z "$OTHER" ] || fail "port $PORT/tcp busy: $OTHER"',
         'if [ -n "$SRC" ]; then ac_set_aside "$SRC" || fail "stop existing Cloak"; AC_NEW=1; fi',
         'sudo docker run -d --name "$C" --cidfile "$RUN_DIR/container.id" '
         '--restart always --privileged --cap-add=NET_ADMIN \\',
-        '  -p "${PORT}":443/tcp -v "$D":/opt/amnezia "$IMG" >/dev/null '
+        '  "${AC_PUB[@]}" -v "$D":/opt/amnezia "$IMG" >/dev/null '
         # не запустился - убираем созданный контейнер, чтобы не висел в "created"
         '|| { if [ -s "$RUN_DIR/container.id" ]; then '
         'sudo docker rm -f "$(cat "$RUN_DIR/container.id")" >/dev/null 2>&1; fi; fail run; }',
@@ -986,6 +992,8 @@ def build_deploy_script(
         # контейнер держит tail -f: живой контейнер еще не значит живой VPN
         "sudo docker exec \"$C\" sh -c 'pidof openvpn >/dev/null && pidof ck-server >/dev/null' || "
         '{ sudo docker logs "$C" 2>&1 | tail -20; fail "openvpn or cloak is not running"; }',
+        # после проверки: неудачная смена порта не оставляет новый порт открытым
+        "ac_open tcp",
         "ac_done",
         # прежний порт больше никто не слушает
         *([firewall.close_replaced_port("$DPORT", "$PORT", "tcp")] if new_port else []),

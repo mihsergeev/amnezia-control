@@ -160,6 +160,10 @@ async def get_server(server_id: int, _: CurrentUser, session: SessionDep) -> Ser
     return await _get_or_404(server_id, session)
 
 
+_NOT_NULL = {"name", "host", "ssh_port", "ssh_user", "note", "group_name",
+             "torrent_block", "torrent_autopause", "alerts_enabled"}
+
+
 @router.patch("/{server_id}", response_model=ServerOut)
 @bulk_issue_state.guard()
 @ssh_access.serialized
@@ -168,7 +172,13 @@ async def update_server(
     server_id: int, body: ServerUpdate, user: CurrentUser, session: SessionDep, request: Request
 ) -> Server:
     server = await _get_or_404(server_id, session)
-    changes = body.model_dump(exclude_unset=True)
+    # None в этих полях - "не менять": колонки без NULL
+    changes = {field: value for field, value in body.model_dump(exclude_unset=True).items()
+               if value is not None or field not in _NOT_NULL}
+    # куда панель ходит и какой адрес получают клиенты: смена должна быть видна в журнале
+    moved = "; ".join(f"{field}: {getattr(server, field) or '-'} -> {changes[field] or '-'}"
+                      for field in ("host", "ssh_port", "ssh_user", "client_endpoint")
+                      if field in changes and changes[field] != getattr(server, field))
     await ssh_access.require_idle(session, server.id)
     # A normal metadata save never edits live authorization or rewrites a route.
     if any(field in changes and changes[field] != getattr(server, field) for field in ssh_access.ACCESS_FIELDS):
@@ -193,10 +203,6 @@ async def update_server(
             await cascade_alias.set_name(session, server, manual_exit_name)
         except ValueError as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-    # None в булевых настройках - "не менять", колонка без NULL
-    for field in ("torrent_block", "torrent_autopause", "alerts_enabled"):
-        if field in changes and changes[field] is None:
-            changes.pop(field)
     block_changed = (
         "torrent_block" in changes and changes["torrent_block"] != server.torrent_block
     )
@@ -266,6 +272,8 @@ async def update_server(
         )
     await session.commit()
     await session.refresh(server)
+    if moved:
+        await audit.record(session, user.username, "server_update", server.name, moved)
     if manual_exit_name is not None:
         await audit.record(session, user.username, "cascade_peer_name", server.name, manual_exit_name.strip())
     if torrent_changed:

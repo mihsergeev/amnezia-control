@@ -593,8 +593,8 @@ case "$1" in
   # later settings edit. Never resolve that archive using only its old token.
   cmp -s "$T/candidate.conf" "$D/awg0.conf"
   readback {port} {address}
-  [ "$(state)" != committed ] || exit 0
-  mark committed
+  # a repeated finalize completes the cleanup an interrupted one has left
+  [ "$(state)" = committed ] || mark committed
   systemctl stop "$WATCH.timer" >/dev/null 2>&1 || true
   docker rm "$OLD" >/dev/null 2>&1 || true
   OLD_PORT=$(cat "$T/old-port" 2>/dev/null || true)

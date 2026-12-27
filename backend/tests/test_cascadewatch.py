@@ -565,3 +565,48 @@ async def test_working_gateway_after_a_failed_reinstall_is_watched_again(factory
     await state("error", {})
     await cascadewatch.watch_once(factory, settings, now=NOW, check=_check(OK))
     assert await status() == "error"
+
+
+@pytest.mark.parametrize("owner,status", [("a" * 32, "ready"), ("b" * 32, "error"), ("", "error")])
+async def test_only_the_own_gateway_brings_a_failed_cascade_back(factory, owner, status):
+    async with factory() as s:
+        c = await s.get(Cascade, 1)
+        c.status, c.result = "error", json.dumps({"failed_phase": "entry"})
+        c.params = json.dumps({"runtime_layout": 2, "runtime_owner": "a" * 32})
+        await s.commit()
+    await cascadewatch.watch_once(factory, config.get_settings(), check=_check(OK + f"CASCADE_OWNER={owner}\n"))
+    async with factory() as s:
+        assert (await s.get(Cascade, 1)).status == status
+
+
+async def test_install_cut_by_a_restart_stays_under_watch(factory):
+    async with factory() as s:
+        (await s.get(Cascade, 1)).status = "installing"
+        await s.commit()
+    await cascadewatch.settle_interrupted(factory)
+    async with factory() as s:
+        c = await s.get(Cascade, 1)
+        assert c.status == "error" and json.loads(c.result)["failed_phase"]
+    await cascadewatch.watch_once(factory, config.get_settings(), check=_check(OK))
+    async with factory() as s:
+        assert (await s.get(Cascade, 1)).status == "ready"
+
+
+async def test_hanging_check_is_a_failure_of_the_cascade(factory, sent):
+    import asyncssh
+
+    hang = asyncssh.TimeoutError(None, "check", None, None, None, None, "", "")
+    now = datetime.now(timezone.utc)
+    for at in (now, now + timedelta(hours=1)):
+        await cascadewatch.watch_once(factory, config.get_settings(), now=at, check=_check(hang))
+    assert (await _health(factory))["reason"] == "проверка каскада на входе не завершается вовремя"
+    assert len(sent) == 1
+
+
+def test_another_protocol_past_the_gateway_is_a_leak():
+    direct = cascade.parse_kv(OK)["direct"]
+    kv = cascade.parse_kv(OK + f"CASCADE_OTHERS=198.51.100.3 {direct}\n")
+    assert cascade.health("gre", kv, cascade.check_result(kv)) == (
+        False, "часть протоколов выходит в интернет мимо выхода")
+    kv = cascade.parse_kv(OK + "CASCADE_OTHERS=198.51.100.3\n")
+    assert cascade.health("gre", kv, cascade.check_result(kv)) == (True, "")

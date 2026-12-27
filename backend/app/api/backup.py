@@ -1,5 +1,6 @@
 """Скачивание резервной копии панели: дамп БД (JSON) + data-каталог (SSH-ключ)."""
 
+import asyncio
 import gzip
 import io
 import json
@@ -19,7 +20,7 @@ from sqlalchemy import DateTime, Integer, delete, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app import (
-    alerts, apikeys, audit, backup_files, bulk_issue_state, cascadejob, geo_vet, remembered_sessions,
+    alerts, apikeys, audit, backup_files, bulk_issue_state, cascadejob, expiry, geo_vet, remembered_sessions,
     settings_store, ssh_access, ssh_archives, sshops, stepup, trusted_devices,
 )
 from app.clientip import client_ip
@@ -71,6 +72,7 @@ _MAX_RESTORE_MEMBERS = 5000
 # Лимит - на все заголовки архива вместе: настоящему бэкапу хватает ~1.5 КБ на
 # файл даже с длинными именами.
 _MAX_TAR_HEADERS = 16 * 1024 * 1024
+_TOO_BIG = "архив в распакованном виде слишком большой для бэкапа панели"
 
 # ВСЕ таблицы БД (нет FK, но держим осмысленный порядок: зависимые после
 # servers). Раньше сюда не входили client_limits (сроки авто-отзыва),
@@ -261,7 +263,7 @@ class _BoundedReads:
     def read(self, size: int = -1) -> bytes:
         if self.limit is not None:
             if size is None or size < 0 or size > self.limit:
-                raise HTTPException(413, "архив в распакованном виде слишком большой для бэкапа панели")
+                raise HTTPException(413, _TOO_BIG)
             self.limit -= size
         return self.raw.read(size)
 
@@ -273,9 +275,15 @@ class _BoundedReads:
 
 
 def _open_restore_archive(body: bytes) -> tarfile.TarFile:
-    stream = _BoundedReads(gzip.GzipFile(fileobj=io.BytesIO(body)), _MAX_TAR_HEADERS)
+    raw = gzip.GzipFile(fileobj=io.BytesIO(body))
+    stream = _BoundedReads(raw, _MAX_TAR_HEADERS)
     tar = tarfile.open(fileobj=stream, mode="r:")
     _check_unpacked_size(tar)
+    # tarfile stops at the end-of-archive block, and the gzip checksum comes after
+    # it: without reading to the end a flipped bit in a client key goes unnoticed.
+    while raw.read(1024 * 1024):
+        if raw.tell() > _MAX_RESTORE_UNPACKED + _MAX_TAR_HEADERS:
+            raise HTTPException(413, _TOO_BIG)
     stream.limit = None
     return tar
 
@@ -288,7 +296,7 @@ def _check_unpacked_size(tar: tarfile.TarFile) -> None:
         count += 1
         total += max(member.size, 0)
         if count > _MAX_RESTORE_MEMBERS or total > _MAX_RESTORE_UNPACKED:
-            raise HTTPException(413, "архив в распакованном виде слишком большой для бэкапа панели")
+            raise HTTPException(413, _TOO_BIG)
 
 
 def verify_archive(archive: bytes) -> list[str]:
@@ -296,8 +304,10 @@ def verify_archive(archive: bytes) -> list[str]:
     сходится с манифестом (ловит обрыв записи/битый файл), а критичные данные —
     админ и приватный ssh-ключ панели — на месте. Возвращает список проблем;
     пустой список = бэкап целый и восстановимый."""
+    if len(archive) > _MAX_RESTORE_BYTES:
+        return [_TOO_BIG]
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        with _open_restore_archive(archive) as tar:
             names = set(tar.getnames())
             mf = tar.extractfile("MANIFEST.json")
             dbf = tar.extractfile("db.json")
@@ -305,7 +315,9 @@ def verify_archive(archive: bytes) -> list[str]:
                 return ["в архиве нет MANIFEST.json или db.json"]
             manifest = json.loads(mf.read())
             dump = json.loads(dbf.read())
-    except (tarfile.TarError, OSError, KeyError, json.JSONDecodeError, ValueError) as exc:
+    except HTTPException as exc:  # the same limits as in a restore
+        return [str(exc.detail)]
+    except (tarfile.TarError, OSError, EOFError, zlib.error, KeyError, ValueError) as exc:
         return [f"архив не открывается/не парсится: {exc}"]
 
     errors: list[str] = []
@@ -376,6 +388,18 @@ async def _build_archive(
     return buf.getvalue()
 
 
+async def build_restorable(session, settings) -> bytes:
+    """Traffic history grows past what a restore accepts on a panel with hundreds
+    of clients. Such an archive is useless, so it is made again without history."""
+    archive = await _build_archive(
+        session, settings.data_dir, settings.version, settings.backup_include_traffic
+    )
+    if settings.backup_include_traffic and _TOO_BIG in await asyncio.to_thread(verify_archive, archive):
+        log.warning("backup with traffic history is too big to restore, made without the history")
+        archive = await _build_archive(session, settings.data_dir, settings.version, False)
+    return archive
+
+
 async def _confirm(user, password: str, request: Request, session, what: str) -> None:
     """Повторный ввод пароля перед выдачей или заменой всей панели. В бэкапе
     SSH-ключ ко всем нодам, секрет 2FA и приватные ключи клиентов: по одному
@@ -403,9 +427,7 @@ async def download_backup(
 ) -> Response:
     await _confirm(user, body.password, request, session, "backup_download")
     settings = get_settings()
-    archive = await _build_archive(
-        session, settings.data_dir, settings.version, settings.backup_include_traffic
-    )
+    archive = await build_restorable(session, settings)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     filename = f"acontrol-backup-{stamp}.tar.gz"
     await _announce(
@@ -579,9 +601,7 @@ async def backup_now(user: CurrentUser, session: SessionDep) -> dict:
 
     settings = get_settings()
     d = autobackup.ensure_backups_dir(settings.data_dir)
-    archive = await _build_archive(
-        session, settings.data_dir, settings.version, settings.backup_include_traffic
-    )
+    archive = await build_restorable(session, settings)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     path, problems = autobackup.save_checked(d, f"acontrol-backup-{stamp}.tar.gz", archive)
     if problems:
@@ -807,6 +827,16 @@ async def restore_backup(
     # Сессии и доверие привязаны к состоянию панели до восстановления.
     await session.execute(delete(RememberedSession))
     await session.execute(delete(TrustedDevice))
+    # The history stays only with a server that is the same node as before: after a
+    # restore an ID can belong to another node, and its graphs and the "clients
+    # gone" alert would use foreign numbers.
+    if Server in present:
+        live_hosts = dict((await session.execute(select(Server.id, Server.host))).all())
+        same = [row["id"] for row in prepared[Server.__tablename__]
+                if "id" in row and live_hosts.get(row["id"], "") == row.get("host")]
+        for model in (TrafficSample, ClientTrafficSample):
+            if model not in present:
+                await session.execute(delete(model).where(model.server_id.not_in(same)))
     restored: dict[str, int] = {}
     for model in reversed(present):
         await session.execute(delete(model))
@@ -830,6 +860,16 @@ async def restore_backup(
     # (На SQLite не нужно; таблицы с натуральным PK — server_status/app_settings/
     # node_metrics — пропускаем, у них нет sequence на id.)
     await _reset_sequences(session, present)
+    expired = 0
+    if ClientLimit in present:
+        # An expiry from the archive may be older than the one the owner has set
+        # since. See expiry.RESTORE_HOLD.
+        restored_at = datetime.now(timezone.utc)
+        await session.execute(delete(AppSetting).where(AppSetting.key == expiry.RESTORED_KEY))
+        await session.execute(insert(AppSetting).values(
+            key=expiry.RESTORED_KEY, value=restored_at.isoformat()))
+        expired = sum(1 for row in prepared[ClientLimit.__tablename__]
+                      if row.get("expires_at") and alerts._aware(row["expires_at"]) < restored_at)
     if retired_keys:
         await session.execute(insert(ApiKey), retired_keys)
     if ApiKey in present:
@@ -854,6 +894,8 @@ async def restore_backup(
         except Exception:  # noqa: BLE001
             log.warning("restore alert to the previous channels failed", exc_info=True)
     out: dict = {"restored": restored}
+    if expired:
+        out["expired_held"] = {"clients": expired, "days": expiry.RESTORE_HOLD.days}
     if ssh_requires_prepare:
         out["ssh_requires_check"] = ssh_requires_prepare
     # все старые токены отозваны версией; тому, кто восстанавливал (он только

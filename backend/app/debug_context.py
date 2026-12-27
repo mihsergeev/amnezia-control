@@ -1,11 +1,15 @@
 """Support diagnostics contain categories, never request/response or SSH payloads."""
 
+import json
 import secrets
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy.exc import DBAPIError
 from starlette.exceptions import HTTPException
 from starlette.concurrency import run_in_threadpool
 
@@ -113,6 +117,25 @@ async def diagnostic_http_exception(request, exc: HTTPException):
                text=exc.detail if isinstance(exc.detail, str) else None, exc=exc, stage="request")
         ctx.failed = True
     return await http_exception_handler(request, exc)
+
+
+async def validation_exception(request, exc: RequestValidationError):
+    """422 without the submitted value: it can be a secret, and NaN or a lone
+    surrogate in it cannot be serialized at all."""
+    errors = [{"loc": error["loc"], "msg": error["msg"], "type": error["type"]} for error in exc.errors()]
+    body = json.dumps({"detail": errors}, ensure_ascii=True)
+    return Response(body, status_code=422, media_type="application/json")
+
+
+async def database_exception(request, exc: DBAPIError):
+    """A value PostgreSQL cannot store (an id over int32, NUL in a string) is an
+    error of the request. Everything else stays an error of the panel."""
+    cause = exc.orig
+    while cause is not None:
+        if str(getattr(cause, "sqlstate", None) or "").startswith("22") or type(cause).__name__ == "DataError":
+            return JSONResponse({"detail": "Недопустимое значение в запросе"}, status_code=422)
+        cause = cause.__cause__
+    raise exc
 
 
 class DiagnosticMiddleware:
