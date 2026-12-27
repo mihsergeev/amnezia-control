@@ -1,4 +1,7 @@
 import json
+import os
+import shutil
+import subprocess
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -610,3 +613,45 @@ def test_another_protocol_past_the_gateway_is_a_leak():
         False, "часть протоколов выходит в интернет мимо выхода")
     kv = cascade.parse_kv(OK + "CASCADE_OTHERS=198.51.100.3\n")
     assert cascade.health("gre", kv, cascade.check_result(kv)) == (True, "")
+
+
+def test_foreign_containers_are_not_checked_for_a_bypass():
+    import re
+
+    text = "\n".join(cascade._other_clients("example.com"))
+    names = re.compile(re.search(r"grep -E '([^']+)'", text)[1])
+    for name in ("amnezia-awg", "amnezia-awg3", "amnezia-xray", "amnezia-openvpn-cloak", "acontrol-wireguard"):
+        assert names.search(name), name
+    for name in ("amnezia-control-backend-1", "amnezia-wg-easy", "amnezia-dns", "acontrol-cascade"):
+        assert not names.search(name), name
+    assert '{{if ne .HostConfig.NetworkMode "host"}}' in text
+
+
+async def test_watch_starts_after_an_error_on_the_first_step(monkeypatch):
+    import asyncio
+
+    async def broken(factory):
+        raise OSError("synthetic")
+
+    async def once(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(cascadewatch, "settle_interrupted", broken)
+    monkeypatch.setattr(cascadewatch, "START_DELAY", 0)
+    monkeypatch.setattr(cascadewatch, "watch_once", once)
+    with pytest.raises(asyncio.CancelledError):
+        await cascadewatch.cascade_watch_loop(None, config.get_settings())
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="needs bash")
+def test_addresses_of_other_containers_do_not_stick_together():
+    fakes = """sudo() { [ "$1" != -n ] || shift; "$@"; }
+docker() { case "$1" in ps) printf 'amnezia-xray\\namnezia-awg3\\nacontrol-wireguard\\n' ;; *) echo 7 ;; esac; }
+nsenter() { printf 198.51.100.7; sleep 0.3; }
+timeout() { shift; "$@"; }
+getent() { echo '192.0.2.1 STREAM'; }
+C=amnezia-awg2
+"""
+    result = subprocess.run(["bash", "-s"], input=fakes + "\n".join(cascade._other_clients("example.com")) + "\nwait\n",
+                            capture_output=True, text=True, timeout=20)
+    assert result.stdout.strip() == "CASCADE_OTHERS=" + " ".join(["198.51.100.7"] * 3), result.stderr

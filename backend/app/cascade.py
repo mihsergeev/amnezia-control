@@ -1321,17 +1321,21 @@ def _client_container_select(docker: str = "sudo docker") -> list[str]:
 
 def _other_clients(host: str) -> list[str]:
     """Addresses the other VPN containers of the entry have on the internet: one of
-    them in a network of its own can bypass the gateway while the first one works."""
+    them in a network of its own can bypass the gateway while the first one works.
+    Only containers of the protocols: other software may have names like amnezia-*
+    and go out directly on purpose."""
     from app import native_deploy
     native = "|".join(spec.container for spec in native_deploy.SPECS.values())
     return [
         "{ OTHER=$(for N in $(sudo docker ps --format '{{.Names}}' 2>/dev/null | "
-        f"grep -iE '^(amnezia.*|{native})$' | grep -vx amnezia-dns | grep -vxF -- \"$C\" | head -8); do",
-        "  { Q=$(sudo docker container inspect -f '{{.State.Pid}}' \"$N\" 2>/dev/null)",
+        f"grep -E '^(amnezia-(awg[0-9]*|xray|openvpn|openvpn-cloak|wireguard|shadowsocks)|{native})$' | "
+        "grep -vxF -- \"$C\" | head -8); do",
+        "  { Q=$(sudo docker container inspect -f '{{if ne .HostConfig.NetworkMode \"host\"}}{{.State.Pid}}{{end}}' \"$N\" 2>/dev/null)",
         '    [ -n "$Q" ] && [ "$Q" != 0 ] || exit 0',
         f"    A=$(timeout 3s getent ahostsv4 {host} | awk 'NR == 1 {{print $1}}'); [ -n \"$A\" ] || exit 0",
-        "    sudo -n nsenter -t \"$Q\" -n curl -4 -fsS -m 10 --noproxy '*' "
-        f"--resolve \"{host}:443:$A\" https://{host} 2>/dev/null; echo; }} &",
+        # one write per address: the answers come in parallel and must not stick together
+        "    IP=$(sudo -n nsenter -t \"$Q\" -n curl -4 -fsS -m 10 --noproxy '*' "
+        f"--resolve \"{host}:443:$A\" https://{host} 2>/dev/null); echo \"$IP\"; }} &",
         "done; wait)",
         "echo \"CASCADE_OTHERS=$(echo $OTHER | tr -cd '0-9. ')\"; } &",
     ]

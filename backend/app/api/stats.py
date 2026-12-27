@@ -282,9 +282,10 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
     sums = (
         func.sum(TrafficSample.rx_delta).label("rx_delta"),
         func.sum(TrafficSample.tx_delta).label("tx_delta"),
-        # У первого снимка после старта панели прироста нет. Бакет все равно
-        # считаем по остальным: разность сумм ушла бы в ноль при любом сбросе
-        # счетчика. По-старому - только там, где прироста нет совсем
+        # У первого снимка после старта панели прироста нет. Такой бакет считаем
+        # и по остальным снимкам, и разностью сумм: первое теряет промежуток
+        # вокруг рестарта, второе - все при сбросе счетчика. Верно большее
+        (func.count(TrafficSample.rx_delta) == func.count()).label("complete"),
     )
     last = (TrafficSample.rx_total, TrafficSample.tx_total, TrafficSample.clients_online)
     if dialect == "sqlite":
@@ -307,7 +308,7 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
         )
         query = (
             select(TrafficSample.server_id, TrafficSample.ts, *last,
-                   grp.c.rx_delta, grp.c.tx_delta)
+                   grp.c.rx_delta, grp.c.tx_delta, grp.c.complete)
             .join(grp, and_(TrafficSample.server_id == grp.c.sid,
                             TrafficSample.ts == grp.c.last_ts))
             .order_by(TrafficSample.ts)
@@ -318,6 +319,7 @@ async def _history_rows(session, start, end, server_id, step: int) -> list:
             clients_online=r.clients_online,
             rx_delta=int(r.rx_delta) if r.rx_delta is not None else None,
             tx_delta=int(r.tx_delta) if r.tx_delta is not None else None,
+            complete=bool(r.complete),
         )
         for r in (await session.execute(query)).all()
     ]

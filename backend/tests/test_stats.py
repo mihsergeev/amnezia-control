@@ -168,3 +168,16 @@ def test_naive_sqlite_ts_is_utc() -> None:
     assert stats_calc.aggregate_history([naive], 300)[0]["ts"] == t0.isoformat()
     c = SimpleNamespace(ts=t0.replace(tzinfo=None), rx=1, tx=1)
     assert stats_calc.aggregate_client_history([c], 300)[0]["ts"] == t0.isoformat()
+
+
+def test_bucket_with_a_panel_restart_keeps_its_traffic():
+    def smp(minute, total, delta, complete):
+        return SimpleNamespace(server_id=1, ts=datetime(2026, 12, 27, 10, minute, tzinfo=timezone.utc), rx_total=total,
+                               tx_total=0, clients_online=1, rx_delta=delta, tx_delta=0, complete=complete)
+
+    def traffic(total, delta, complete=False):
+        return stats_calc.aggregate_history([smp(0, 1000, 0, True), smp(30, total, delta, complete)], 1800)[-1]["throughput"]
+
+    assert traffic(1600, 500) == 600  # one increment was lost with the restart
+    assert traffic(300, 500) == 500  # a counter was reset
+    assert traffic(1600, 500, True) == 500

@@ -21,7 +21,7 @@ All notable changes to Amnezia Control are documented here. The format is based 
 - A restore keeps traffic history only for servers that are still the same nodes, and a damaged archive is noticed even if the damage is after the data.
 - A backup with traffic history that is too big to restore is made again without the history.
 - Two devices on one OpenVPN profile no longer inflate the traffic of the panel.
-- Traffic charts count the data transferred between a panel restart and a counter reset.
+- Traffic charts no longer lose the traffic of an interval in which both a panel restart and a counter reset happened.
 - A cascade interrupted by a panel restart is monitored again, a hanging check is reported as a failure, and the watcher does not take a gateway installed by another panel for its own.
 - Forced removal of a cascade cleans the exit when the connection to the entry is lost halfway.
 - A failed gateway service on the entry starts again without a reboot. An interrupted update of the geo databases does not leave files behind.

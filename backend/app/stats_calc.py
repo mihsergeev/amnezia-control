@@ -98,7 +98,7 @@ def aggregate_client_history(samples: list, interval: int) -> list[dict]:
 
 
 def _bucketize(samples: list, step: int) -> dict[int, dict[int, tuple]]:
-    """bucket -> {server_id: (rx, tx, online, ts, rx_delta, tx_delta)};
+    """bucket -> {server_id: (rx, tx, online, ts, rx_delta, tx_delta, complete)};
     последний снимок в бакете побеждает. rx_delta/tx_delta - прирост за бакет
     по клиентам (строки из SQL-бакетизации), None - считать разностью rx_total."""
     buckets: dict[int, dict[int, tuple]] = defaultdict(dict)
@@ -108,6 +108,7 @@ def _bucketize(samples: list, step: int) -> dict[int, dict[int, tuple]]:
         buckets[bucket][s.server_id] = (
             s.rx_total, s.tx_total, s.clients_online, ts,
             getattr(s, "rx_delta", None), getattr(s, "tx_delta", None),
+            getattr(s, "complete", True),
         )
     return buckets
 
@@ -137,7 +138,7 @@ def aggregate_history(samples: list, interval: int) -> list[dict]:
     for bucket in sorted(buckets):
         rx_sum = tx_sum = online = rx_delta = tx_delta = 0
         rx_rate = tx_rate = 0.0
-        for sid, (rx, tx, on, ts, brx, btx) in buckets[bucket].items():
+        for sid, (rx, tx, on, ts, brx, btx, complete) in buckets[bucket].items():
             rx_sum += rx
             tx_sum += tx
             online += on
@@ -146,6 +147,8 @@ def aggregate_history(samples: list, interval: int) -> list[dict]:
                 elapsed = max(1.0, ts - pts)
                 if brx is not None and btx is not None:
                     drx, dtx = max(0, brx), max(0, btx)
+                    if not complete:  # a sample without its increment is in the bucket
+                        drx, dtx = max(drx, rx - prx), max(dtx, tx - ptx)
                 else:
                     drx = max(0, rx - prx)
                     dtx = max(0, tx - ptx)

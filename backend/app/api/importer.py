@@ -117,9 +117,9 @@ async def _add_server(
     )
 
 
-async def _record(session: SessionDep, user, result: ImportResult) -> None:
+async def _record(session: SessionDep, username: str, result: ImportResult) -> None:
     if result.ok:
-        await audit.record(session, user.username, "server_import", result.name, result.host)
+        await audit.record(session, username, "server_import", result.name, result.host)
 
 
 @router.post("/amnezia/preview", response_model=ImportPreview)
@@ -192,6 +192,7 @@ async def import_amnezia(
 ) -> ImportResponse:
     results: list[ImportResult] = []
     confirmed = _confirmed(body.host_keys)
+    username = user.username  # a rollback in the loop expires the object
     for link_no, link in enumerate(body.links, start=1):
         link = link.strip()
         if not link:
@@ -204,7 +205,7 @@ async def import_amnezia(
             )
             continue
         results.append(await _import_spec(session, spec, confirmed))
-        await _record(session, user, results[-1])
+        await _record(session, username, results[-1])
     return ImportResponse(results=results)
 
 
@@ -220,7 +221,8 @@ async def import_bulk(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     results = []
     confirmed = _confirmed(body.host_keys)
+    username = user.username  # a rollback in the loop expires the object
     for spec in specs:
         results.append(await _import_spec(session, spec, confirmed))
-        await _record(session, user, results[-1])
+        await _record(session, username, results[-1])
     return ImportResponse(results=results)

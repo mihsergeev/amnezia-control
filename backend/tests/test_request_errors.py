@@ -93,23 +93,24 @@ async def test_protocol_removal_checks_the_code_before_the_queue(client, auth_he
     assert r.status_code == 200 and order == ["verify", "node"]
 
 
-async def test_one_bad_server_does_not_stop_the_import(session_factory, monkeypatch):
-    from app.amnezia_import import ServerSpec
+async def test_one_bad_server_does_not_stop_the_import(client, auth_headers, session_factory, monkeypatch):
     from app.api import importer
 
     add = importer._add_server
 
     async def flaky(session, spec, confirmed):
         if spec.host == "203.0.113.2":
+            await session.scalar(select(Server))
             raise DBAPIError("insert", {}, Exception("x"))
         return await add(session, spec, confirmed)
 
     monkeypatch.setattr(importer, "_add_server", flaky)
+    text = "\n".join(f"203.0.113.{n}:22 root" for n in (1, 2, 3, 4))
+    r = await client.post("/api/import/bulk", json={"text": text}, headers=auth_headers)
+    assert r.status_code == 200 and [x["ok"] for x in r.json()["results"]] == [True, False, True, True]
     async with session_factory() as session:
-        results = [await importer._import_spec(session, ServerSpec(host=f"203.0.113.{n}", name=str(n)), {})
-                   for n in (1, 2, 3)]
-        assert [r.ok for r in results] == [True, False, True]
-        assert sorted(await session.scalars(select(Server.host))) == ["203.0.113.1", "203.0.113.3"]
+        assert sorted(await session.scalars(select(Server.host))) == ["203.0.113.1", "203.0.113.3", "203.0.113.4"]
+        assert len(list(await session.scalars(select(AuditLog).where(AuditLog.action == "server_import")))) == 3
 
 
 def test_name_from_a_link_is_storable():

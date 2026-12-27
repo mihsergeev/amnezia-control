@@ -274,7 +274,10 @@ async def settle_interrupted(session_factory) -> None:
 
 
 async def cascade_watch_loop(session_factory, settings: Settings) -> None:
-    await settle_interrupted(session_factory)
+    try:
+        await settle_interrupted(session_factory)
+    except Exception:  # noqa: BLE001 - the watch below must start anyway
+        log.exception("прерванные установки каскадов не разобраны")
     if settings.cascade_down_minutes < 0:
         log.info("проверка каскадов выключена (cascade_down_minutes < 0)")
         return
