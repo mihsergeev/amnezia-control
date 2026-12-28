@@ -122,6 +122,9 @@ def gre_key(value):
 def bind_receiver(config,port):
     config['routing']['rules'][0]['port']=str(port)
     config['outbounds'][1]['settings']['finalRules'][0]['port']=str(port)
+def now_ns():  # Python 3.6 has no monotonic_ns
+    return time.monotonic_ns() if hasattr(time,'monotonic_ns') else int(time.monotonic()*1e9)
+
 def receive(listener,token,total):
     stage='accept'; outcome='ok'; count=0; elapsed=None
     try:
@@ -133,11 +136,11 @@ def receive(listener,token,total):
             if exact(conn,len(token))!=token: raise OSError('invalid measurement token')
             conn.sendall(b'READY')
             stage='receive'
-            begin=time.monotonic_ns(); digest=hashlib.sha256()
+            begin=now_ns(); digest=hashlib.sha256()
             interrupted=False
             try:
                 while count<total:
-                    if time.monotonic_ns()-begin>=TRANSFER_WINDOW_NS:
+                    if now_ns()-begin>=TRANSFER_WINDOW_NS:
                         outcome='transfer_window_elapsed'
                         break
                     part=conn.recv(min(262144,total-count))
@@ -147,7 +150,7 @@ def receive(listener,token,total):
             except (OSError, WorkerStopped) as exc:
                 interrupted = isinstance(exc, WorkerStopped)
                 outcome = socket_outcome(exc)
-            elapsed=(time.monotonic_ns()-begin)/1e9
+            elapsed=(now_ns()-begin)/1e9
             if not interrupted:
                 # A failed acknowledgement must preserve the bytes read on exit.
                 try:
@@ -178,9 +181,9 @@ def send(host,port,token,total,interface=None,own=None):
             if exact(conn,5)!=b'READY': raise OSError('receiver not ready')
             block=os.urandom(65536)
             stage='send'
-            start=time.monotonic_ns()
+            start=now_ns()
             while count<total:
-                if time.monotonic_ns()-start>=TRANSFER_WINDOW_NS:
+                if now_ns()-start>=TRANSFER_WINDOW_NS:
                     outcome='transfer_window_elapsed'
                     break
                 part=block[:min(len(block),total-count)]
@@ -209,7 +212,7 @@ def send(host,port,token,total,interface=None,own=None):
     except (OSError,ValueError,KeyError,TypeError,WorkerStopped) as exc:
         if outcome == 'ok':
             outcome = socket_outcome(exc)
-    return {'bytes':received,'sent':count,'secs':(time.monotonic_ns()-start)/1e9 if start is not None else None,
+    return {'bytes':received,'sent':count,'secs':(now_ns()-start)/1e9 if start is not None else None,
             'receiver_secs':receiver_secs,'digest_matches':matched,'connected':connected,'stage':stage,'outcome':outcome}
 
 def main():
@@ -309,7 +312,8 @@ def main():
             for path in directory.iterdir():
                 if path.name not in ('link.conf','config.json','link-owner.json','link-owner.json.tmp') or not path.is_file() or path.is_symlink():
                     good=False; continue
-                path.unlink(missing_ok=True)
+                try: path.unlink()
+                except FileNotFoundError: pass
             directory.rmdir()
         except FileNotFoundError: pass
         except OSError: good=False
@@ -568,10 +572,10 @@ def locked_prepare(config):
             # Only containers carrying this invocation's random label are ours.
             try:
                 containers=subprocess.run(['docker','ps','-aq','--filter','label='+label],
-                                          capture_output=True,check=True,timeout=5).stdout.split()
+                                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=5).stdout.split()
                 if containers:
                     subprocess.run(['docker','rm','-f',*(item.decode() for item in containers)],
-                                   capture_output=True,check=True,timeout=5)
+                                   stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=5)
             except (subprocess.SubprocessError,OSError):
                 status=4
         if build:

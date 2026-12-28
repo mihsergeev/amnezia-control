@@ -14,7 +14,7 @@ PROBE_PY = r'''
 import ipaddress,json,subprocess,time
 
 def run(args):
-    p=subprocess.run(args,capture_output=True,text=True,timeout=3)
+    p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,timeout=3)
     if p.returncode: raise ValueError('unavailable')
     return p.stdout
 

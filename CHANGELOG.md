@@ -16,6 +16,9 @@ All notable changes to Amnezia Control are documented here. The format is based 
 - A connection lost halfway through sampling no longer looks like a node without protocols.
 - A command on a node can return at most 32 MB. A broken or compromised node could exhaust the memory of the panel.
 - A DNS failure no longer makes the own address of a server look like the exit of a tunnel.
+- Cascades: `firewall-cmd --reload` on an entry with direct rules or `FirewallBackend=iptables`, and a restart of firewalld, no longer let clients out past the cascade until the rules are restored. On entries with firewalld the same ban is repeated in an nftables table of its own. The scripts on the entries are updated automatically.
+- Cascades can be installed and checked on nodes with Python 3.6 (RHEL 8 and its clones).
+- The routes of a cascade are read from nodes with Python 3.7-3.10 as well.
 - Installation scripts left by earlier versions are also deleted on nodes where `~/.acontrol` is a symlink.
 
 ## [0.84.117] - 2026-12-28

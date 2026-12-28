@@ -51,14 +51,14 @@ if base.exists():
  owned=True
 for name in ('acontrol-cascade','acontrol-cascade-awg','acontrol-cascade-exit','xray-cascade'):
  if not shutil.which('docker'):continue
- r=subprocess.run(['docker','container','inspect',name],capture_output=True,timeout=10)
+ r=subprocess.run(['docker','container','inspect',name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
  if r.returncode==0:
   labels=json.loads(r.stdout)[0]['Config'].get('Labels') or {}
   if name in ('xray-cascade','acontrol-cascade-exit') or not owned or labels.get('org.amnezia.control.owner')!=expected['owner']:sys.exit(73)
   if name=='acontrol-cascade-awg' and expected['transport']!='awg':sys.exit(73)
  elif b'No such object:' not in r.stderr and b'No such container:' not in r.stderr:sys.exit(73)
 for name in ('acgre','acawg'):
- r=subprocess.run(['ip','-j','-d','link','show','dev',name],capture_output=True)
+ r=subprocess.run(['ip','-j','-d','link','show','dev',name],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
  if r.returncode==0:
   if not owned:sys.exit(73)
   if name=='acawg' and expected['transport']!='awg':sys.exit(73)
@@ -156,7 +156,7 @@ if base.exists():
 allowed=sys.argv[3] if expected['transport']=='awg' else sys.argv[4] if expected['transport']=='vless' else ''
 for name in sys.argv[3:5]:
  if not shutil.which('docker'):continue
- r=subprocess.run(['docker','container','inspect',name],capture_output=True,timeout=10)
+ r=subprocess.run(['docker','container','inspect',name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
  if r.returncode==0:
   labels=json.loads(r.stdout)[0]['Config'].get('Labels') or {}
   if name!=allowed or not owned or labels.get('org.amnezia.control.owner')!=expected['owner']:sys.exit(73)

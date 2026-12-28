@@ -57,7 +57,7 @@ DEADLINE=time.monotonic()+2.5
 def run(args):
     remaining=DEADLINE-time.monotonic()
     if remaining<=0: raise ValueError('budget')
-    p=subprocess.run(args,capture_output=True,text=True,timeout=min(1.25,remaining))
+    p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,universal_newlines=True,timeout=min(1.25,remaining))
     if p.returncode: raise ValueError('unavailable')
     return p.stdout
 

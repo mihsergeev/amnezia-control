@@ -28,7 +28,7 @@ container={deploy.CONTAINER_V3!r}
 mount_source={deploy.HOST_DIR_V3!r}
 
 def run(*args):
-    return subprocess.run(args, capture_output=True, text=True, timeout=6)
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=6)
 
 def properties():
     reply=run('systemctl','show',path.name,'-p','FragmentPath','-p','DropInPaths',
@@ -52,7 +52,7 @@ def replace(content,mode):
             os.fsync(file.fileno())
         os.replace(name,path)
     finally:
-        Path(name).unlink(missing_ok=True)
+        if os.path.exists(name): os.unlink(name)
 
 def read_unit():
     try:

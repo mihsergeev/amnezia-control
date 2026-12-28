@@ -1438,3 +1438,43 @@ def test_old_vless_exit_closes_its_firewalld_port():
     rule = "'rule family=ipv4 source address=203.0.113.10 port port=8443 protocol=tcp accept'"
     assert f"--permanent --remove-rich-rule={rule}" in script and f"firewall-cmd --remove-rich-rule={rule}" in script
     assert "firewall-cmd" not in cascade.ufw_cleanup("203.0.113.10", None)
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None, reason="needs sh")
+@pytest.mark.parametrize("firewalld, table, wanted", [
+    (False, None, False),  # no firewalld: nothing new on the node
+    (True, None, True),
+    (True, "acontrol docker0", True),  # the list of bridges has changed
+    (True, "acontrol docker0 br-aaaabbbbcccc", False),
+    (False, "acontrol docker0", True),
+])
+def test_clients_are_guarded_from_a_firewalld_reload(tmp_path, firewalld, table, wanted):
+    if table:
+        (tmp_path / "table").write_text(f'table inet acontrol_cascade {{ counter drop comment "{table}" }}\n')
+    fakes = f"""
+bridges() {{ echo docker0; echo br-aaaabbbbcccc; }}
+systemctl() {{ [ {int(firewalld)} = 1 ]; }}
+nft() {{
+  case "$1" in
+    list) cat "{tmp_path}/table" 2>/dev/null ;;
+    delete) rm "{tmp_path}/table" ;;
+    -f) cat > "{tmp_path}/table"; echo load >> "{tmp_path}/calls" ;;
+  esac
+}}
+"""
+    script = cascade._fill(cascade._TPROXY_SH)
+    script = script[:script.index('case "${1:-}" in')] + fakes
+
+    def run(body):
+        return subprocess.run(["sh", "-s"], input=script + body, capture_output=True, text=True)
+
+    assert run("nft_ok || nft_up; nft_ok").returncode == 0
+    assert (tmp_path / "calls").exists() is wanted
+    if wanted:
+        rules = (tmp_path / "table").read_text()
+        assert "iifname != { docker0, br-aaaabbbbcccc } accept" in rules
+        assert rules.index("10.0.0.0/8, 100.64.0.0/10") < rules.index("counter drop")
+    assert run("nft_preflight && nft_down && nft_down").returncode == 0
+    assert not (tmp_path / "table").exists()
+    (tmp_path / "table").write_text("table inet acontrol_cascade { chain x { } }\n")
+    assert run("nft_preflight").returncode == 1  # not ours: neither replaced nor deleted

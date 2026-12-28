@@ -142,7 +142,7 @@ pending = directory / '.routes-pending'
 mount = '/usr/local/etc/xray'
 docker = ['docker']
 def run(args, timeout=30):
-    return subprocess.run(docker + args, capture_output=True, check=True, timeout=timeout).stdout
+    return subprocess.run(docker + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout).stdout
 
 container, = json.loads(run(['inspect', '--type=container', gateway]))
 container_id = container['Id']
@@ -260,11 +260,11 @@ def update_script(directory: str, gateway: str, port: int, owner: str, routes: l
 
 
 _READ = r"""
-import datetime, json, pathlib, stat, subprocess, sys
+import calendar, json, pathlib, stat, subprocess, sys, time
 directory, gateway, owner = json.loads(sys.argv[1])
 directory = pathlib.Path(directory)
 result = subprocess.run(['docker', 'inspect', '--type=container', gateway],
-                        capture_output=True, check=True, timeout=15)
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=15)
 container, = json.loads(result.stdout)
 entrypoint = container['Config'].get('Entrypoint')
 cmd = container['Config'].get('Cmd')
@@ -288,7 +288,9 @@ if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_size > 1024 * 
     or (directory / '.routes-pending').exists()
     or sorted(item.name for item in directory.glob('*.json')) != ['config.json']):
     sys.exit(73)
-started = datetime.datetime.fromisoformat(container['State']['StartedAt'].replace('Z', '+00:00')).timestamp()
+# UTC with nanoseconds: fromisoformat refuses them before Python 3.11
+whole, _, fraction = container['State']['StartedAt'].rstrip('Z').partition('.')
+started = calendar.timegm(time.strptime(whole, '%Y-%m-%dT%H:%M:%S')) + float('0.' + (fraction or '0'))
 if meta.st_mtime > started:
     # A disk edit newer than the running process is not proof of a reload.
     sys.exit(73)

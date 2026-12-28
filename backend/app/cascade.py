@@ -113,7 +113,7 @@ TAG = "cascade"  # каталог деплоя на нодах ($HOME/.acontrol/
 TRANSPORTS = ("vless", "gre", "awg")
 # ревизия скриптов входа: проверка видит старую и обновляет их на месте
 # (upgrade_entry), без переустановки каскада
-SCRIPTS_REV = "16"
+SCRIPTS_REV = "17"
 
 # проверка канала: сколько отправляем со входа на выход и сколько ждем
 PROBE_BYTES = 20 * 1024 * 1024
@@ -295,6 +295,7 @@ MARK=@MARK@
 TABLE=@TABLE@
 CHAIN=ACONTROL_CASCADE
 CHAIN6=ACONTROL_CASCADE6
+NFT=acontrol_cascade
 # не трогаем локальные и служебные сети (в т.ч. docker) и адреса самой ноды
 SKIP="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
 SKIP6="fe80::/10 fc00::/7 ff00::/8"
@@ -319,6 +320,7 @@ bridges() {
 }
 
 up() {
+  nft_ok || nft_up
   modprobe xt_TPROXY 2>/dev/null || true
   policy_ok || policy || return 1
   ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1
@@ -364,6 +366,55 @@ v6_up() {
     ip6tables -w -t mangle -C FORWARD -i $IF ! -o $IF -j $CHAIN6 2>/dev/null ||
       ip6tables -w -t mangle -A FORWARD -i $IF ! -o $IF -j $CHAIN6 2>/dev/null || return 1
   done
+}
+
+# firewalld при запуске, а с direct-правилами или FirewallBackend=iptables и при
+# каждом --reload стирает чужие таблицы iptables. Наши вернет heal, но до него
+# клиенты выходили бы с адреса входа. Повторяем запрет в своей таблице nftables, ее
+# firewalld не трогает. Список мостов - в комментарии к последнему правилу
+nft_list() { nft list table inet $NFT 2>/dev/null; }
+
+nft_names() { echo "acontrol" $(bridges); }
+
+nft_ok() {
+  command -v nft >/dev/null 2>&1 || return 0
+  if table=$(nft_list); then
+    printf '%s\n' "$table" | grep -qF "comment \"$(nft_names)\""
+  else
+    ! systemctl is-active -q firewalld 2>/dev/null && ! systemctl is-enabled -q firewalld 2>/dev/null
+  fi
+}
+
+commas() { echo "$@" | sed 's/ /, /g'; }
+
+nft_up() {
+  nft -f - 2>/dev/null <<EOF
+table inet $NFT
+delete table inet $NFT
+table inet $NFT {
+  chain forward {
+    type filter hook forward priority -150; policy accept;
+    iifname != { $(commas $(bridges)) } accept
+    ip daddr { $(commas $SKIP) } accept
+    ct status dnat accept
+    ip6 daddr { $(commas $SKIP6) } accept
+    meta nfproto ipv6 ct direction reply accept
+    counter drop comment "$(nft_names)"
+  }
+}
+EOF
+}
+
+# a table with the reserved name but without our comment belongs to somebody else
+nft_preflight() {
+  command -v nft >/dev/null 2>&1 || return 0
+  table=$(nft_list) || return 0
+  printf '%s\n' "$table" | grep -qF 'comment "acontrol '
+}
+
+nft_down() {
+  command -v nft >/dev/null 2>&1 && nft_list >/dev/null || return 0
+  nft delete table inet $NFT
 }
 
 # Docker поднимает VPN-контейнеры раньше, чем стартует основной юнит. Правила
@@ -461,6 +512,7 @@ jumps() {
 # перезапускаясь. Утечки тогда нет (ядро не пересылает пакеты, уже отданные
 # сокету шлюза), но у клиентов пропадает интернет
 heal() {
+  nft_ok || { nft_up && logger -t acontrol-cascade "nftables guard restored"; }
   if ! v6_ok; then
     if v6_up; then logger -t acontrol-cascade "IPv6 rules restored"; elif v6_used; then v6_failed=1; fi
   fi
@@ -567,12 +619,14 @@ v6_down() {
 preflight() {
   if command -v iptables >/dev/null; then tproxy_preflight || return 1; fi
   v6_preflight || return 1
+  nft_preflight || return 1
   policy_preflight
 }
 
 down() {
   preflight || return 1
   v6_down || return 1
+  nft_down || return 1
   if command -v iptables >/dev/null; then
     rules=$(iptables -w -S INPUT) || return 1
     # The cascade jump is the ownership evidence for an unlabelled INPUT rule.
@@ -1611,6 +1665,7 @@ def _verify_tproxy_removed() -> str:
         "  ac_rules=$(sudo ip6tables -w -t mangle -S 2>/dev/null) || ac_rules=''\n"
         "  if printf '%s\\n' \"$ac_rules\" | grep -Eq '^-N ACONTROL_CASCADE6$| -[jg] ACONTROL_CASCADE6( |$)'; then exit 73; fi\n"
         "fi\n"
+        "if command -v nft >/dev/null && sudo nft list table inet acontrol_cascade >/dev/null 2>&1; then exit 73; fi\n"
         "ac_rules=$(sudo ip -N -4 rule show) || exit 73\n"
         f"if printf '%s\\n' \"$ac_rules\" | grep -Eq '^[0-9]+:[[:space:]]*from all fwmark {TPROXY_MARK} lookup {TPROXY_TABLE}[[:space:]]*$'; then exit 73; fi\n"
         "ac_routes=$(sudo ip -N -4 route show table all type local) || exit 73\n"
@@ -1675,6 +1730,7 @@ def build_remove_entry(transport: str = "gre", cascade_id: int = 0, params: dict
         cascade_awg.remove(cascade_id, owner=(params or {}).get("runtime_owner", ""), recover=recover)
         if transport == "awg" else "",
         "sudo rm -f /etc/systemd/system/acontrol-cascade-tproxy.service.d/awg.conf || exit 73",
+        "sudo rmdir /etc/systemd/system/acontrol-cascade-tproxy.service.d 2>/dev/null || true",
         _remove_common(verify_no_entry_gateway() if recover else ""),
     ]) + "\n"
 
