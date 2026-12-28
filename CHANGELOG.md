@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Installation scripts left by earlier versions are also deleted on nodes where `~/.acontrol` is a symlink.
+
 ## [0.84.117] - 2026-12-28
 
 ### Security

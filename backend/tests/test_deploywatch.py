@@ -159,8 +159,12 @@ async def test_script_removes_itself_and_runs_to_the_end(tmp_path):
 
 
 @pytest.mark.skipif(BASH is None, reason="needs bash")
-async def test_old_scripts_are_removed_and_logs_stay(tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+async def test_old_scripts_are_removed_and_logs_stay(tmp_path, linked):
     base = tmp_path / ".acontrol"
+    if linked:
+        (tmp_path / "jobs").mkdir()
+        base.symlink_to(tmp_path / "jobs")
     for name in ("awg/run.sh", "awg/deploy.log", "xray/run.sh.tmp", "cascade-1/run.sh"):
         path = base / name
         path.parent.mkdir(parents=True, exist_ok=True)

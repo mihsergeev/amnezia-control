@@ -1081,9 +1081,10 @@ async def launch(
 
 
 # Scripts left by panels before 0.84.117 (or by a write that failed halfway).
-# A running one is not harmed: bash keeps the file open.
+# A running one is not harmed: bash keeps the file open. The slash: ~/.acontrol may
+# be a symlink to another directory.
 CLEAN_OLD_SCRIPTS = (
-    'find "$HOME/.acontrol" -mindepth 2 -maxdepth 2 -type f '
+    'find "$HOME/.acontrol/" -mindepth 2 -maxdepth 2 -type f '
     "\\( -name run.sh -o -name run.sh.tmp \\) -mmin +60 -delete 2>/dev/null || true"
 )
 
