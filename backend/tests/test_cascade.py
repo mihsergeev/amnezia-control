@@ -1477,4 +1477,6 @@ nft() {{
     assert run("nft_preflight && nft_down && nft_down").returncode == 0
     assert not (tmp_path / "table").exists()
     (tmp_path / "table").write_text("table inet acontrol_cascade { chain x { } }\n")
-    assert run("nft_preflight").returncode == 1  # not ours: neither replaced nor deleted
+    assert run("nft_preflight").returncode == 1
+    assert run("nft_ok || nft_up").returncode == 1
+    assert "chain x" in (tmp_path / "table").read_text()  # not ours: neither replaced nor deleted

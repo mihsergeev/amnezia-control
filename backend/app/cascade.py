@@ -320,7 +320,7 @@ bridges() {
 }
 
 up() {
-  nft_ok || nft_up
+  nft_ok || nft_up || logger -t acontrol-cascade "no nftables guard: clients may bypass the cascade while firewalld reloads"
   modprobe xt_TPROXY 2>/dev/null || true
   policy_ok || policy || return 1
   ip route replace local 0.0.0.0/0 dev lo table $TABLE || return 1
@@ -388,6 +388,7 @@ nft_ok() {
 commas() { echo "$@" | sed 's/ /, /g'; }
 
 nft_up() {
+  nft_preflight || return 1
   nft -f - 2>/dev/null <<EOF
 table inet $NFT
 delete table inet $NFT
