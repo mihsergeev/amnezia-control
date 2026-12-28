@@ -56,7 +56,10 @@ async def describe_egress(host: str, egress_ip: str) -> dict[str, str] | None:
     """
     if not egress_ip:
         return None
-    if egress_ip in await _host_addrs(host):
+    addrs = await _host_addrs(host)
+    if not addrs:  # DNS did not answer: this is not a different address
+        return None
+    if egress_ip in addrs:
         return {"egress_ip": "", "egress_country": "", "egress_org": ""}
     country, org = await geo.ip_info(egress_ip)
     return {"egress_ip": egress_ip, "egress_country": country, "egress_org": org}

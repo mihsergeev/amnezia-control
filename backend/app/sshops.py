@@ -479,6 +479,50 @@ def _record_host_key(kh: Path, host: str, port: int, conn) -> None:
         pass
 
 
+# Everything a command prints is collected in memory before it is parsed. The largest
+# legitimate answers are a few megabytes; a broken or hostile node must not exhaust
+# the memory of the panel, which serves all the other nodes.
+MAX_NODE_OUTPUT = 32 * 1024 * 1024
+
+
+class NodeOutputError(asyncssh.Error):
+    """The node printed more than MAX_NODE_OUTPUT; the connection is closed."""
+
+    def __init__(self):
+        super().__init__(asyncssh.DISC_BY_APPLICATION, "Нода прислала слишком большой вывод команды")
+
+
+def _limit_output(conn):
+    async def run(*args, check=False, timeout=None, **kwargs):
+        process = await conn.create_process(*args, **kwargs)
+        receive, total = process.data_received, 0
+
+        def data_received(data, datatype):
+            nonlocal total
+            total += len(data)
+            if total <= MAX_NODE_OUTPUT:
+                receive(data, datatype)
+            elif not conn.output_exceeded:
+                # closing the channel needs an answer from the node, abort does not
+                conn.output_exceeded = True
+                conn.abort()
+
+        process.data_received = data_received
+        try:
+            result = await process.wait(check, timeout)
+        except asyncssh.Error as exc:
+            if conn.output_exceeded:
+                raise NodeOutputError() from exc
+            raise
+        if conn.output_exceeded:
+            raise NodeOutputError()
+        return result
+
+    conn.output_exceeded = False
+    conn.run = run
+    return conn
+
+
 async def _tofu_connect(
     host: str,
     port: int,
@@ -510,7 +554,7 @@ async def _tofu_connect(
     if _host_known(kh, host, port):
         # ключ ноды известен — строго проверяем (несовпадение = ошибка)
         try:
-            return await asyncssh.connect(known_hosts=str(kh), **common)
+            return _limit_output(await asyncssh.connect(known_hosts=str(kh), **common))
         except asyncssh.HostKeyNotVerifiable as exc:
             raise HostKeyChangedError(f"{host}:{port}") from exc
     if pinned_key is not None:
@@ -519,13 +563,13 @@ async def _tofu_connect(
         trusted = asyncssh.import_known_hosts(
             f"{_kh_host(host, port)} {pinned_key.export_public_key().decode().strip()}")
         try:
-            conn = await asyncssh.connect(known_hosts=trusted, **common)
+            conn = _limit_output(await asyncssh.connect(known_hosts=trusted, **common))
         except asyncssh.HostKeyNotVerifiable as exc:
             raise HostKeyChangedError(f"{host}:{port}") from exc
         _record_host_key(kh, host, port, conn)
         return conn
     # первый контакт — принимаем и запоминаем (TOFU)
-    conn = await asyncssh.connect(known_hosts=None, **common)
+    conn = _limit_output(await asyncssh.connect(known_hosts=None, **common))
     _record_host_key(kh, host, port, conn)
     return conn
 

@@ -141,6 +141,8 @@ EN = {
     "{proto}: срок вышел {at} UTC, клиенты не подключаются": "{proto}: expired on {at} UTC, clients cannot connect",
     "{proto}: действует до {at} UTC, потом не подключится ни один клиент. Как заменить - в README":
         "{proto}: valid until {at} UTC, after that no client can connect. The README explains how to replace it",
+    "Сменился внешний адрес клиентов VPN": "The external address of VPN clients has changed",
+    "было {old}, стало {new}": "was {old}, now {new}",
     "Тестовый алерт": "Test alert",
     "канал работает": "the channel works",
 }

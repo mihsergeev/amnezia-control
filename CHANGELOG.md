@@ -4,10 +4,18 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.84.118] - 2026-12-28
+
+### Added
+
+- An alert when VPN clients of a server start to go out from another external address, for example after a manually configured tunnel went down or the provider changed the route. The change has to be confirmed by a second check. Cascades set up by the panel keep their own alert.
 
 ### Fixed
 
+- A connection to a node that freezes during sampling is replaced with a new one after 9 seconds. The panel used to wait for 40 seconds and lose the sample, while all the other nodes waited for the next cycle.
+- A connection lost halfway through sampling no longer looks like a node without protocols.
+- A command on a node can return at most 32 MB. A broken or compromised node could exhaust the memory of the panel.
+- A DNS failure no longer makes the own address of a server look like the exit of a tunnel.
 - Installation scripts left by earlier versions are also deleted on nodes where `~/.acontrol` is a symlink.
 
 ## [0.84.117] - 2026-12-28

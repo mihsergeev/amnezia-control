@@ -16,6 +16,7 @@ from app import (
 from app.config import Settings
 from app.models import (
     AuditLog,
+    Cascade,
     ClientName,
     ClientTrafficSample,
     NodeMetric,
@@ -358,6 +359,58 @@ async def _certificate_alerts(session_factory, settings: Settings, names: dict[i
             _cert_alerted[key] = mono
 
 
+# A changed egress address is stored after two equal answers in a row: a single one can
+# come from a failover that is already over. server_id -> the address waiting for the second.
+_egress_candidate: dict[int, str] = {}
+# server_id -> (address known to the administrator, current address, when it changed)
+_egress_moved: dict[int, tuple[str, str, float]] = {}
+_egress_alerted: dict[int, float] = {}
+_EGRESS_REPEAT = 6 * 3600
+_EGRESS_KEEP = 24 * 3600  # undelivered alerts older than this are dropped
+
+
+def _egress_settled(srv: Server, desc: dict[str, str] | None) -> bool:
+    """Whether the answer may be stored. Remembers a confirmed change for the alert."""
+    if desc is None or srv.egress_at is None or desc["egress_ip"] == srv.egress_ip:
+        if desc is not None:
+            _egress_candidate.pop(srv.id, None)
+        return True
+    new, waiting = desc["egress_ip"], _egress_candidate.get(srv.id)
+    if waiting is None:
+        _egress_candidate[srv.id] = new
+        return False  # egress_at stays old, so the next check asks again
+    del _egress_candidate[srv.id]
+    if waiting == new:
+        # an empty address means the server's own one
+        old = _egress_moved.get(srv.id, (srv.egress_ip or srv.host,))[0]
+        _egress_moved[srv.id] = old, new or srv.host, time.monotonic()
+    return True  # a third address in a row is a rotating pool, not a move
+
+
+async def _egress_alerts(session_factory, settings: Settings, names: dict[int, str], enabled: set[int]) -> None:
+    for state in (_egress_candidate, _egress_moved, _egress_alerted):
+        for sid in [k for k in state if k not in names]:
+            del state[sid]
+    if not _egress_moved:
+        return
+    async with session_factory() as session:
+        # the cascade monitor reports a wrong exit of its own cascades
+        cascades = set(await session.scalars(select(Cascade.entry_server_id)))
+    mono = time.monotonic()
+    for sid, (old, new, at) in list(_egress_moved.items()):
+        if old == new or sid not in enabled or sid in cascades or mono - at > _EGRESS_KEEP:
+            del _egress_moved[sid]
+            continue
+        if mono - _egress_alerted.get(sid, -_EGRESS_REPEAT) < _EGRESS_REPEAT:
+            continue
+        if await alerts.maybe_alert(session_factory, settings, alerts.Card(
+            "warn", "🌐", alerts.t("Сменился внешний адрес клиентов VPN"),
+            alerts.t("было {old}, стало {new}", old=old, new=new), subject=names[sid],
+        ), server_id=sid):
+            _egress_alerted[sid] = mono
+            del _egress_moved[sid]
+
+
 # servers whose old installation scripts were removed by this process
 _scripts_cleaned: set[int] = set()
 
@@ -400,6 +453,26 @@ async def _optional(budget: asyncio.Timeout, limit: float, probe, fallback):
         return fallback
 
 
+# Some routes drop an established connection silently, new ones work at the same time.
+# sshd answers keepalive even while a command is slow, so this much silence means the
+# connection is lost: sample again over a new one instead of waiting for the whole limit.
+_KEEPALIVE = (3, 2)  # interval and unanswered requests: lost after 9 seconds
+_SAMPLE_TRIES = 3
+
+
+class _ConnectionLost(Exception):
+    pass
+
+
+def _check_alive(conn) -> None:
+    """After a loss every command fails or returns cut output, and the readers below take
+    that for a missing protocol."""
+    if conn.output_exceeded:
+        raise sshops.NodeOutputError
+    if conn.is_closed():
+        raise _ConnectionLost
+
+
 async def _sample_server(
     server: Server, key_path, timeout: int, hostkey_changed: set[int], session_factory=None
 ) -> dict | None:
@@ -409,75 +482,94 @@ async def _sample_server(
         # сталл, зависший докер) и без таймаута заморозить весь gather — одна
         # плохая нода парализовала бы мониторинг всех остальных.
         async with asyncio.timeout(max(timeout * 4, 30)) as budget:
-            async with sshops.connect(
-                server.host, server.ssh_port, server.ssh_user, key_path, timeout, **sshops.route_options(server)
-            ) as conn:
-                agg = dict(_ZERO)
-                client_rows: list[dict] = []
-                parts: set[str] = set()
-                known: list[tuple[str, str]] = []
-                nets: list[dict] = []
-                xray_counters = None
-                xray_stats_missing = False
-                for part in (_awg_part, _openvpn_part, _xray_part, _native_part):
-                    try:
-                        totals, cl = await part(conn, server.host)
-                    except Exception:  # noqa: BLE001 — протокола нет / ошибка чтения
-                        continue
-                    for k in agg:
-                        agg[k] += totals[k]
-                    parts.update(totals.get("parts") or [part.__name__])
-                    known.extend(totals.get("known") or [])
-                    nets.extend(totals.get("nets") or [])
-                    client_rows.extend(cl)
-                    if part is _xray_part:
-                        xray_counters = totals["xray_counters"]
-                        xray_stats_missing = totals["xray_stats_missing"]
-                # блокировка торрентов: правила в контейнерах и кто попался
+            for left in reversed(range(_SAMPLE_TRIES)):
                 try:
-                    torrent_hits = await torrent.sample(conn, server, nets, session_factory)
-                except Exception:  # noqa: BLE001 - не критично для метрик
-                    log.warning("торренты на %s не проверены", server.name, exc_info=True)
-                    torrent_hits = []
-                await _renew_crl(conn, server, nets)
-                try:
-                    res = await nodestat.read_resources(conn)
-                except Exception:  # noqa: BLE001 — ресурсы не критичны
-                    res = None
-                # живой список контейнеров — чтобы удаление протокола извне
-                # (через десктоп-клиент/руками) отражалось без ручной «Проверки»
-                check = None
-                mono = time.monotonic()
-                if mono - _checked_at.get(server.id, -CHECK_EVERY) >= CHECK_EVERY:
-                    try:
-                        check = await sshops.probe_containers(conn)
-                    except Exception:  # noqa: BLE001 - список не критичен
-                        check = None
-                    if check is not None:
-                        _checked_at[server.id] = mono
-                    if server.id not in _scripts_cleaned:
-                        try:
-                            await conn.run(deploy.CLEAN_OLD_SCRIPTS, check=False, timeout=10)
-                            _scripts_cleaned.add(server.id)
-                        except Exception:  # noqa: BLE001 - the next check tries again
-                            pass
-                # адрес выхода клиентов - раз в EGRESS_TTL (ходит во внешний сервис)
-                host_egress = ""
-                if not server.country and not server.country_override:
-                    host_egress = await _optional(budget, 12, sshops.probe_host_egress(conn), "")
-                egress = None
-                if (
-                    check is not None
-                    and check.amnezia_containers
-                    and server_ops.egress_due(server, datetime.now(timezone.utc))
-                ):
-                    egress = await _optional(budget, 30, sshops.probe_egress(conn), "")
+                    return await _sample_once(server, key_path, timeout, budget, session_factory)
+                except _ConnectionLost:
+                    log.info("connection to %s was lost during sampling, tries left: %s", server.name, left)
     except sshops.HostKeyChangedError:
         # host-ключ ноды не совпал — сигналим наверх (возможен MITM/подмена)
         hostkey_changed.add(server.id)
         return None
+    except sshops.NodeOutputError:
+        log.warning("%s: a command printed more than %s MB, the sample is dropped", server.name,
+                    sshops.MAX_NODE_OUTPUT >> 20)
+        return None
     except Exception:  # noqa: BLE001 — сервер офлайн/завис, пропускаем
         return None
+    return None
+
+
+async def _sample_once(server: Server, key_path, timeout: int, budget: asyncio.Timeout, session_factory) -> dict:
+    async with sshops.connect(
+        server.host, server.ssh_port, server.ssh_user, key_path, timeout, **sshops.route_options(server)
+    ) as conn:
+        conn.set_keepalive(*_KEEPALIVE)
+        agg = dict(_ZERO)
+        client_rows: list[dict] = []
+        parts: set[str] = set()
+        known: list[tuple[str, str]] = []
+        nets: list[dict] = []
+        xray_counters = None
+        xray_stats_missing = False
+        for part in (_awg_part, _openvpn_part, _xray_part, _native_part):
+            try:
+                totals, cl = await part(conn, server.host)
+            except Exception:  # noqa: BLE001 — протокола нет / ошибка чтения
+                _check_alive(conn)
+                continue
+            _check_alive(conn)
+            for k in agg:
+                agg[k] += totals[k]
+            parts.update(totals.get("parts") or [part.__name__])
+            known.extend(totals.get("known") or [])
+            nets.extend(totals.get("nets") or [])
+            client_rows.extend(cl)
+            if part is _xray_part:
+                xray_counters = totals["xray_counters"]
+                xray_stats_missing = totals["xray_stats_missing"]
+        # блокировка торрентов: правила в контейнерах и кто попался
+        try:
+            torrent_hits = await torrent.sample(conn, server, nets, session_factory)
+        except Exception:  # noqa: BLE001 - не критично для метрик
+            log.warning("торренты на %s не проверены", server.name, exc_info=True)
+            torrent_hits = []
+        _check_alive(conn)
+        await _renew_crl(conn, server, nets)
+        try:
+            res = await nodestat.read_resources(conn)
+        except Exception:  # noqa: BLE001 — ресурсы не критичны
+            res = None
+        _check_alive(conn)
+        # живой список контейнеров — чтобы удаление протокола извне
+        # (через десктоп-клиент/руками) отражалось без ручной «Проверки»
+        check = None
+        mono = time.monotonic()
+        if mono - _checked_at.get(server.id, -CHECK_EVERY) >= CHECK_EVERY:
+            try:
+                check = await sshops.probe_containers(conn)
+            except Exception:  # noqa: BLE001 - список не критичен
+                check = None
+            _check_alive(conn)
+            if check is not None:
+                _checked_at[server.id] = mono
+            if server.id not in _scripts_cleaned:
+                try:
+                    await conn.run(deploy.CLEAN_OLD_SCRIPTS, check=False, timeout=10)
+                    _scripts_cleaned.add(server.id)
+                except Exception:  # noqa: BLE001 - the next check tries again
+                    pass
+        # адрес выхода клиентов - раз в EGRESS_TTL (ходит во внешний сервис)
+        host_egress = ""
+        if not server.country and not server.country_override:
+            host_egress = await _optional(budget, 12, sshops.probe_host_egress(conn), "")
+        egress = None
+        if (
+            check is not None
+            and check.amnezia_containers
+            and server_ops.egress_due(server, datetime.now(timezone.utc))
+        ):
+            egress = await _optional(budget, 30, sshops.probe_egress(conn), "")
     return _sanitize({
         "server_id": server.id,
         "rx_total": agg["rx"],
@@ -664,7 +756,7 @@ async def collect_once(
                         srv.country = geo_map[srv.id]
                     if srv.id in check_map:
                         await server_ops.store_check_info(session, srv, check_map[srv.id])
-                    if srv.id in egress_map:
+                    if srv.id in egress_map and _egress_settled(srv, egress_map[srv.id]):
                         server_ops.apply_egress(srv, egress_map[srv.id], now)
                 await session.commit()
         except Exception:  # noqa: BLE001 — статус карточки не критичен
@@ -673,6 +765,10 @@ async def collect_once(
         await _awg_interface_alerts(session_factory, settings, check_map, names, enabled_server_ids)
     except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик
         log.exception("ошибка алертов интерфейса AWG")
+    try:
+        await _egress_alerts(session_factory, settings, names, enabled_server_ids)
+    except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик
+        log.exception("egress address alerts failed")
     try:
         await _certificate_alerts(session_factory, settings, names)
     except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик

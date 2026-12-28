@@ -113,6 +113,7 @@ async def test_invalid_and_cidr_skip_ssh_and_duplicates_probe_once(tmp_path, mon
         assert kw["known_hosts"] and kw["connect_timeout"] == 2
         return Connection()
     monkeypatch.setattr(cascade_http.asyncssh, "connect", connect)
+    monkeypatch.setattr(cascade_http.sshops, "_limit_output", lambda conn: conn)  # a fake without channels
     monkeypatch.setattr(cascade_http.sshops, "_host_known", lambda *a: True)
     server = SimpleNamespace(host="192.0.2.1", ssh_port=22, ssh_user="fixture")
     settings = SimpleNamespace(data_dir=str(tmp_path))
@@ -172,6 +173,7 @@ async def test_mixed_api_rejects_unicode_scheme_per_row_without_unsafe_ssh(clien
     monkeypatch.setattr(cascade_http,'key_paths',lambda data:(key,key.with_suffix('.pub')))
     monkeypatch.setattr(cascade_http.sshops,'_host_known',lambda *a:True)
     monkeypatch.setattr(cascade_http.asyncssh,'connect',connect)
+    monkeypatch.setattr(cascade_http.sshops, "_limit_output", lambda conn: conn)  # a fake without channels
     response=await client.post('/api/servers/1/site-check',headers=inventory,json={'destinations':['https://example.com','httpſ://example.com']})
     assert response.status_code==200 and len(calls)==1
     results=response.json()['results']
@@ -192,6 +194,7 @@ async def test_worker_transport_failures_are_honest_and_generic(tmp_path, monkey
         async def wait_closed(self): pass
     async def connect(*a, **kw):return Connection()
     monkeypatch.setattr(cascade_http.asyncssh, "connect", connect)
+    monkeypatch.setattr(cascade_http.sshops, "_limit_output", lambda conn: conn)  # a fake without channels
     monkeypatch.setattr(cascade_http.sshops, "_host_known", lambda *a: True)
     result = await cascade_http.run_check(SimpleNamespace(host="192.0.2.1", ssh_port=22, ssh_user="fixture"), cascade_http.SiteCheck(destinations=["example.com"]), [], SimpleNamespace(data_dir=str(tmp_path)))
     assert result[0].reason == expected and "private" not in result[0].model_dump_json()
