@@ -125,6 +125,16 @@ def _put(path: str, content: str, mode="600") -> str:
             f"{target} {mode}")
 
 
+def restart_policy_command() -> str:
+    """When dockerd crashes, its next start stops the surviving containers and counts
+    that as a stop by hand: `unless-stopped` leaves the VPN down, `always` does not."""
+    return "; ".join(
+        f"[ \"$(sudo -n docker container inspect -f '{{{{.State.Running}}}} {{{{.HostConfig.RestartPolicy.Name}}}} "
+        f"{{{{index .Config.Labels \"{LABEL}\"}}}}' {spec.container} 2>/dev/null)\" != 'true unless-stopped {protocol}' ] || "
+        f"{{ sudo -n docker update --restart=always {spec.container} >/dev/null && echo NATIVE_RESTART_UPDATED; }}"
+        for protocol, spec in SPECS.items())
+
+
 def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
     spec = SPECS[protocol]
     if not 1 <= port <= 65535 or transport not in {"udp", "tcp"}:
@@ -195,7 +205,7 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
               '[ "$L" != "$PROTO" ] || sudo docker rm -f "$C" >/dev/null 2>&1; fi; '
               'if sudo test -f "$D/start.previous"; then sudo cp "$D/start.previous" ' + shlex.quote(spec.script) + '; fi; '
               'if [ "$OLD_RENAMED" = yes ]; then sudo docker rename "$OLD" "$C"; fi; '
-              'if [ -n "$OLD" ]; then sudo docker update --restart=unless-stopped "$C" >/dev/null; sudo docker start "$C" >/dev/null; fi; fi; }',
+              'if [ -n "$OLD" ]; then sudo docker update --restart=always "$C" >/dev/null; sudo docker start "$C" >/dev/null; fi; fi; }',
               "trap 'rc=$?; rollback; echo DEPLOY_ERROR: native_container_start_failed; exit \"$rc\"' ERR",
               'if container_present "$C"; then '
               'L=$(sudo docker container inspect -f \'{{ index .Config.Labels "org.amnezia.control.native" }}\' "$C"); '
@@ -205,7 +215,7 @@ def build_script(protocol: str, port: int, transport: str, dns: str) -> str:
               'sudo docker rename "$C" "$OLD"; OLD_RENAMED=yes; fi',
               'SYSCTL=(); [ ! -e /proc/sys/net/mptcp/enabled ] || SYSCTL=(--sysctl net.mptcp.enabled=0)',
               'NEW_ATTEMPT=yes',
-              f"sudo docker run -d --name \"$C\" --label {LABEL}={protocol} --restart unless-stopped "
+              f"sudo docker run -d --name \"$C\" --label {LABEL}={protocol} --restart always "
               "--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE --cap-add SETUID --cap-add SETGID --cap-add CHOWN "
               "--device /dev/net/tun --sysctl net.ipv4.ip_forward=1 \"${SYSCTL[@]}\" "
               f"-p {port}:{port}/{transport} -v \"$A:{spec.data_path}\" -v {spec.script}:/entrypoint.sh:ro "

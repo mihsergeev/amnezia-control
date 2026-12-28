@@ -1,5 +1,5 @@
-"""Maintain the boot units of client AWG protocols without restarting the VPN:
-update the legacy AWG 3 boot unit and install the interface healer (awg_heal)."""
+"""Maintain client protocols without restarting the VPN: update the legacy AWG 3 boot
+unit, install the interface healer (awg_heal), fix the restart policy of native ones."""
 
 import asyncio
 import logging
@@ -7,13 +7,14 @@ import shlex
 
 from sqlalchemy import or_, select
 
-from app import awg_heal, cascadejob, deploy, nodelock
+from app import awg_heal, cascadejob, deploy, native_deploy, nodelock
 from app.models import Server
 
 
 log = logging.getLogger("acontrol.awg_boot")
 UNIT_PATH = "/etc/systemd/system/awg3-up.service"
 CHECK_EVERY = 900
+NATIVE = tuple(spec.container for spec in native_deploy.SPECS.values())
 
 
 def upgrade_command() -> str:
@@ -118,6 +119,14 @@ async def heal_node(server: Server, settings) -> None:
                 log.info("AWG healer installed on node %s", server.id)
 
 
+async def native_node(server: Server, settings) -> None:
+    async with asyncio.timeout(55):
+        async with cascadejob.connect(server, settings) as conn:
+            result = await conn.run(native_deploy.restart_policy_command(), check=False, timeout=45)
+            if "NATIVE_RESTART_UPDATED" in (result.stdout or ""):
+                log.info("restart policy of native protocols updated on node %s", server.id)
+
+
 async def watch_loop(session_factory, settings) -> None:
     await asyncio.sleep(30)
     while True:
@@ -126,9 +135,17 @@ async def watch_loop(session_factory, settings) -> None:
                 known = select(Server).where(or_(
                     Server.last_check_info.contains(deploy.CONTAINER_V3),
                     Server.last_check_info.contains(deploy.CONTAINER),
+                    *(Server.last_check_info.contains(name) for name in NATIVE),
                 ))
                 servers = list(await session.scalars(known))
             for server in servers:
+                if any(name in (server.last_check_info or "") for name in NATIVE):
+                    try:
+                        await native_node(server, settings)
+                    except Exception as exc:  # noqa: BLE001 - the next pass retries
+                        log.info("Native protocols on node %s: %s", server.id, type(exc).__name__)
+                if not any(name in (server.last_check_info or "") for name in (deploy.CONTAINER, deploy.CONTAINER_V3)):
+                    continue
                 if deploy.CONTAINER_V3 in (server.last_check_info or ""):
                     try:
                         await upgrade_node(server, settings)

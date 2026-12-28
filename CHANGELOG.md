@@ -4,6 +4,12 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- WireGuard and OpenVPN installed by the panel come back after a crash of the Docker daemon. Docker takes such a crash for a stop by hand and leaves containers with the `unless-stopped` policy down. The policy of installed protocols is changed in the background, without a restart.
+
 ## [0.84.118] - 2026-12-28
 
 ### Added

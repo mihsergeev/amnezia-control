@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import delete, select
 
-from app import awg, collector, deploy, expiry, native_deploy, native_vpn, native_snapshots, openvpn, protoremove, sshops, torrent
+from app import awg, awg_boot, collector, deploy, expiry, native_deploy, native_vpn, native_snapshots, openvpn, protoremove, sshops, torrent
 from app.api import native_vpn as api
 from app.models import AwgConfig, NativeVpnConfig, PausedClient, Server
 
@@ -21,7 +22,7 @@ def test_native_deployment_is_valid_shell_and_uses_separate_owned_resources(prot
     # Bytes preserve LF on Windows; text-mode stdin would translate it to CRLF.
     result = subprocess.run(["bash", "-n"], input=script.encode(), capture_output=True)
     assert result.returncode == 0, "Native deployment shell must be valid"
-    assert "--restart unless-stopped" in script
+    assert "--restart always" in script and "unless-stopped" not in script
     assert "OLD_RENAMED=no" in script and "NEW_ATTEMPT=no" in script
     assert "org.amnezia.control.native" in script
     assert "amnezia-awg2" not in script and "amnezia-openvpn-cloak" not in script
@@ -436,3 +437,59 @@ async def test_full_backup_restore_retains_native_private_profiles_and_snapshot_
         node = await session.get(Server, sid)
         manifest = await native_snapshots.load(session, node, "openvpn-native", "20261102-130000")
         assert manifest["rows"]["profiles"][0]["config"] == "inline-private-fixture"
+
+
+@pytest.mark.skipif(os.name == "nt" or shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("state,changed", [
+    ("true unless-stopped wireguard", True),
+    ("true always wireguard", False),
+    ("false unless-stopped wireguard", False),  # stopped by the owner
+    ("true unless-stopped ", False),  # not ours
+    ("", False),
+])
+def test_restart_policy_of_an_installed_protocol(tmp_path, state, changed):
+    fakes = f"""
+sudo() {{ shift; "$@"; }}
+docker() {{
+  case "$*" in
+    *inspect*acontrol-wireguard) [ -n "{state}" ] && echo "{state}" ;;
+    update*) echo "$*" >> "{tmp_path}/calls" ;;
+    *) return 1 ;;
+  esac
+}}
+"""
+    result = subprocess.run(["bash", "-s"], input=fakes + native_deploy.restart_policy_command(), text=True, capture_output=True)
+    calls = tmp_path / "calls"
+    assert (calls.read_text().splitlines() if calls.exists() else []) == (
+        ["update --restart=always acontrol-wireguard"] if changed else [])
+    assert ("NATIVE_RESTART_UPDATED" in result.stdout) is changed, result.stderr
+
+
+async def test_background_pass_reaches_nodes_without_awg(monkeypatch):
+    seen = []
+
+    async def mark(kind, server):
+        seen.append((kind, server.id))
+
+    monkeypatch.setattr(awg_boot, "native_node", lambda server, settings: mark("native", server))
+    monkeypatch.setattr(awg_boot, "heal_node", lambda server, settings: mark("heal", server))
+    monkeypatch.setattr(awg_boot, "upgrade_node", lambda server, settings: mark("upgrade", server))
+    servers = [SimpleNamespace(id=1, last_check_info='["acontrol-wireguard"]'),
+               SimpleNamespace(id=2, last_check_info='["amnezia-awg2", "acontrol-openvpn-native"]')]
+
+    class Session:
+        async def scalars(self, query):
+            return servers
+
+    @asynccontextmanager
+    async def factory():
+        yield Session()
+
+    async def sleep(seconds):
+        if seconds == awg_boot.CHECK_EVERY:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(awg_boot, "asyncio", SimpleNamespace(sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        await awg_boot.watch_loop(factory, None)
+    assert seen == [("native", 1), ("native", 2), ("heal", 2)]
