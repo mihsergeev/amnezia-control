@@ -120,6 +120,23 @@ async def set_share_services(session: AsyncSession, services: list[dict]) -> Non
     await _set_raw(session, SHARE_KEY, json.dumps(services, ensure_ascii=False))
 
 
+# installations the panel is watching: {"<server id>:<tag>": {"at", "after"}}
+DEPLOY_WATCH_KEY = "deploy_watches"
+
+
+async def get_deploy_watches(session: AsyncSession) -> dict[str, dict]:
+    raw = await _get_raw(session, DEPLOY_WATCH_KEY)
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+
+async def set_deploy_watches(session: AsyncSession, watches: dict[str, dict]) -> None:
+    await _set_raw(session, DEPLOY_WATCH_KEY, json.dumps(watches))
+
+
 CASCADE_GEO_KEY = "cascade_geo"
 
 

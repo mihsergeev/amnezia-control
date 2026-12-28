@@ -476,6 +476,27 @@ sudo ufw delete allow <3.1 port>/udp   # if you use ufw
 None of this touches 2.0 clients. To restore a **config** (rather than remove the
 protocol), use "Roll back" on the protocol tab in the panel — it lists snapshots.
 
+### Replacing the OpenVPN server certificate
+
+Servers installed by the AmneziaVPN application, and by older versions of the panel, have an OpenVPN server certificate valid for 825 days. When it ends, no client can connect. The panel sends an alert 30 days ahead if alerts are on for the server. To issue a new certificate for 10 years, run this on the node:
+
+```bash
+C=amnezia-openvpn-cloak   # acontrol-openvpn-native for OpenVPN without Cloak
+sudo docker exec -i $C sh -es <<'EOF'
+D=/opt/amnezia/openvpn
+N=$(basename "$(sed -n 's/^cert *//p' $D/server.conf)" .crt)
+cd /usr/share/easy-rsa
+export EASYRSA_PKI=$D/pki EASYRSA_BATCH=1 EASYRSA_CERT_EXPIRE=3650
+cp -p $D/$N.crt $D/$N.crt.old
+mv $D/pki/issued/$N.crt $D/pki/issued/$N.crt.old
+./easyrsa sign-req server $N
+cp $D/pki/issued/$N.crt $D/$N.crt
+EOF
+sudo docker restart $C
+```
+
+The key and the CA stay the same, so clients keep their profiles and only reconnect. If the CA itself is ending, reinstall the protocol and issue new profiles.
+
 ## Security notes
 
 - Set a strong `ACONTROL_JWT_SECRET` (`openssl rand -hex 32`) and admin password — **the panel refuses to start** on empty/default values.

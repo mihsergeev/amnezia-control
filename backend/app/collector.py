@@ -321,6 +321,47 @@ _CRL_EVERY = 86400
 _crl_checked: dict[tuple[int, str], float] = {}
 
 
+# OpenVPN server certificate: read together with the CRL, reported from CERT_WARN
+# before the end and repeated weekly until it is replaced
+CERT_WARN = timedelta(days=30)
+_CERT_REPEAT = 7 * 86400
+# when it was read (monotonic) and the date; not read for two days - the protocol
+# was removed or the node is offline, nothing to report
+_cert_expires: dict[tuple[int, str], tuple[float, datetime]] = {}
+_cert_alerted: dict[tuple[int, str], float] = {}
+
+
+async def _certificate_alerts(session_factory, settings: Settings, names: dict[int, str]) -> None:
+    now, mono = datetime.now(timezone.utc), time.monotonic()
+    for key, (seen, expires) in list(_cert_expires.items()):
+        sid, protocol = key
+        if sid not in names or mono - seen > 2 * _CRL_EVERY:
+            _cert_expires.pop(key, None)
+            _cert_alerted.pop(key, None)
+            continue
+        if expires - now > CERT_WARN:
+            _cert_alerted.pop(key, None)
+            continue
+        if mono - _cert_alerted.get(key, -_CERT_REPEAT) < _CERT_REPEAT:
+            continue
+        over = expires <= now
+        label = "OpenVPN" if protocol == "openvpn-native" else "OpenVPN over Cloak"
+        if await alerts.maybe_alert(session_factory, settings, alerts.Card(
+            "crit" if over else "warn", "🔑",
+            alerts.t("Сертификат сервера OpenVPN истек") if over
+            else alerts.t("Истекает сертификат сервера OpenVPN"),
+            alerts.t("{proto}: срок вышел {at} UTC, клиенты не подключаются" if over
+                     else "{proto}: действует до {at} UTC, потом не подключится ни один клиент. Как заменить - в README",
+                     proto=label, at=expires.strftime("%d.%m.%Y %H:%M")),
+            subject=names[sid],
+        ), server_id=sid):
+            _cert_alerted[key] = mono
+
+
+# servers whose old installation scripts were removed by this process
+_scripts_cleaned: set[int] = set()
+
+
 async def _renew_crl(conn, server: Server, nets: list[dict]) -> None:
     for net in nets:
         protocol = net["protocol"]
@@ -336,6 +377,12 @@ async def _renew_crl(conn, server: Server, nets: list[dict]) -> None:
                     log.info("CRL %s на %s перевыпущен", protocol, server.name)
         except Exception as exc:  # noqa: BLE001 - до срока еще будут попытки
             log.warning("CRL %s на %s не проверен: %s", protocol, server.name, type(exc).__name__)
+            continue
+        try:
+            _cert_expires[key] = mono, await openvpn.server_cert_expiry(conn, net["container"])
+        except Exception as exc:  # noqa: BLE001 - next try in a day
+            _cert_expires.pop(key, None)
+            log.warning("certificate of %s on %s was not read: %s", protocol, server.name, type(exc).__name__)
 
 
 async def _optional(budget: asyncio.Timeout, limit: float, probe, fallback):
@@ -408,6 +455,12 @@ async def _sample_server(
                         check = None
                     if check is not None:
                         _checked_at[server.id] = mono
+                    if server.id not in _scripts_cleaned:
+                        try:
+                            await conn.run(deploy.CLEAN_OLD_SCRIPTS, check=False, timeout=10)
+                            _scripts_cleaned.add(server.id)
+                        except Exception:  # noqa: BLE001 - the next check tries again
+                            pass
                 # адрес выхода клиентов - раз в EGRESS_TTL (ходит во внешний сервис)
                 host_egress = ""
                 if not server.country and not server.country_override:
@@ -620,6 +673,10 @@ async def collect_once(
         await _awg_interface_alerts(session_factory, settings, check_map, names, enabled_server_ids)
     except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик
         log.exception("ошибка алертов интерфейса AWG")
+    try:
+        await _certificate_alerts(session_factory, settings, names)
+    except Exception:  # noqa: BLE001 — алерты не должны ронять сбор метрик
+        log.exception("OpenVPN certificate alerts failed")
     if online_map:
         try:
             async with session_factory() as session:

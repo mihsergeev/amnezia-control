@@ -4,6 +4,25 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.84.117] - 2026-12-28
+
+### Security
+
+- Installation scripts no longer stay on the nodes. `~/.acontrol/<protocol>/run.sh` contains keys of the server; it now removes itself when it starts, and the panel deletes the scripts left by earlier versions. The logs stay.
+- The version tag and `latest` are put on an image only after the published image has passed the smoke test on both platforms and has been attested. A broken image could get the tags before the test.
+
+### Added
+
+- An alert 30 days before the OpenVPN server certificate or its CA expires, repeated weekly. Servers set up by the AmneziaVPN application have a certificate for 825 days, and after that no client can connect. The README explains how to replace it without new client profiles.
+
+### Fixed
+
+- A restart of the panel during the installation or update of a protocol no longer loses the result: the panel goes on watching the node, sends the alert about a failure and refreshes the server card.
+
+### Changed
+
+- Dependabot no longer proposes a new major version of PostgreSQL. It does not start on the data of the previous one and needs a separate release with a migration.
+
 ## [0.84.116] - 2026-12-27
 
 ### Security

@@ -475,6 +475,27 @@ sudo ufw delete allow <порт 3.1>/udp   # если используется u
 Клиенты 2.0 это не затрагивает. Если нужно вернуть **конфиг** (не удалить
 протокол) — в панели на вкладке протокола есть «Откатить» со списком снимков.
 
+### Замена сертификата сервера OpenVPN
+
+У серверов, установленных приложением AmneziaVPN или старыми версиями панели, сертификат сервера OpenVPN действует 825 дней. Когда он закончится, не подключится ни один клиент. Панель пришлёт алерт за 30 дней, если для сервера включены алерты. Чтобы выпустить новый сертификат на 10 лет, выполните на ноде:
+
+```bash
+C=amnezia-openvpn-cloak   # acontrol-openvpn-native для OpenVPN без Cloak
+sudo docker exec -i $C sh -es <<'EOF'
+D=/opt/amnezia/openvpn
+N=$(basename "$(sed -n 's/^cert *//p' $D/server.conf)" .crt)
+cd /usr/share/easy-rsa
+export EASYRSA_PKI=$D/pki EASYRSA_BATCH=1 EASYRSA_CERT_EXPIRE=3650
+cp -p $D/$N.crt $D/$N.crt.old
+mv $D/pki/issued/$N.crt $D/pki/issued/$N.crt.old
+./easyrsa sign-req server $N
+cp $D/pki/issued/$N.crt $D/$N.crt
+EOF
+sudo docker restart $C
+```
+
+Ключ и CA остаются прежними, поэтому профили клиентов менять не нужно, клиенты только переподключатся. Если заканчивается сам CA, переустановите протокол и выдайте новые профили.
+
 ## Безопасность
 
 - Задайте надёжные `ACONTROL_JWT_SECRET` (`openssl rand -hex 32`) и пароль админа — **на дефолтных/пустых панель не запустится**.

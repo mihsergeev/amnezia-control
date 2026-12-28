@@ -136,6 +136,11 @@ EN = {
         "{proto}: {n} restarts since the previous check, {total} in total",
     "Интерфейс AmneziaWG не удалось поднять": "AmneziaWG interface could not be restarted",
     "{proto}: автоподъем не помог, нужна проверка ноды": "{proto}: the automatic restart did not help, check the node",
+    "Сертификат сервера OpenVPN истек": "The OpenVPN server certificate has expired",
+    "Истекает сертификат сервера OpenVPN": "The OpenVPN server certificate is about to expire",
+    "{proto}: срок вышел {at} UTC, клиенты не подключаются": "{proto}: expired on {at} UTC, clients cannot connect",
+    "{proto}: действует до {at} UTC, потом не подключится ни один клиент. Как заменить - в README":
+        "{proto}: valid until {at} UTC, after that no client can connect. The README explains how to replace it",
     "Тестовый алерт": "Test alert",
     "канал работает": "the channel works",
 }

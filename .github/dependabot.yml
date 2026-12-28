@@ -15,6 +15,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # A new major version of PostgreSQL does not start on the data of the old
+    # one: it needs a release with a migration, not a bump.
+    ignore:
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
     groups:
       compose-images:
         patterns: ["*"]

@@ -523,6 +523,22 @@ CRL_RENEW_DAYS = 60
 CRL_RESTART_DAYS = 14
 
 
+async def server_cert_expiry(conn, container: str, directory: str = OVPN_DIR) -> datetime:
+    """When the server certificate or its CA expires, whichever is first. Servers
+    set up by the Amnezia application have 825 days, then nobody can connect."""
+    script = (
+        f"cd {directory} && for k in cert ca; do "
+        "f=$(sed -n \"s/^[[:space:]]*$k[[:space:]][[:space:]]*//p\" server.conf | head -n1 | tr -d '\"\\r'); "
+        '[ -n "$f" ] && openssl x509 -in "$f" -noout -enddate; done'
+    )
+    out = await _run(conn, _docker_exec(container, script))
+    found = re.findall(r"^notAfter=(\w{3} +\d{1,2} [\d:]{8} \d{4}) GMT", out, re.M)
+    if not found:
+        raise OpenVpnError("не удалось прочитать срок сертификата сервера")
+    return min(datetime.strptime(" ".join(d.split()), "%b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+               for d in found)
+
+
 async def renew_crl(conn, container: str, directory: str = OVPN_DIR, *, native: bool = False) -> bool:
     """Перевыпускает CRL, если срок подходит. easy-rsa дает ему 180 дней, а с
     просроченным CRL openvpn отклоняет всех клиентов: сервер, где полгода никого

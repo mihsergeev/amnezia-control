@@ -408,6 +408,7 @@ async def deploy_openvpn(
     return {"started": True}
 
 
+@deploywatch.after_step
 async def _refresh_after_deploy(session_factory, settings, server_id: int) -> None:
     """After an update the published Cloak port may differ: rebuild stored links."""
     async with session_factory() as session:

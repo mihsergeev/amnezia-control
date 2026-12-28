@@ -1067,15 +1067,25 @@ async def launch(
     # Пишем во временный файл и подменяем через mv (новый inode): bash читает
     # скрипт по ходу выполнения, и `cat >` поверх живого run.sh подсунул бы ему
     # новый текст со старого смещения.
+    # The script carries keys and client configs: it unlinks itself as soon as bash
+    # has it open. ensure_idle looks for the process, not for the file.
     await conn.run(
         f'umask 077; cat > "{run}.tmp" && chmod 600 "{run}.tmp" '
         f'&& mv -f "{run}.tmp" "{run}" && rm -f "{log}"',
-        input=script, check=True,
+        input='rm -f -- "$0"\n' + script, check=True,
     )
     await conn.run(
         f'umask 077; nohup setsid bash "{run}" > "{log}" 2>&1 </dev/null & disown',
         check=False,
     )
+
+
+# Scripts left by panels before 0.84.117 (or by a write that failed halfway).
+# A running one is not harmed: bash keeps the file open.
+CLEAN_OLD_SCRIPTS = (
+    'find "$HOME/.acontrol" -mindepth 2 -maxdepth 2 -type f '
+    "\\( -name run.sh -o -name run.sh.tmp \\) -mmin +60 -delete 2>/dev/null || true"
+)
 
 
 # `docker ps` вместо имени образа показывает его ID, если тег уже переехал на
