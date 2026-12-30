@@ -205,6 +205,25 @@ def test_start_sh_and_systemd_present() -> None:
     assert "amnezia-awg2" in unit
 
 
+def test_inner_addresses_never_leave_the_container() -> None:
+    # Behind a cascade a reply to an inner address left through the uplink of the
+    # entry: NAT was late, the tunnel was gone or the packet belonged to a connection
+    # from before a restart (conntrack calls it INVALID and does not translate it).
+    from app import native_deploy
+    scripts = [(deploy._start_sh(net), net, "awg0", "awg-quick up")
+               for net in (deploy.SUBNET, deploy.SUBNET_V3, "10.9.7.0/24")]
+    scripts += [(native_deploy.WG_START, "10.85.0.0/24", "wg0", "ip link set wg0"),
+                (native_deploy.OVPN_START, "10.84.0.0/24", "tun0", "exec openvpn")]
+    for script, net, iface, start in scripts:
+        before, after = script.split(start, 1)
+        assert "-A POSTROUTING" in before and net in before
+        assert f"ip route replace blackhole {net} metric 4096\n" in before
+        assert f"FORWARD -i {iface} -m conntrack --ctstate INVALID -j DROP" in before.replace("FORWARD 1 ", "FORWARD ")
+        assert "ctstate INVALID" not in after
+    # a different subnet in the configuration is translated as well
+    assert "-A POSTROUTING" in deploy._start_sh().split("awg-quick up", 1)[1]
+
+
 def test_client_nat_survives_docker_interface_renumbering() -> None:
     # При второй Docker-сети default может быть eth1 после restart. Нельзя
     # ограничивать NAT eth0, но обмен VPN-клиентов через awg0 не маскируем.

@@ -55,8 +55,13 @@ wg-quick strip "$D/wg0.conf" > /run/wg0.conf
 chmod 600 /run/wg0.conf
 wg setconf wg0 /run/wg0.conf
 ip address add 10.85.0.1/24 dev wg0
-ip link set wg0 mtu 1380 up
+# Packets with inner addresses must not leave the container: on a cascade entry the
+# replies would go out through the uplink. NAT is set up before the tunnel, the
+# blackhole takes over when the tunnel is gone, INVALID packets are never translated.
 iptables -t nat -A POSTROUTING -s 10.85.0.0/24 ! -o wg0 -j MASQUERADE
+iptables -A FORWARD -i wg0 -m conntrack --ctstate INVALID -j DROP
+ip route replace blackhole 10.85.0.0/24 metric 4096
+ip link set wg0 mtu 1380 up
 iptables -t mangle -A FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 iptables -t mangle -A FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 iptables -A FORWARD -i wg0 -s 10.85.0.0/24 -j ACCEPT
@@ -70,6 +75,8 @@ mkdir -p /run/openvpn
 chmod 770 /run/openvpn
 chown nobody /run/openvpn
 iptables -t nat -A POSTROUTING -s 10.84.0.0/24 ! -o tun0 -j MASQUERADE
+iptables -A FORWARD -i tun0 -m conntrack --ctstate INVALID -j DROP
+ip route replace blackhole 10.84.0.0/24 metric 4096
 iptables -A FORWARD -i tun0 -s 10.84.0.0/24 -j ACCEPT
 iptables -A FORWARD -o tun0 -d 10.84.0.0/24 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 exec openvpn --config /opt/amnezia/openvpn/server.conf

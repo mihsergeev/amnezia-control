@@ -19,7 +19,7 @@ LABEL = "org.amnezia.control.cascade"
 UNIT = "acontrol-cascade-awg.service"
 TIMER = "acontrol-cascade-awg-heal.timer"
 PORTS = (51830, 51831, 51832, 51833, 51834)
-RUNTIME_REV = "2"
+RUNTIME_REV = "3"
 
 
 def new_params() -> dict:
@@ -294,13 +294,56 @@ def runtime_script(cascade_id: int | None = None, owner: str = "") -> str:
     return text
 
 
+def units(paths: dict[str, str]) -> tuple[str, str, str]:
+    """The link, its healer and the healer timer.
+
+    A restarted container comes back with an empty interface, so the link has to
+    be configured again after every restart of Docker. PartOf covers a restart and
+    a crash of the daemon, WantedBy=docker.service covers a stop and a later start.
+    The timer is for a restart of the container alone; without AccuracySec systemd
+    may delay it by up to a minute."""
+    script = paths["script"]
+    unit = f'''[Unit]
+Description=Encrypted cascade link
+After=network-online.target docker.service
+Wants=network-online.target
+PartOf=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={script} up
+# No ExecStop: stopping a service must not remove the fail-closed guard.
+[Install]
+WantedBy=multi-user.target docker.service
+'''
+    heal = f'''[Unit]
+Description=Repair encrypted cascade link
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart={script} heal
+'''
+    timer = f'''[Unit]
+Description=Check encrypted cascade link
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=20
+AccuracySec=5
+Unit={paths["heal"]}
+[Install]
+WantedBy=timers.target
+'''
+    return unit, heal, timer
+
+
 def upgrade_runtime(cascade_id: int, owner: str, role: str, *, scoped_exit: bool = False) -> str:
-    """Replace only the healer script, while the link and its configuration stay live."""
+    """Replace only the healer script and the units, while the link and its configuration stay live."""
     if role not in ("entry", "exit") or (scoped_exit and role != "exit"):
         raise ValueError("Invalid AWG runtime role")
     paths = resources(cascade_id if scoped_exit else None)
     base, cont, script, lock = (paths[key] for key in ("base", "container", "script", "lock"))
     data = base64.b64encode(runtime_script(cascade_id if scoped_exit else None, owner).encode()).decode()
+    unit, _heal, timer = (base64.b64encode(text.encode()).decode() for text in units(paths))
     label = f'{{{{with index .Config.Labels "{LABEL}"}}}}{{{{.}}}}{{{{end}}}}'
     owner_label = '{{with index .Config.Labels "org.amnezia.control.owner"}}{{.}}{{end}}'
     return f'''sudo -n flock -x -w 5 {lock} bash -s <<'AC_AWG_UPGRADE'
@@ -322,6 +365,19 @@ trap 'rm -f -- "$tmp"' EXIT
 printf %s '{data}' | base64 -d > "$tmp"
 bash -n "$tmp"
 chmod 700 "$tmp"
+# The units go first: the revision in the script marks the whole upgrade as done.
+put_unit() {{
+    # A masked, linked or deleted unit is the choice of the administrator.
+    if test ! -f "$1" || test -L "$1"; then return 0; fi
+    printf %s "$2" | base64 -d > "$1.acontrol"
+    chmod 644 "$1.acontrol"
+    mv -fT -- "$1.acontrol" "$1"
+}}
+put_unit /etc/systemd/system/{paths["unit"]} '{unit}'
+put_unit /etc/systemd/system/{paths["timer"]} '{timer}'
+systemctl daemon-reload
+# Adds the link under docker.service. A unit switched off by hand stays off.
+if systemctl is-enabled -q {paths["unit"]}; then systemctl enable -q {paths["unit"]}; fi
 mv -fT -- "$tmp" {script}
 AC_AWG_UPGRADE
 '''
@@ -386,35 +442,7 @@ def install(role: str, peer_ip: str, cascade_id: int, params: dict,
         "INNER": params[f"{role}_inner"], "PEER_INNER": params[f"{peer_role}_inner"],
     }
     env = "\n".join(f"{key}={shlex.quote(value)}" for key, value in values.items()) + "\n"
-    unit = f'''[Unit]
-Description=Encrypted cascade link
-After=network-online.target docker.service
-Wants=network-online.target
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart={SCRIPT} up
-# No ExecStop: stopping a service must not remove the fail-closed guard.
-[Install]
-WantedBy=multi-user.target
-'''
-    heal = f'''[Unit]
-Description=Repair encrypted cascade link
-After=docker.service
-[Service]
-Type=oneshot
-ExecStart={SCRIPT} heal
-'''
-    timer = '''[Unit]
-Description=Check encrypted cascade link
-[Timer]
-OnBootSec=20
-OnUnitActiveSec=20
-Unit=@HEAL@
-[Install]
-WantedBy=timers.target
-'''
-    timer = timer.replace("@HEAL@", paths["heal"])
+    unit, heal, timer = units(paths)
     lines = [preflight_command(cascade_id, scoped_exit=scoped_exit).replace("exit 73", "fail 'foreign cascade underlay'"),
              "if ! command -v nft >/dev/null 2>&1; then "
              "sudo apt-get update -qq && sudo apt-get install -y -qq nftables >/dev/null 2>&1 "

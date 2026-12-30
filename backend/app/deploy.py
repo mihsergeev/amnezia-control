@@ -111,6 +111,14 @@ def _start_sh(subnet: str = SUBNET) -> str:
     return f"""#!/bin/sh
 # Amnezia Control: точка входа контейнера AmneziaWG
 awg-quick down /opt/amnezia/awg/awg0.conf >/dev/null 2>&1
+# Пакеты с внутренними адресами клиентов не должны выходить из контейнера: на входе
+# каскада их ответы ушли бы через внешний интерфейс ноды. Поэтому NAT ставим до
+# туннеля (после - еще раз, вдруг подсеть в конфиге другая), пока туннеля нет, ответы
+# клиентам отбрасывает blackhole, а хвосты прошлых соединений (INVALID) NAT не берет
+{_client_nat(subnet)}
+ip route replace blackhole {subnet} metric 4096
+iptables -C FORWARD -i awg0 -m conntrack --ctstate INVALID -j DROP 2>/dev/null \\
+  || iptables -I FORWARD 1 -i awg0 -m conntrack --ctstate INVALID -j DROP
 awg-quick up /opt/amnezia/awg/awg0.conf 2>/dev/null || true
 {_client_nat(subnet)}
 iptables -C FORWARD -i awg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i awg0 -j ACCEPT

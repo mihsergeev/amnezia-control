@@ -86,6 +86,32 @@ def test_failclosed_guards_and_cleanup_are_scoped():
     assert "dev acawg" in upgrade
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_link_follows_docker_on_new_and_installed_nodes(tmp_path, scoped):
+    # A restarted container has an empty interface: without these lines clients
+    # stay offline until the healer timer, which systemd may delay by a minute.
+    paths = cascade_awg.resources(3 if scoped else None)
+    unit, heal, timer = cascade_awg.units(paths)
+    assert "PartOf=docker.service\n" in unit and "WantedBy=multi-user.target docker.service\n" in unit
+    assert f"ExecStart={paths['script']} up\n" in unit and "ExecStop=" not in unit
+    assert f"ExecStart={paths['script']} heal\n" in heal
+    assert "AccuracySec=5\n" in timer and f"Unit={paths['heal']}\n" in timer
+
+    role = "exit" if scoped else "entry"
+    install = "\n".join(cascade_awg.install(role, "198.51.100.20", 3, params(), "10.99.4.1", "10.99.4.2",
+                                            scoped_exit=scoped))
+    upgrade = cascade_awg.upgrade_runtime(3, "a" * 32, role, scoped_exit=scoped)
+    for text in (unit, timer):
+        assert base64.b64encode(text.encode()).decode() in install
+        assert base64.b64encode(text.encode()).decode() in upgrade
+    # An interrupted upgrade is repeated: the revision is written last.
+    assert upgrade.index("daemon-reload") < upgrade.index(f'mv -fT -- "$tmp" {paths["script"]}')
+    body = upgrade.split("<<'AC_AWG_UPGRADE'\n", 1)[1].rsplit("AC_AWG_UPGRADE", 1)[0]
+    script = tmp_path / "upgrade.sh"
+    script.write_text(body, encoding="utf-8", newline="\n")
+    assert subprocess.run(["bash", "-n", script.as_posix()], capture_output=True).returncode == 0
+
+
 def _status(tmp_path, monkeypatch, *, age=20, guard=True, allowed="0.0.0.0/0", fail_config=False,
             down_routes: str | None = None, heal_profile: str | None = None):
     bin_ = tmp_path / "bin"

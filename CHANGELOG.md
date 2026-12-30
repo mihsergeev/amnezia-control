@@ -4,11 +4,13 @@ All notable changes to Amnezia Control are documented here. The format is based 
 [Keep a Changelog](https://keepachangelog.com/), and the project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.84.119] - 2026-12-30
 
 ### Fixed
 
 - WireGuard and OpenVPN installed by the panel come back after a crash of the Docker daemon. Docker takes such a crash for a stop by hand and leaves containers with the `unless-stopped` policy down. The policy of installed protocols is changed in the background, without a restart.
+- AWG cascades: the link between the servers is back in a few seconds after Docker is restarted, updated or crashes. It used to take up to 35 seconds. Installed cascades are updated in the background, without a break in the connection.
+- Packets with the inner addresses of VPN clients no longer leave the container while the protocol starts, restarts or has lost its tunnel. On the entry of a cascade such packets, with the address of the site as their source, went out through the external interface of the server. Requests of the clients did not. Connections opened in the first moments no longer hang either. Applies to AmneziaWG, WireGuard and OpenVPN installed by the panel, after the protocol is updated or reinstalled.
 
 ## [0.84.118] - 2026-12-28
 
